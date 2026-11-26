@@ -6013,9 +6013,8 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
 
   const titleDate = `${String(sD).padStart(2, '0')}/${String(sM).padStart(2, '0')}/${sY}`;
 
-  const shortTitleDate = `${String(sD).padStart(2, '0')}/${String(sM).padStart(2, '0')}`;
-
-  // Map tính lại sản lượng đã làm từ 00:00 ngày xuất báo cáo (startMs) theo poId để biết tồn đọng chính xác tại đầu ngày dateStr
+  // Map tính lại sản lượng đã làm TỪ ĐẦU ngày xuất báo cáo (timestamp >= startMs) theo poId
+  // để KHSX Lũy Kế Cũ thể hiện số còn nợ tại thời điểm bắt đầu ngày báo cáo, khớp với cột Thực Hiện & Còn Lại trong ngày
   const poProducedFromStartMs = new Map<string, number>();
   validTxs.forEach(t => {
     if (
@@ -6057,7 +6056,7 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
       return dt >= startMs && dt <= dayEndMs;
     });
 
-    // Các PO thuộc các ngày trước startMs nhưng chưa hoàn thành (vẫn còn thiếu tính từ đầu ngày báo cáo)
+    // Các PO thuộc các ngày trước startMs nhưng chưa hoàn thành tại đầu ngày báo cáo
     const getOrderBacklogRemaining = (o: ProductionOrder): number => {
       const target = o.targetQuantity || 0;
       const produced = o.producedQuantity || 0;
@@ -6084,6 +6083,22 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
       const dt = p.expectedCompletionTime || p.targetCompletionTime || p.plannedStartTime || p.createdAt;
       return dt < startMs && p.status !== 'COMPLETED';
     });
+
+    const getStageHsqd = (pId: string) => {
+      const isLaser = stageInfo.id === 'LASER';
+      const isBW = stageInfo.id === 'BENDING' || stageInfo.id === 'WELDING';
+      const isGlz = stageInfo.id === 'GLAZING';
+      const isPainting = stageInfo.id === 'PAINTING';
+      return isLaser
+        ? getLaserHSQD(pId)
+        : (isBW ? getBendingWeldingHSQD(pId) : (isPainting ? getPaintingHSQD(pId) : (isGlz ? getGlazingStageHSQD(pId) : glazingHSQD(pId))));
+    };
+
+    let allDayPartTotalsMap = new Map<string, number>();
+    let allDayPartSlotsMap = new Map<string, number[]>();
+    let allDayTargetQDsArr: number[] = Array(allDaySlots.length).fill(0);
+    let allDayTotalTargetVal = 0;
+    let allDayElapsedTargetQDVal = 0;
 
     shifts.forEach(shift => {
       const timeSlots = shift.timeSlots;
@@ -6169,7 +6184,7 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
         }
       });
 
-      // Tập hợp tất cả linh kiện: Đã có sản lượng thực tế trong ca, HOẶC có KHSX trong ngày chọn, HOẶC còn KHSX lũy kế cũ chưa hoàn thành
+      // Tập hợp linh kiện trong ngày: Các linh kiện đã có sản lượng thực tế trong ca HOẶC có KHSX trong ngày chọn
       const activePartMap = new Map<string, string>(); // partId -> partName
       const hasPartInActiveMap = (rawId: string) => {
         const cleanRaw = (rawId || '').trim().toUpperCase();
@@ -6197,12 +6212,6 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
             activePartMap.set(o.partId, pt?.name || o.partId);
           }
         });
-        stageOldOrders.forEach(o => {
-          if (o.partId && !hasPartInActiveMap(o.partId)) {
-            const pt = parts.find(p => p.id === o.partId || p.name === o.partId);
-            activePartMap.set(o.partId, pt?.name || o.partId);
-          }
-        });
       } else if (stageInfo.id === 'GLAZING') {
         glazingDayPlans.forEach(p => {
           const relatedNorms = glazingPlanNorms.filter(n => n.appliedModel === p.modelId);
@@ -6213,25 +6222,7 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
             }
           });
         });
-        glazingOldPlans.forEach(p => {
-          const relatedNorms = glazingPlanNorms.filter(n => n.appliedModel === p.modelId);
-          relatedNorms.forEach(n => {
-            const doneQty = (p.producedQuantities || {})[n.id] || 0;
-            const remQty = Math.max(0, (p.targetQuantity || 0) - doneQty);
-            if (remQty > 0 && !hasPartInActiveMap(n.id)) {
-              const pt = parts.find(part => part.id === n.id || part.name === n.id);
-              activePartMap.set(n.id, n.partName || pt?.name || n.id);
-            }
-          });
-        });
-        // Fallback nếu không dùng glazingPlanNorms
         stageDayOrders.forEach(o => {
-          if (o.partId && !hasPartInActiveMap(o.partId)) {
-            const pt = parts.find(p => p.id === o.partId || p.name === o.partId);
-            activePartMap.set(o.partId, pt?.name || o.partId);
-          }
-        });
-        stageOldOrders.forEach(o => {
           if (o.partId && !hasPartInActiveMap(o.partId)) {
             const pt = parts.find(p => p.id === o.partId || p.name === o.partId);
             activePartMap.set(o.partId, pt?.name || o.partId);
@@ -6247,21 +6238,20 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
       const titleRowText = `BÁO CÁO SẢN XUẤT THEO CUNG GIỜ ${stageInfo.name.toUpperCase()} - ${shift.id === 'ALL_DAY' ? 'TỔNG CẢ NGÀY' : shift.name.toUpperCase()} NGÀY ${titleDate}`;
       const titleRow = [titleRowText];
 
-      // Rows 1 and 2 headers (thêm 2 cột 'KHSX Lũy Kế Cũ' và 'Ghi chú' bên trái cột 'KHSX Ngày')
-      const row1 = ['Tên linh kiện', 'KHSX Lũy Kế Cũ', 'Ghi chú', 'KHSX Ngày', 'Thực Hiện', 'Còn Lại', 'Tỉ lệ Hoàn\nThành KHSX', 'HSQĐ', 'KHSX sau QĐ', 'Sản lượng theo múi giờ'];
+      // Rows 1 and 2 headers (form chuẩn 7 cột trước dải múi giờ)
+      const row1 = ['Tên linh kiện', 'KHSX Ngày', 'Thực Hiện', 'Còn Lại', 'Tỉ lệ Hoàn\nThành KHSX', 'HSQĐ', 'KHSX sau QĐ', 'Sản lượng theo múi giờ'];
       for (let i = 0; i < timeSlots.length - 1; i++) row1.push('');
       row1.push('Tổng sản\nlượng');
 
       for (let i = 0; i < row1.length - 1; i++) titleRow.push('');
 
-      const row2 = ['', '', '', '', '', '', '', '', ''];
+      const row2 = ['', '', '', '', '', '', ''];
       timeSlots.forEach(s => row2.push(s.label));
       row2.push('');
 
       sheetData.push(titleRow, row1, row2);
 
-      let sumOldKHSX = 0;
-      let sumTodayKHSX = 0;
+      let sumKHSX = 0;
       let sumTH = 0;
       let sumKHSX_QD = 0;
       let sumSlots = Array(timeSlots.length).fill(0);
@@ -6274,48 +6264,17 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
         const cleanPId = (part?.id || partId).trim().toUpperCase();
         const cleanPName = (part?.name || partName).trim().toUpperCase();
 
-        const isLaser = stageInfo.id === 'LASER';
-        const isBW = stageInfo.id === 'BENDING' || stageInfo.id === 'WELDING';
-        const isGlz = stageInfo.id === 'GLAZING';
-        const isPainting = stageInfo.id === 'PAINTING';
-        const hsqd = isLaser
-          ? getLaserHSQD(partId)
-          : (isBW ? getBendingWeldingHSQD(partId) : (isPainting ? getPaintingHSQD(partId) : (isGlz ? getGlazingStageHSQD(partId) : glazingHSQD(partId))));
+        const hsqd = getStageHsqd(partId);
         const thucHien = partTotals.get(partId) || 0;
 
-        // Tính KHSX Ngày hiện tại và KHSX Lũy Kế Cũ (tồn đọng chưa hoàn thành từ các ngày trước startMs)
-        let todayKhsx = 0;
-        let oldKhsx = 0;
-        const oldByDate = new Map<string, { label: string; qty: number }>();
-
-        const addOldEntry = (ts: number, remQty: number) => {
-          if (remQty <= 0) return;
-          oldKhsx += remQty;
-          const { iso, label } = formatPlanDateKey(ts);
-          const existing = oldByDate.get(iso);
-          if (existing) {
-            existing.qty += remQty;
-          } else {
-            oldByDate.set(iso, { label, qty: remQty });
-          }
-        };
-
+        // KHSX Ngày hiện tại (chỉ trong ngày dateStr)
+        let khsx = 0;
         if (isStandardPOStage) {
           const matchedDayOrders = stageDayOrders.filter(o => {
             const oId = (o.partId || '').trim().toUpperCase();
             return oId === cleanPId || oId === cleanPName;
           });
-          todayKhsx = matchedDayOrders.reduce((s, o) => s + (o.targetQuantity || 0), 0);
-
-          const matchedOldOrders = stageOldOrders.filter(o => {
-            const oId = (o.partId || '').trim().toUpperCase();
-            return oId === cleanPId || oId === cleanPName;
-          });
-          matchedOldOrders.forEach(o => {
-            const dt = o.expectedCompletionTime || o.plannedStartTime || o.createdAt;
-            const remQty = getOrderBacklogRemaining(o);
-            addOldEntry(dt, remQty);
-          });
+          khsx = matchedDayOrders.reduce((s, o) => s + (o.targetQuantity || 0), 0);
         } else if (stageInfo.id === 'GLAZING') {
           const planNorms = glazingPlanNorms.filter(n => {
             const nId = (n.id || '').trim().toUpperCase();
@@ -6323,91 +6282,32 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
             return nId === cleanPId || nId === cleanPName || nName === cleanPName || nName === cleanPId;
           });
           if (planNorms.length > 0) {
-            const normByModel = new Map<string, (typeof glazingPlanNorms)[number]>();
-            planNorms.forEach(n => {
-              const mKey = (n.appliedModel || '').trim().toUpperCase();
-              if (mKey) normByModel.set(mKey, n);
-            });
-
-            todayKhsx = glazingDayPlans
-              .filter(p => normByModel.has((p.modelId || '').trim().toUpperCase()))
+            const models = planNorms.map(n => (n.appliedModel || '').trim().toUpperCase());
+            khsx = glazingDayPlans
+              .filter(p => models.includes((p.modelId || '').trim().toUpperCase()))
               .reduce((s, p) => s + (p.targetQuantity || 0), 0);
-
-            glazingOldPlans.forEach(p => {
-              const mKey = (p.modelId || '').trim().toUpperCase();
-              const matchedNorm = normByModel.get(mKey);
-              if (!matchedNorm) return;
-              const doneQty = (p.producedQuantities || {})[matchedNorm.id] ?? (p.producedQuantities || {})[partId] ?? 0;
-              const remQty = Math.max(0, (p.targetQuantity || 0) - doneQty);
-              if (remQty > 0) {
-                const dt = p.expectedCompletionTime || p.targetCompletionTime || p.plannedStartTime || p.createdAt;
-                addOldEntry(dt, remQty);
-              }
-            });
           } else {
             const matchedDayOrders = stageDayOrders.filter(o => {
               const oId = (o.partId || '').trim().toUpperCase();
               return oId === cleanPId || oId === cleanPName;
             });
-            todayKhsx = matchedDayOrders.reduce((s, o) => s + (o.targetQuantity || 0), 0);
-
-            const matchedOldOrders = stageOldOrders.filter(o => {
-              const oId = (o.partId || '').trim().toUpperCase();
-              return oId === cleanPId || oId === cleanPName;
-            });
-            matchedOldOrders.forEach(o => {
-              const dt = o.expectedCompletionTime || o.plannedStartTime || o.createdAt;
-              addOldEntry(dt, getOrderBacklogRemaining(o));
-            });
+            khsx = matchedDayOrders.reduce((s, o) => s + (o.targetQuantity || 0), 0);
           }
         }
 
-        const sortedOldDates = Array.from(oldByDate.entries()).sort((a, b) => a[0].localeCompare(b[0]));
-        const oldShortfallText = sortedOldDates.map(([, info]) => `${info.label}: thiếu ${info.qty}`).join('; ');
-        const oldCompactText = sortedOldDates.map(([, info]) => `${info.label}: ${info.qty}`).join('; ');
+        const conLai = khsx > 0 ? Math.max(0, khsx - thucHien) : (thucHien > 0 ? 0 : '');
+        const khsx_qd = khsx * (hsqd > 0 ? hsqd : 1);
 
-        let displayOldKhsx: number | string = '';
-        let displayTodayKhsx: number | string = '';
-        let displayGhiChu = '';
-
-        if (oldKhsx > 0 && todayKhsx > 0) {
-          // Vừa có KHSX lũy kế cũ vừa có KHSX ngày hôm nay -> dồn vào cột KHSX Ngày hôm nay, ghi chú rõ cũ bao nhiêu & ngày hiện tại bao nhiêu
-          displayOldKhsx = '';
-          displayTodayKhsx = oldKhsx + todayKhsx;
-          displayGhiChu =
-            sortedOldDates.length > 1
-              ? `Cũ: ${oldKhsx} (${oldCompactText}) | Ngày ${shortTitleDate}: ${todayKhsx}`
-              : `Cũ (${sortedOldDates[0][1].label}): ${oldKhsx} | Ngày ${shortTitleDate}: ${todayKhsx}`;
-          sumTodayKHSX += oldKhsx + todayKhsx;
-        } else if (oldKhsx > 0) {
-          // Chỉ có KHSX lũy kế cũ chưa hoàn thành -> hiện ở cột KHSX Lũy Kế Cũ, bỏ trống KHSX Ngày hiện tại
-          displayOldKhsx = oldKhsx;
-          displayTodayKhsx = '';
-          displayGhiChu = oldShortfallText;
-          sumOldKHSX += oldKhsx;
-        } else if (todayKhsx > 0) {
-          // Chỉ có KHSX ngày hôm nay
-          displayOldKhsx = '';
-          displayTodayKhsx = todayKhsx;
-          displayGhiChu = '';
-          sumTodayKHSX += todayKhsx;
-        }
-
-        const effectiveKhsx = oldKhsx + todayKhsx;
-        const conLai = effectiveKhsx > 0 ? Math.max(0, effectiveKhsx - thucHien) : (thucHien > 0 ? 0 : '');
-        const khsx_qd = effectiveKhsx * (hsqd > 0 ? hsqd : 1);
-
+        sumKHSX += khsx;
         sumTH += thucHien;
         sumKHSX_QD += khsx_qd;
 
         const r = [
           partName,
-          displayOldKhsx,
-          displayGhiChu,
-          displayTodayKhsx,
+          khsx > 0 ? khsx : '',
           thucHien > 0 ? thucHien : '',
-          effectiveKhsx > 0 ? conLai : '',
-          effectiveKhsx > 0 ? (thucHien > 0 ? (thucHien / effectiveKhsx) : 0) : '',
+          khsx > 0 ? conLai : '',
+          khsx > 0 ? (thucHien > 0 ? (thucHien / khsx) : 0) : '',
           hsqd > 0 ? Number(hsqd.toFixed(2)) : '',
           '' // KHSX sau QD de trong for parts
         ];
@@ -6424,17 +6324,13 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
         sheetData.push(r);
       });
 
-      const totalEffectiveKHSX = sumOldKHSX + sumTodayKHSX;
-
       // Total row
       const totalRow: any[] = [
         'Tổng số lượng chưa quy đổi',
-        sumOldKHSX > 0 ? sumOldKHSX : '',
-        '',
-        sumTodayKHSX > 0 ? sumTodayKHSX : '',
+        sumKHSX > 0 ? sumKHSX : '',
         sumTH > 0 ? sumTH : '',
-        totalEffectiveKHSX > 0 ? Math.max(0, totalEffectiveKHSX - sumTH) : '',
-        totalEffectiveKHSX > 0 ? (sumTH / totalEffectiveKHSX) : '',
+        sumKHSX > 0 ? Math.max(0, sumKHSX - sumTH) : '',
+        sumKHSX > 0 ? (sumTH / sumKHSX) : '',
         '',
         sumKHSX_QD > 0 ? Math.round(sumKHSX_QD) : ''
       ];
@@ -6443,7 +6339,7 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
       sheetData.push(totalRow);
 
       // San pham quy doi
-      const qdRow: any[] = ['Sản phẩm quy đổi', '', '', '', '', '', '', '', ''];
+      const qdRow: any[] = ['Sản phẩm quy đổi', '', '', '', '', '', ''];
       sumSlots_QD.forEach(s => qdRow.push(Math.round(s)));
       qdRow.push(Math.round(totalQD));
       sheetData.push(qdRow);
@@ -6476,7 +6372,7 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
       // Cơ chế từng khung giờ: Nếu khung giờ đó không điền người (workerCount <= 0) hoặc khung giờ chưa tới (slotStartMs > nowMs) thì để trống.
       // Cơ chế cột Tổng (cả ca / cả ngày): Lấy Tổng Sản phẩm quy đổi thực tế chia cho Tổng Sản lượng quy đổi cần đạt được tính tới thời điểm hiện tại xuất báo cáo (nếu qua ngày thì tính cả ngày/ca).
       const nowMs = Date.now();
-      const tlRow: any[] = ['Năng suất lao động', '', '', '', '', '', '', '', ''];
+      const tlRow: any[] = ['Năng suất lao động', '', '', '', '', '', ''];
       let elapsedTargetQD = 0;
       sumSlots_QD.forEach((s, i) => {
         const slot = timeSlots[i];
@@ -6502,8 +6398,16 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
       tlRow.push(avgProductivity);
       sheetData.push(tlRow);
 
+      if (isAllDay) {
+        allDayPartTotalsMap = partTotals;
+        allDayPartSlotsMap = partSlots;
+        allDayTargetQDsArr = targetQDs;
+        allDayTotalTargetVal = totalTarget;
+        allDayElapsedTargetQDVal = elapsedTargetQD;
+      }
+
       // Nhân sự mỗi giờ
-      const nhanSuRow: any[] = ['Nhân sự mỗi giờ', '', '', '', '', '', '', '', ''];
+      const nhanSuRow: any[] = ['Nhân sự mỗi giờ', '', '', '', '', '', ''];
       timeSlots.forEach(s => {
         nhanSuRow.push(getWorkerCount(stageInfo.id, s.label));
       });
@@ -6511,7 +6415,7 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
       sheetData.push(nhanSuRow);
 
       // Số lượng sản phẩm quy đổi cần đạt được
-      const tgtRow: any[] = ['Số lượng sản phẩm quy đổi cần đạt được', '', '', '', '', '', '', '', ''];
+      const tgtRow: any[] = ['Số lượng sản phẩm quy đổi cần đạt được', '', '', '', '', '', ''];
       targetQDs.forEach(t => tgtRow.push(t));
       tgtRow.push(totalTarget);
       sheetData.push(tgtRow);
@@ -6520,7 +6424,7 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
 
       // Formatting
       const mergeArr = [
-        { s: {r:0, c:0}, e: {r:0, c:9 + timeSlots.length} }, // Title ROW
+        { s: {r:0, c:0}, e: {r:0, c:7 + timeSlots.length} }, // Title ROW
         { s: {r:1, c:0}, e: {r:2, c:0} },
         { s: {r:1, c:1}, e: {r:2, c:1} },
         { s: {r:1, c:2}, e: {r:2, c:2} },
@@ -6528,16 +6432,14 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
         { s: {r:1, c:4}, e: {r:2, c:4} },
         { s: {r:1, c:5}, e: {r:2, c:5} },
         { s: {r:1, c:6}, e: {r:2, c:6} },
-        { s: {r:1, c:7}, e: {r:2, c:7} },
-        { s: {r:1, c:8}, e: {r:2, c:8} },
-        { s: {r:1, c:9}, e: {r:1, c:8 + timeSlots.length} }, // Sản lượng theo múi giờ
-        { s: {r:1, c:9 + timeSlots.length}, e: {r:2, c:9 + timeSlots.length} }, // Tổng sản lượng
+        { s: {r:1, c:7}, e: {r:1, c:6 + timeSlots.length} }, // Sản lượng theo múi giờ
+        { s: {r:1, c:7 + timeSlots.length}, e: {r:2, c:7 + timeSlots.length} }, // Tổng sản lượng
       ];
 
       // footer merges
       const frOffset = sheetData.length - 5;
       [1, 2, 3, 4].forEach(i => {
-        mergeArr.push({ s: {r: frOffset + i, c: 0}, e: {r: frOffset + i, c: 8}});
+        mergeArr.push({ s: {r: frOffset + i, c: 0}, e: {r: frOffset + i, c: 6}});
       });
 
       ws['!merges'] = mergeArr;
@@ -6555,10 +6457,6 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
           } else {
             let rowStyle = { ...dataStyle } as any;
 
-            if (C === 2 && R < frOffset) {
-              rowStyle = { ...dataStyle, alignment: { ...dataStyle.alignment, wrapText: true } };
-            }
-
             if (R === frOffset) {
               rowStyle = { ...dataStyle, font: { ...dataStyle.font, bold: true, color: { rgb: "0000FF" } } } as any;
             } else if (R >= frOffset + 1 && R <= frOffset + 4) {
@@ -6574,10 +6472,10 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
             ws[cellAddress].s = rowStyle;
 
             if (typeof ws[cellAddress].v === 'number') {
-              if (C === 6 && R <= frOffset) {
+              if (C === 4 && R <= frOffset) {
                 ws[cellAddress].z = '0%';
               }
-              if (C >= 9 && R === frOffset + 2) {
+              if (C >= 7 && R === frOffset + 2) {
                 ws[cellAddress].z = '0%';
               }
             }
@@ -6586,15 +6484,13 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
       }
 
       const cols = [
-        {wch: 35},
-        {wch: 15},
-        {wch: 34},
-        {wch: 11},
-        {wch: 11},
-        {wch: 11},
-        {wch: 12},
-        {wch: 10},
-        {wch: 13},
+        {wch: 35}, // 0: Tên linh kiện
+        {wch: 10}, // 1: KHSX Ngày
+        {wch: 10}, // 2: Thực Hiện
+        {wch: 10}, // 3: Còn Lại
+        {wch: 10}, // 4: Tỉ lệ Hoàn Thành
+        {wch: 10}, // 5: HSQĐ
+        {wch: 12}, // 6: KHSX sau QĐ
       ];
       timeSlots.forEach(() => cols.push({wch: 10}));
       cols.push({wch: 12});
@@ -6603,6 +6499,299 @@ const exportHourlyProductionReport = (transactions: Transaction[], parts: Part[]
       const sheetName = `${stageInfo.name} - ${shift.name}`;
       XLSX.utils.book_append_sheet(wb, ws, sheetName);
     });
+
+    // Tạo sheet riêng "KHSX <Công đoạn> Cũ" với form báo cáo giờ & tính NSLĐ y như sheet ngày hiện tại
+    const oldBacklogMap = new Map<string, {
+      partId: string;
+      partName: string;
+      oldKhsx: number;
+      byDate: Map<string, { label: string; qty: number }>;
+    }>();
+
+    const addOldBacklogItem = (rawPartId: string, preferredName: string | undefined, ts: number, remQty: number) => {
+      if (remQty <= 0) return;
+      const cleanRaw = (rawPartId || '').trim().toUpperCase();
+      const matchedPart = parts.find(p => p.id.trim().toUpperCase() === cleanRaw || p.name.trim().toUpperCase() === cleanRaw);
+      const mapKey = (matchedPart?.id || rawPartId || '').trim().toUpperCase();
+      const partName = preferredName || matchedPart?.name || rawPartId;
+      let entry = oldBacklogMap.get(mapKey);
+      if (!entry) {
+        entry = {
+          partId: matchedPart?.id || rawPartId,
+          partName,
+          oldKhsx: 0,
+          byDate: new Map()
+        };
+        oldBacklogMap.set(mapKey, entry);
+      }
+      entry.oldKhsx += remQty;
+      const { iso, label } = formatPlanDateKey(ts);
+      const dateEntry = entry.byDate.get(iso);
+      if (dateEntry) {
+        dateEntry.qty += remQty;
+      } else {
+        entry.byDate.set(iso, { label, qty: remQty });
+      }
+    };
+
+    if (isStandardPOStage) {
+      stageOldOrders.forEach(o => {
+        if (!o.partId) return;
+        const dt = o.expectedCompletionTime || o.plannedStartTime || o.createdAt;
+        addOldBacklogItem(o.partId, undefined, dt, getOrderBacklogRemaining(o));
+      });
+    } else if (stageInfo.id === 'GLAZING') {
+      glazingOldPlans.forEach(p => {
+        const dt = p.expectedCompletionTime || p.targetCompletionTime || p.plannedStartTime || p.createdAt;
+        const relatedNorms = glazingPlanNorms.filter(n => n.appliedModel === p.modelId);
+        relatedNorms.forEach(n => {
+          const doneQty = (p.producedQuantities || {})[n.id] || 0;
+          const remQty = Math.max(0, (p.targetQuantity || 0) - doneQty);
+          if (remQty > 0) {
+            addOldBacklogItem(n.id, n.partName, dt, remQty);
+          }
+        });
+      });
+      stageOldOrders.forEach(o => {
+        if (!o.partId) return;
+        const dt = o.expectedCompletionTime || o.plannedStartTime || o.createdAt;
+        addOldBacklogItem(o.partId, undefined, dt, getOrderBacklogRemaining(o));
+      });
+    }
+
+    const oldBacklogItems = Array.from(oldBacklogMap.values()).sort((a, b) => a.partName.localeCompare(b.partName));
+
+    if (oldBacklogItems.length > 0 || stageInfo.id === 'LASER') {
+      const oldSheetData: any[] = [];
+      const oldTitleText = `BÁO CÁO KHSX LŨY KẾ CŨ CHƯA HOÀN THÀNH ${stageInfo.name.toUpperCase()} - TỔNG CẢ NGÀY NGÀY ${titleDate}`;
+      const oldTitleRow = [oldTitleText];
+
+      const oldRow1 = [
+        'Tên linh kiện',
+        'KHSX Lũy Kế Cũ',
+        'Ghi chú',
+        'Thực Hiện',
+        'Còn Lại',
+        'Tỉ lệ Hoàn\nThành KHSX',
+        'HSQĐ',
+        'KHSX sau QĐ',
+        'Sản lượng theo múi giờ'
+      ];
+      for (let i = 0; i < allDaySlots.length - 1; i++) oldRow1.push('');
+      oldRow1.push('Tổng sản\nlượng');
+
+      for (let i = 0; i < oldRow1.length - 1; i++) oldTitleRow.push('');
+
+      const oldRow2 = ['', '', '', '', '', '', '', ''];
+      allDaySlots.forEach(s => oldRow2.push(s.label));
+      oldRow2.push('');
+
+      oldSheetData.push(oldTitleRow, oldRow1, oldRow2);
+
+      let oldSumKHSX = 0;
+      let oldSumTH = 0;
+      let oldSumKHSX_QD = 0;
+      const oldSumSlots = Array(allDaySlots.length).fill(0);
+      const oldSumSlots_QD = Array(allDaySlots.length).fill(0);
+      let oldTotalQD = 0;
+
+      oldBacklogItems.forEach(item => {
+        const cleanPId = (item.partId || '').trim().toUpperCase();
+        const cleanPName = (item.partName || '').trim().toUpperCase();
+        const matchedPart = parts.find(
+          p => p.id.trim().toUpperCase() === cleanPId || p.name.trim().toUpperCase() === cleanPId || p.name.trim().toUpperCase() === cleanPName
+        );
+        const matchIdUp = matchedPart?.id.trim().toUpperCase() || cleanPId;
+        const matchNameUp = matchedPart?.name.trim().toUpperCase() || cleanPName;
+
+        let thucHien = 0;
+        const slotsArr = Array(allDaySlots.length).fill(0);
+        allDayPartTotalsMap.forEach((qty, txPartId) => {
+          const txUp = (txPartId || '').trim().toUpperCase();
+          const txPart = parts.find(p => p.id.trim().toUpperCase() === txUp || p.name.trim().toUpperCase() === txUp);
+          const txIdUp = txPart?.id.trim().toUpperCase() || txUp;
+          const txNameUp = txPart?.name.trim().toUpperCase() || txUp;
+          if (txUp === cleanPId || txUp === cleanPName || txIdUp === matchIdUp || txNameUp === matchNameUp) {
+            thucHien += qty;
+            const txSlots = allDayPartSlotsMap.get(txPartId);
+            if (txSlots) {
+              txSlots.forEach((v, idx) => {
+                slotsArr[idx] += v;
+              });
+            }
+          }
+        });
+
+        const sortedDates = Array.from(item.byDate.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+        const noteText = sortedDates.map(([, info]) => `${info.label}: thiếu ${info.qty}`).join('; ');
+        const hsqd = getStageHsqd(item.partId);
+        const effHsqd = hsqd > 0 ? hsqd : 1;
+        const conLai = Math.max(0, item.oldKhsx - thucHien);
+        const khsx_qd = item.oldKhsx * effHsqd;
+
+        oldSumKHSX += item.oldKhsx;
+        oldSumTH += thucHien;
+        oldSumKHSX_QD += khsx_qd;
+
+        const r: any[] = [
+          item.partName,
+          item.oldKhsx,
+          noteText,
+          thucHien > 0 ? thucHien : '',
+          conLai,
+          thucHien > 0 ? (thucHien / item.oldKhsx) : 0,
+          hsqd > 0 ? Number(hsqd.toFixed(2)) : '',
+          '' // KHSX sau QĐ để trống ở từng dòng linh kiện giống sheet ngày hiện tại
+        ];
+
+        slotsArr.forEach((v, i) => {
+          r.push(v > 0 ? v : '');
+          oldSumSlots[i] += v;
+          oldSumSlots_QD[i] += (v * effHsqd);
+        });
+        oldTotalQD += (thucHien * effHsqd);
+        r.push(thucHien > 0 ? thucHien : '');
+        oldSheetData.push(r);
+      });
+
+      // 1. Tổng số lượng chưa quy đổi
+      const oldTotalRow: any[] = [
+        'Tổng số lượng chưa quy đổi',
+        oldSumKHSX > 0 ? oldSumKHSX : '',
+        '',
+        oldSumTH > 0 ? oldSumTH : '',
+        oldSumKHSX > 0 ? Math.max(0, oldSumKHSX - oldSumTH) : '',
+        oldSumKHSX > 0 ? (oldSumTH / oldSumKHSX) : '',
+        '',
+        oldSumKHSX_QD > 0 ? Math.round(oldSumKHSX_QD) : ''
+      ];
+      oldSumSlots.forEach(s => oldTotalRow.push(s > 0 ? s : ''));
+      oldTotalRow.push(oldSumTH > 0 ? oldSumTH : '');
+      oldSheetData.push(oldTotalRow);
+
+      // 2. Sản phẩm quy đổi
+      const oldQdRow: any[] = ['Sản phẩm quy đổi', '', '', '', '', '', '', ''];
+      oldSumSlots_QD.forEach(s => oldQdRow.push(Math.round(s)));
+      oldQdRow.push(Math.round(oldTotalQD));
+      oldSheetData.push(oldQdRow);
+
+      // 3. Năng suất lao động (tính đúng theo mục tiêu nhân sự cả ngày như sheet ngày hiện tại)
+      const nowMsOld = Date.now();
+      const oldTlRow: any[] = ['Năng suất lao động', '', '', '', '', '', '', ''];
+      oldSumSlots_QD.forEach((s, i) => {
+        const slot = allDaySlots[i];
+        const isNightNextDaySlot = slot.start < 6;
+        const slotStartMs = isNightNextDaySlot
+          ? new Date(sY, sM - 1, sD + 1, slot.start, 0, 0, 0).getTime()
+          : new Date(sY, sM - 1, sD, slot.start, 0, 0, 0).getTime();
+        const workerCount = getWorkerCount(stageInfo.id, slot.label);
+        const tgt = allDayTargetQDsArr[i];
+        if (workerCount > 0 && tgt > 0 && slotStartMs <= nowMsOld) {
+          oldTlRow.push(s / tgt);
+        } else {
+          oldTlRow.push('');
+        }
+      });
+      const oldAvgProductivity = allDayElapsedTargetQDVal > 0 ? (oldTotalQD / allDayElapsedTargetQDVal) : '';
+      oldTlRow.push(oldAvgProductivity);
+      oldSheetData.push(oldTlRow);
+
+      // 4. Nhân sự mỗi giờ
+      const oldNhanSuRow: any[] = ['Nhân sự mỗi giờ', '', '', '', '', '', '', ''];
+      allDaySlots.forEach(s => {
+        oldNhanSuRow.push(getWorkerCount(stageInfo.id, s.label));
+      });
+      oldNhanSuRow.push('');
+      oldSheetData.push(oldNhanSuRow);
+
+      // 5. Số lượng sản phẩm quy đổi cần đạt được
+      const oldTgtRow: any[] = ['Số lượng sản phẩm quy đổi cần đạt được', '', '', '', '', '', '', ''];
+      allDayTargetQDsArr.forEach(t => oldTgtRow.push(t));
+      oldTgtRow.push(allDayTotalTargetVal);
+      oldSheetData.push(oldTgtRow);
+
+      const oldWs = XLSX.utils.aoa_to_sheet(oldSheetData);
+      const oldMergeArr = [
+        { s: { r: 0, c: 0 }, e: { r: 0, c: 8 + allDaySlots.length } },
+        { s: { r: 1, c: 0 }, e: { r: 2, c: 0 } },
+        { s: { r: 1, c: 1 }, e: { r: 2, c: 1 } },
+        { s: { r: 1, c: 2 }, e: { r: 2, c: 2 } },
+        { s: { r: 1, c: 3 }, e: { r: 2, c: 3 } },
+        { s: { r: 1, c: 4 }, e: { r: 2, c: 4 } },
+        { s: { r: 1, c: 5 }, e: { r: 2, c: 5 } },
+        { s: { r: 1, c: 6 }, e: { r: 2, c: 6 } },
+        { s: { r: 1, c: 7 }, e: { r: 2, c: 7 } },
+        { s: { r: 1, c: 8 }, e: { r: 1, c: 7 + allDaySlots.length } },
+        { s: { r: 1, c: 8 + allDaySlots.length }, e: { r: 2, c: 8 + allDaySlots.length } },
+      ];
+
+      const oldFrOffset = oldSheetData.length - 5;
+      [1, 2, 3, 4].forEach(i => {
+        oldMergeArr.push({ s: { r: oldFrOffset + i, c: 0 }, e: { r: oldFrOffset + i, c: 7 } });
+      });
+
+      oldWs['!merges'] = oldMergeArr;
+
+      const oldRange = XLSX.utils.decode_range(oldWs['!ref'] || 'A1:A1');
+      for (let R = 0; R <= oldRange.e.r; ++R) {
+        for (let C = 0; C <= oldRange.e.c; ++C) {
+          const addr = XLSX.utils.encode_cell({ r: R, c: C });
+          if (!oldWs[addr]) oldWs[addr] = { t: 's', v: '' };
+
+          if (R === 0) {
+            oldWs[addr].s = titleStyle;
+          } else if (R === 1 || R === 2) {
+            oldWs[addr].s = headerStyle;
+          } else {
+            let st: any = { ...dataStyle };
+
+            if (C === 2 && R < oldFrOffset) {
+              st = { ...st, alignment: { ...st.alignment, wrapText: true } };
+            }
+
+            if (R === oldFrOffset) {
+              st = { ...dataStyle, font: { ...dataStyle.font, bold: true, color: { rgb: "0000FF" } } };
+            } else if (R >= oldFrOffset + 1 && R <= oldFrOffset + 4) {
+              st = { ...dataStyle, font: { ...dataStyle.font, bold: true, color: { rgb: "0000FF" } } };
+              if (R === oldFrOffset + 4) {
+                st = { ...dataStyle, font: { ...dataStyle.font, bold: true } };
+              }
+              if (R === oldFrOffset + 3) {
+                st = { ...dataStyle, font: { ...dataStyle.font, bold: true }, fill: { fgColor: { rgb: "92D050" } } };
+              }
+            }
+
+            oldWs[addr].s = st;
+
+            if (typeof oldWs[addr].v === 'number') {
+              if (C === 5 && R <= oldFrOffset) {
+                oldWs[addr].z = '0%';
+              }
+              if (C >= 8 && R === oldFrOffset + 2) {
+                oldWs[addr].z = '0%';
+              }
+            }
+          }
+        }
+      }
+
+      const oldCols = [
+        { wch: 35 }, // 0: Tên linh kiện
+        { wch: 15 }, // 1: KHSX Lũy Kế Cũ
+        { wch: 34 }, // 2: Ghi chú
+        { wch: 11 }, // 3: Thực Hiện
+        { wch: 11 }, // 4: Còn Lại
+        { wch: 12 }, // 5: Tỉ lệ Hoàn Thành
+        { wch: 10 }, // 6: HSQĐ
+        { wch: 13 }, // 7: KHSX sau QĐ
+      ];
+      allDaySlots.forEach(() => oldCols.push({ wch: 10 }));
+      oldCols.push({ wch: 12 });
+      oldWs['!cols'] = oldCols;
+
+      const oldSheetName = `KHSX ${stageInfo.name} Cũ`.slice(0, 31);
+      XLSX.utils.book_append_sheet(wb, oldWs, oldSheetName);
+    }
   });
 
   if (wb.SheetNames.length > 0) {
@@ -11042,7 +11231,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                       exportHourlyProductionReport(effectiveHourlyTxs, parts, chartDate, effectiveHourlyGlazing);
                       setShowExportHourlyModal(false);
                     }}
-                    className="w-full py-4 bg-green-600 text-white rounded-xl font-bold text-lg uppercase hover:bg-green-700 active:scale-95 transition-all shadow-lg flex items-center justify-center gap-2"
+                    className="w-full py-4 bg-green-600 text-white rounded-xl font-bold text-lg uppercase hover:bg-green-700 active:scale-95 transition-all shadow-lg flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <FileSpreadsheet size={24} />
                     Xuất Báo Cáo
