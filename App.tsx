@@ -2830,6 +2830,13 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   const [showDeleteModal, setShowDeleteModal] = useState<string | null>(null);
   const [showEditModal, setShowEditModal] = useState<{ id: string, qty: number } | null>(null);
   const [showEditTimeModal, setShowEditTimeModal] = useState<{ id: string, timeStr: string } | null>(null);
+  const [selectedSubPoIds, setSelectedSubPoIds] = useState<Set<string>>(new Set());
+  const [showBatchEditTimeModal, setShowBatchEditTimeModal] = useState<{
+    mode: 'DATE_ONLY' | 'DATETIME';
+    dateStr: string;
+    dateTimeStr: string;
+  } | null>(null);
+  const [isSavingBatchTime, setIsSavingBatchTime] = useState(false);
   const [showEditProgressModal, setShowEditProgressModal] = useState<{
     id: string;
     partName: string;
@@ -3024,6 +3031,97 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
       }
     } else {
       alert('Mật khẩu quản trị không chính xác!');
+    }
+  };
+
+  const toggleSubPoSelect = (subId: string) => {
+    setSelectedSubPoIds(prev => {
+      const next = new Set(prev);
+      if (next.has(subId)) next.delete(subId);
+      else next.add(subId);
+      return next;
+    });
+  };
+
+  const toggleSelectAllSubPosInMaster = (subOrders: ProductionOrder[]) => {
+    setSelectedSubPoIds(prev => {
+      const next = new Set(prev);
+      const allSelected = subOrders.length > 0 && subOrders.every(s => next.has(s.id));
+      if (allSelected) {
+        subOrders.forEach(s => next.delete(s.id));
+      } else {
+        subOrders.forEach(s => next.add(s.id));
+      }
+      return next;
+    });
+  };
+
+  const openBatchEditTimeModal = () => {
+    if (selectedSubPoIds.size === 0) return;
+    const allPos = storageService.getProductionOrders();
+    const firstWithTime = allPos.find(p => selectedSubPoIds.has(p.id) && p.expectedCompletionTime);
+    const refDate = firstWithTime?.expectedCompletionTime ? new Date(firstWithTime.expectedCompletionTime) : new Date();
+    setShowBatchEditTimeModal({
+      mode: 'DATE_ONLY',
+      dateStr: format(refDate, 'yyyy-MM-dd'),
+      dateTimeStr: format(refDate, "yyyy-MM-dd'T'HH:mm")
+    });
+  };
+
+  const handleBatchUpdateSubPoTime = async () => {
+    if (!showBatchEditTimeModal || selectedSubPoIds.size === 0 || isSavingBatchTime) return;
+    const activeUser = currentUser || storageService.getCurrentUser();
+    const canEditTime = activeUser?.role === 'ADMIN' || Boolean(activeUser?.canEditPOTime);
+    if (!canEditTime && !storageService.verifyAdminPassword(password, activeUser)) {
+      alert('Mật khẩu quản trị không chính xác!');
+      return;
+    }
+
+    setIsSavingBatchTime(true);
+    try {
+      const allPos = storageService.getProductionOrders();
+      const poMap = new Map(allPos.map(p => [p.id, p]));
+      const updates: { id: string; expectedCompletionTime: number }[] = [];
+
+      if (showBatchEditTimeModal.mode === 'DATE_ONLY') {
+        if (!showBatchEditTimeModal.dateStr) return;
+        const [y, m, d] = showBatchEditTimeModal.dateStr.split('-').map(Number);
+        selectedSubPoIds.forEach(id => {
+          const po = poMap.get(id);
+          if (!po) return;
+          const oldDate = po.expectedCompletionTime ? new Date(po.expectedCompletionTime) : null;
+          const hours = oldDate ? oldDate.getHours() : 17;
+          const minutes = oldDate ? oldDate.getMinutes() : 0;
+          const newTs = new Date(y, m - 1, d, hours, minutes, 0, 0).getTime();
+          if (!isNaN(newTs)) {
+            updates.push({ id, expectedCompletionTime: newTs });
+          }
+        });
+      } else {
+        if (!showBatchEditTimeModal.dateTimeStr) return;
+        const newTs = new Date(showBatchEditTimeModal.dateTimeStr).getTime();
+        if (isNaN(newTs)) return;
+        selectedSubPoIds.forEach(id => {
+          if (poMap.has(id)) {
+            updates.push({ id, expectedCompletionTime: newTs });
+          }
+        });
+      }
+
+      if (updates.length > 0) {
+        await storageService.updateBatchSubPoTime(updates);
+        onUpdate();
+        setPoFeedback({
+          message: `✓ Đã cập nhật thời gian dự kiến hoàn thành cho ${updates.length} PO con và đồng bộ lên Supabase!`,
+          type: 'success'
+        });
+        setTimeout(() => setPoFeedback(null), 5000);
+      }
+      setSelectedSubPoIds(new Set());
+      setShowBatchEditTimeModal(null);
+      setPassword("");
+    } finally {
+      setIsSavingBatchTime(false);
     }
   };
 
@@ -3645,15 +3743,87 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                         </button>
                       </td>
                     </tr>
+                    {isExpanded && subOrders.length > 0 && (() => {
+                      const allSubSelected = subOrders.every(s => selectedSubPoIds.has(s.id));
+                      const selectedInMaster = subOrders.filter(s => selectedSubPoIds.has(s.id)).length;
+                      return (
+                        <tr className="bg-blue-50/40 border-y border-blue-100">
+                          <td colSpan={11} className="px-8 py-2.5 pl-16">
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                              <label className="inline-flex items-center gap-2.5 cursor-pointer select-none text-xs font-bold text-gray-700 hover:text-blue-700">
+                                <input
+                                  type="checkbox"
+                                  checked={allSubSelected}
+                                  onChange={() => toggleSelectAllSubPosInMaster(subOrders)}
+                                  className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                                />
+                                <span>
+                                  Chọn tất cả PO con ({subOrders.length})
+                                  {selectedInMaster > 0 && (
+                                    <span className="ml-2 px-2 py-0.5 bg-blue-100 text-blue-700 rounded-full text-[11px]">
+                                      Đã chọn {selectedInMaster}
+                                    </span>
+                                  )}
+                                </span>
+                              </label>
+                              {selectedInMaster > 0 && (
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={openBatchEditTimeModal}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold shadow-sm transition-all cursor-pointer"
+                                  >
+                                    <Calendar size={14} />
+                                    <span>Sửa ngày dự kiến ({selectedInMaster} PO)</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedSubPoIds(prev => {
+                                        const next = new Set(prev);
+                                        subOrders.forEach(s => next.delete(s.id));
+                                        return next;
+                                      });
+                                    }}
+                                    className="px-2.5 py-1.5 bg-white hover:bg-gray-100 text-gray-600 border border-gray-200 rounded-lg text-xs font-bold transition-all cursor-pointer"
+                                  >
+                                    Bỏ chọn
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })()}
                     {isExpanded && subOrders.sort((a, b) => {
                       const orderA = STAGES.findIndex(s => s.id === a.stageId);
                       const orderB = STAGES.findIndex(s => s.id === b.stageId);
                       return orderB - orderA; // order from latest stage (Painting) down to earliest (Mechanics like Laser)
                     }).map((sub, subIdx) => {
                       const progress = sub.status === 'COMPLETED' ? 100 : (sub.producedQuantity / sub.targetQuantity) * 100;
+                      const isSubSelected = selectedSubPoIds.has(sub.id);
                       return (
-                        <tr key={`${sub.id}-${subIdx}`} className="text-base text-gray-600 bg-gray-50/50">
-                          <td className="px-8 py-4 pl-16 font-mono opacity-50 text-sm">{sub.id}</td>
+                        <tr
+                          key={`${sub.id}-${subIdx}`}
+                          className={cn(
+                            "text-base text-gray-600 transition-colors",
+                            isSubSelected ? "bg-blue-50/70" : "bg-gray-50/50"
+                          )}
+                        >
+                          <td className="px-8 py-4 pl-16 font-mono text-sm">
+                            <div className="flex items-center gap-3">
+                              <input
+                                type="checkbox"
+                                checked={isSubSelected}
+                                onChange={() => toggleSubPoSelect(sub.id)}
+                                onClick={(e) => e.stopPropagation()}
+                                className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0"
+                                title="Tick chọn PO con này để sửa ngày dự kiến hàng loạt"
+                              />
+                              <span className="opacity-60">{sub.id}</span>
+                            </div>
+                          </td>
                           <td className="px-8 py-4 text-xl">
                             {getProcessValue(parts.find(p => p.id === sub.partId)?.name, parts.find(p => p.id === sub.partId), sub.stageId as StageId, 'OUT')}
                           </td>
@@ -3789,6 +3959,40 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
         </div>
       </div>
 
+      {/* Floating Batch Action Bar when multiple sub-POs selected */}
+      <AnimatePresence>
+        {selectedSubPoIds.size > 0 && (
+          <motion.div
+            initial={{ y: 40, opacity: 0 }}
+            animate={{ y: 0, opacity: 1 }}
+            exit={{ y: 40, opacity: 0 }}
+            className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[90] bg-gray-900 text-white px-5 py-3 rounded-2xl shadow-2xl border border-gray-700 flex flex-wrap items-center gap-4"
+          >
+            <div className="flex items-center gap-2 text-sm font-bold">
+              <span className="px-2.5 py-0.5 bg-blue-600 rounded-full text-xs font-black">{selectedSubPoIds.size}</span>
+              <span>PO con đang được chọn</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={openBatchEditTimeModal}
+                className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold uppercase tracking-wide transition-all cursor-pointer shadow-md"
+              >
+                <Calendar size={15} />
+                <span>Chỉnh ngày dự kiến ({selectedSubPoIds.size})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedSubPoIds(new Set())}
+                className="px-3 py-2 bg-gray-800 hover:bg-gray-700 text-gray-200 rounded-xl text-xs font-bold transition-all cursor-pointer"
+              >
+                Bỏ chọn tất cả
+              </button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Delete Confirmation Modal */}
       <AnimatePresence>
         {showDeleteModal && (
@@ -3896,6 +4100,142 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                     className="flex-1 py-4 bg-blue-600 text-white rounded-lg font-bold text-sm uppercase hover:bg-blue-700 transition-all shadow-lg disabled:opacity-50"
                   >
                     Cập nhật
+                  </button>
+                </div>
+              </motion.div>
+            </div>
+          );
+        })()}
+      </AnimatePresence>
+
+      {/* Batch Edit PO Time Modal */}
+      <AnimatePresence>
+        {showBatchEditTimeModal && (() => {
+          const activeUser = currentUser || storageService.getCurrentUser();
+          const canEditTime = activeUser?.role === 'ADMIN' || Boolean(activeUser?.canEditPOTime);
+          const isValidInput = showBatchEditTimeModal.mode === 'DATE_ONLY'
+            ? Boolean(showBatchEditTimeModal.dateStr)
+            : Boolean(showBatchEditTimeModal.dateTimeStr);
+          return (
+            <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+              <motion.div
+                initial={{ scale: 0.9, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                exit={{ scale: 0.9, opacity: 0 }}
+                className="bg-white rounded-2xl p-8 max-w-md w-full shadow-2xl space-y-5"
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 text-blue-600">
+                    <Calendar size={28} />
+                    <div>
+                      <h3 className="text-xl font-bold text-gray-900">Sửa ngày dự kiến hàng loạt</h3>
+                      <p className="text-xs font-semibold text-blue-600 mt-0.5">
+                        Áp dụng cho {selectedSubPoIds.size} PO con đã tick chọn
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => { setShowBatchEditTimeModal(null); setPassword(''); }}
+                    className="p-2 text-gray-400 hover:text-gray-600 rounded-lg hover:bg-gray-100"
+                  >
+                    <X size={20} />
+                  </button>
+                </div>
+
+                {/* Mode selector */}
+                <div className="grid grid-cols-2 gap-2 p-1 bg-gray-100 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => setShowBatchEditTimeModal({ ...showBatchEditTimeModal, mode: 'DATE_ONLY' })}
+                    className={cn(
+                      "py-2 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer",
+                      showBatchEditTimeModal.mode === 'DATE_ONLY'
+                        ? "bg-white text-blue-600 shadow-sm"
+                        : "text-gray-600 hover:text-gray-900"
+                    )}
+                  >
+                    Chỉ đổi Ngày (giữ nguyên giờ)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowBatchEditTimeModal({ ...showBatchEditTimeModal, mode: 'DATETIME' })}
+                    className={cn(
+                      "py-2 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer",
+                      showBatchEditTimeModal.mode === 'DATETIME'
+                        ? "bg-white text-blue-600 shadow-sm"
+                        : "text-gray-600 hover:text-gray-900"
+                    )}
+                  >
+                    Đổi cả Ngày & Giờ chung
+                  </button>
+                </div>
+
+                <div className="space-y-4">
+                  {showBatchEditTimeModal.mode === 'DATE_ONLY' ? (
+                    <div className="space-y-2">
+                      <label className="text-xs font-bold uppercase opacity-60">Chọn ngày dự kiến hoàn thành mới</label>
+                      <input
+                        type="date"
+                        value={showBatchEditTimeModal.dateStr}
+                        onChange={e => setShowBatchEditTimeModal({ ...showBatchEditTimeModal, dateStr: e.target.value })}
+                        className="w-full p-4 rounded-lg border border-gray-200 focus:border-blue-500 outline-none text-lg font-bold"
+                      />
+                      <p className="text-xs text-gray-500">
+                        Mỗi PO con sẽ nhảy sang ngày đã chọn và giữ nguyên khung giờ:phút riêng của từng PO.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <label className="text-xs font-bold uppercase opacity-60">Chọn ngày & giờ dự kiến hoàn thành chung</label>
+                      <input
+                        type="datetime-local"
+                        value={showBatchEditTimeModal.dateTimeStr}
+                        onChange={e => setShowBatchEditTimeModal({ ...showBatchEditTimeModal, dateTimeStr: e.target.value })}
+                        className="w-full p-4 rounded-lg border border-gray-200 focus:border-blue-500 outline-none text-lg font-bold"
+                      />
+                      <p className="text-xs text-gray-500">
+                        Tất cả PO con đã chọn sẽ cập nhật cùng một mốc ngày và giờ này.
+                      </p>
+                    </div>
+                  )}
+
+                  {canEditTime ? (
+                    <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-semibold text-emerald-800 flex items-center gap-2">
+                      <CheckCircle2 size={16} className="text-emerald-600 flex-shrink-0" />
+                      <span>Tài khoản của bạn ({activeUser?.username || 'Admin'}) có quyền sửa ngày hoàn thành PO không cần mật khẩu.</span>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <label className="text-xs font-bold uppercase opacity-50">Mật khẩu xác nhận (Admin)</label>
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        value={password}
+                        onChange={e => setPassword(e.target.value)}
+                        className="w-full p-4 rounded-lg border border-gray-200 focus:border-blue-500 outline-none text-lg"
+                        placeholder="Nhập mật khẩu..."
+                        onKeyDown={(e) => e.key === 'Enter' && handleBatchUpdateSubPoTime()}
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => { setShowBatchEditTimeModal(null); setPassword(''); }}
+                    className="flex-1 py-3.5 bg-gray-100 rounded-lg font-bold text-sm uppercase hover:bg-gray-200 transition-all cursor-pointer"
+                  >
+                    Hủy
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleBatchUpdateSubPoTime}
+                    disabled={!isValidInput || (!canEditTime && !password) || isSavingBatchTime}
+                    className="flex-1 py-3.5 bg-blue-600 text-white rounded-lg font-bold text-sm uppercase hover:bg-blue-700 transition-all shadow-lg disabled:opacity-50 cursor-pointer flex items-center justify-center gap-2"
+                  >
+                    {isSavingBatchTime ? 'Đang lưu...' : `Cập nhật (${selectedSubPoIds.size} PO)`}
                   </button>
                 </div>
               </motion.div>

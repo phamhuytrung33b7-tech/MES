@@ -5208,6 +5208,32 @@ export const storageService = {
     await persistProductionOrdersToSupabase([targetPo]);
   },
 
+  async updateBatchSubPoTime(updates: { id: string; expectedCompletionTime: number }[]) {
+    if (!updates || updates.length === 0) return;
+    const pos = this.getProductionOrders();
+    const updateMap = new Map(updates.map(u => [u.id, u.expectedCompletionTime]));
+    const updatedList: ProductionOrder[] = [];
+
+    pos.forEach(targetPo => {
+      const newExpectedTime = updateMap.get(targetPo.id);
+      if (newExpectedTime === undefined || isNaN(newExpectedTime)) return;
+
+      if (targetPo.expectedCompletionTime && targetPo.plannedStartTime) {
+        const timeDiff = newExpectedTime - targetPo.expectedCompletionTime;
+        targetPo.plannedStartTime += timeDiff;
+      } else if (!targetPo.plannedStartTime) {
+        targetPo.plannedStartTime = newExpectedTime - (targetPo.leadTime ? targetPo.leadTime * 1000 : 0);
+      }
+      targetPo.expectedCompletionTime = newExpectedTime;
+      updatedList.push(targetPo);
+    });
+
+    if (updatedList.length > 0) {
+      this.saveProductionOrders(pos);
+      await persistProductionOrdersToSupabase(updatedList);
+    }
+  },
+
   async updateSubPoProgress(id: string, producedQuantity: number, exportedQuantity: number) {
     const pos = this.getProductionOrders();
     const targetPo = pos.find(p => p.id === id);
