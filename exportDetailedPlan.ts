@@ -803,6 +803,23 @@ export const exportDetailedProductionPlan = (
         const normSteps = findNormStepsForExport(p.partId, p.partName, stageInfo.id);
         const stepCalc = calculateStageStepDuration(normSteps, 1, stageInfo.id, allMachineStatuses);
 
+        // Gom tổng thời gian trên từng máy (phòng trường hợp cùng 1 máy xuất hiện ở các bước không liền kề)
+        const machineDemandMap = new Map<string, { machineKey: string; machineDisplay: string; timeSec: number }>();
+        stepCalc.blocks.forEach(b => {
+          if (!b.machineKey) return;
+          const prev = machineDemandMap.get(b.machineKey);
+          if (prev) {
+            prev.timeSec += b.timeSec;
+          } else {
+            machineDemandMap.set(b.machineKey, {
+              machineKey: b.machineKey,
+              machineDisplay: b.machineDisplay || normalizeMachineDisplay(b.machineKey),
+              timeSec: b.timeSec
+            });
+          }
+        });
+        const machineDemandBlocks = Array.from(machineDemandMap.values());
+
         if (stepCalc.redirectedMachines.length > 0 && netToProducePerDay.some(q => q > 0)) {
           stepCalc.redirectedMachines.forEach(r => {
             const evKey = `REDIRECT|${planUnit.modelDisplayLabel}|${p.partName}|${r.from}|${r.to}`;
@@ -852,7 +869,7 @@ export const exportDetailedProductionPlan = (
           }
 
           // Không có định mức máy/bước (vd: Dán Kính hoặc LK chưa gán máy) -> chỉ kiểm tra Chủ Nhật nếu stage có config
-          if (stepCalc.blocks.length === 0) {
+          if (machineDemandBlocks.length === 0) {
             let targetIdx = dIdx;
             while (targetIdx < dayDates.length) {
               const targetDate = dayDates[targetIdx];
@@ -888,43 +905,85 @@ export const exportDetailedProductionPlan = (
 
           // Có định mức từng bước theo máy -> phân bổ theo năng lực thực tế từng máy mỗi ngày
           let tIdx = dIdx;
+          let overflowBottleneckMachines: string[] = [];
+          let overflowDueToOffDay = false;
+          let lastSpilloverFromStr = dStr;
+
           while (remToAlloc > 0 && tIdx < dayDates.length) {
             const targetDate = dayDates[tIdx];
             const targetStr = format(targetDate, 'dd/MM/yyyy');
 
             let maxFit = remToAlloc;
-            let bottleneckMachine = stepCalc.blocks[0]?.machineDisplay || stepCalc.blocks[0]?.machineKey || '';
-            for (const b of stepCalc.blocks) {
+            const fitByBlock = machineDemandBlocks.map(b => {
               const remSec = getMachineRemainingSec(b.machineKey, targetDate);
               const fitOnMachine = b.timeSec > 0 ? Math.floor(remSec / b.timeSec) : remToAlloc;
-              if (fitOnMachine < maxFit) {
-                maxFit = fitOnMachine;
-                bottleneckMachine = b.machineDisplay || b.machineKey;
+              return {
+                machineName: b.machineDisplay || b.machineKey,
+                fitOnMachine
+              };
+            });
+            for (const fb of fitByBlock) {
+              if (fb.fitOnMachine < maxFit) {
+                maxFit = fb.fitOnMachine;
               }
             }
 
             if (maxFit > 0) {
               const take = Math.min(remToAlloc, maxFit);
               allocatedProdPerDay[tIdx] += take;
-              stepCalc.blocks.forEach(b => {
+              machineDemandBlocks.forEach(b => {
                 addMachineUsedSec(b.machineKey, b.machineDisplay, targetDate, take * b.timeSec);
               });
               if (tIdx > dIdx) {
                 isRolloverCell[tIdx] = true;
+                const machineLabel = overflowDueToOffDay
+                  ? `${stageInfo.sheetName} (Nghỉ ca)`
+                  : (overflowBottleneckMachines.length > 0
+                      ? overflowBottleneckMachines.join(', ')
+                      : machineDemandBlocks.map(b => b.machineDisplay).join(', '));
+                const detailText = overflowDueToOffDay
+                  ? `Ngày ${lastSpilloverFromStr} nghỉ / không có ca làm việc -> đẩy ${take} cái sang ${targetStr}`
+                  : `Quá tải năng lực ngày trước -> đẩy ${take} cái sang ${targetStr}`;
                 capacityEvents.push({
                   type: 'ROLLOVER',
                   model: planUnit.modelDisplayLabel,
                   partName: p.partName,
-                  machine: bottleneckMachine,
-                  fromDate: dStr,
+                  machine: machineLabel,
+                  fromDate: lastSpilloverFromStr,
                   toDate: targetStr,
                   qty: take,
-                  detail: `Quá tải năng lực ngày trước -> đẩy ${take} cái sang ${targetStr}`
+                  detail: detailText
                 });
               }
               remToAlloc -= take;
               if (remToAlloc > 0) {
                 isOverloadCell[tIdx] = true;
+              }
+            }
+
+            // Nếu sau ngày targetDate vẫn còn sản lượng chưa xếp được -> ghi nhận đúng máy gây nghẽn trên ngày targetDate
+            if (remToAlloc > 0) {
+              const stageAvailOnTarget = stageShiftConfig
+                ? storageService.getStageDailyAvailableSeconds(targetDate, stageInfo.id, allShiftConfigs)
+                : 8 * 3600;
+              if (stageAvailOnTarget <= 0) {
+                if (overflowBottleneckMachines.length === 0) {
+                  overflowDueToOffDay = true;
+                  lastSpilloverFromStr = targetStr;
+                }
+              } else {
+                overflowDueToOffDay = false;
+                lastSpilloverFromStr = targetStr;
+                const bottlenecksOnTarget = Array.from(
+                  new Set(
+                    fitByBlock
+                      .filter(fb => fb.fitOnMachine === maxFit)
+                      .map(fb => fb.machineName)
+                  )
+                );
+                if (bottlenecksOnTarget.length > 0) {
+                  overflowBottleneckMachines = bottlenecksOnTarget;
+                }
               }
             }
             tIdx++;
@@ -934,15 +993,18 @@ export const exportDetailedProductionPlan = (
             const lastIdx = dayDates.length - 1;
             allocatedProdPerDay[lastIdx] += remToAlloc;
             isOverloadCell[lastIdx] = true;
-            stepCalc.blocks.forEach(b => {
+            machineDemandBlocks.forEach(b => {
               addMachineUsedSec(b.machineKey, b.machineDisplay, dayDates[lastIdx], remToAlloc * b.timeSec);
             });
             const lastStr = format(dayDates[lastIdx], 'dd/MM/yyyy');
+            const overloadMachineLabel = overflowBottleneckMachines.length > 0
+              ? overflowBottleneckMachines.join(', ')
+              : machineDemandBlocks.map(b => b.machineDisplay).join(', ');
             capacityEvents.push({
               type: 'OVERLOAD',
               model: planUnit.modelDisplayLabel,
               partName: p.partName,
-              machine: stepCalc.blocks.map(b => b.machineDisplay).join(', '),
+              machine: overloadMachineLabel,
               fromDate: dStr,
               toDate: `Sau ${lastStr}`,
               qty: remToAlloc,
