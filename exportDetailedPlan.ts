@@ -1,7 +1,7 @@
 import * as XLSX from 'xlsx-js-style';
 import { format, addDays, isSameDay, startOfDay, endOfDay } from 'date-fns';
-import { ProductionOrder, Part, InventoryItem, ModelBOMDefinition, BOMDefinitionV2, StageId, GlazingPlan, GlazingPlanNorm } from './types';
-import { storageService } from './storage';
+import { ProductionOrder, Part, InventoryItem, ModelBOMDefinition, BOMDefinitionV2, StageId, GlazingPlan, GlazingPlanNorm, ProductivityNorm } from './types';
+import { storageService, calculateStageStepDuration, formatHoursMinutes, normalizeMachineKey, normalizeMachineDisplay } from './storage';
 
 export interface ExportPlanOptions {
   reportDateStr?: string; // YYYY-MM-DD
@@ -19,6 +19,9 @@ interface ModelStagePart {
 interface CellPlanMeta {
   isCoveredFull?: boolean;
   isPartialDeducted?: boolean;
+  isCapacityRollover?: boolean;
+  isCapacityOverload?: boolean;
+  isBrokenMachine?: boolean;
   displayVal?: string;
   originalQty?: number;
   usedInv?: number;
@@ -417,7 +420,83 @@ export const exportDetailedProductionPlan = (
     return 1;
   };
 
+  // Tải cấu hình ca làm việc, định mức bước máy & trạng thái máy hư
+  const allShiftConfigs = storageService.getShiftConfigs();
+  const allMachineNorms = storageService.getNorms();
+  const allMachineStatuses = storageService.getMachineStatuses();
+
+  const normalizeStepLookup = (s: any): string => {
+    if (!s) return '';
+    return String(s)
+      .replace(/\u00A0/g, ' ')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/g, 'd')
+      .replace(/Đ/g, 'd')
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '');
+  };
+
+  const findNormStepsForExport = (partId: string, partName: string, stageId: StageId): ProductivityNorm[] => {
+    const sortSteps = (list: ProductivityNorm[]) => [...list].sort((a, b) => (a.stepOrder ?? 0) - (b.stepOrder ?? 0));
+    let matches = allMachineNorms.filter(n => n.stageId === stageId && n.partId === partId);
+    if (matches.length > 0) return sortSteps(matches);
+    const upperId = (partId || '').trim().toUpperCase();
+    matches = allMachineNorms.filter(n => n.stageId === stageId && n.partId.trim().toUpperCase() === upperId);
+    if (matches.length > 0) return sortSteps(matches);
+    const cleanName = normalizeStepLookup(partName);
+    if (cleanName) {
+      matches = allMachineNorms.filter(n => n.stageId === stageId && (
+        normalizeStepLookup(n.partId) === cleanName ||
+        (n.partName && normalizeStepLookup(n.partName) === cleanName)
+      ));
+      if (matches.length > 0) return sortSteps(matches);
+    }
+    const cleanId = normalizeStepLookup(partId);
+    if (cleanId) {
+      return sortSteps(allMachineNorms.filter(n => n.stageId === stageId && normalizeStepLookup(n.partId) === cleanId));
+    }
+    return [];
+  };
+
   filteredStages.forEach(stageInfo => {
+    const stageShiftConfig = allShiftConfigs.find(c => c.stageId === stageInfo.id);
+    const discoveredMachines = storageService
+      .getDiscoveredMachines(allMachineNorms, allMachineStatuses)
+      .filter(m => m.stageId === stageInfo.id);
+
+    // Track per-machine daily used seconds: key = `${machineKey}::${dateStr}`
+    const machineDailyUsedSec = new Map<string, number>();
+    const machineDailyDisplay = new Map<string, string>();
+    discoveredMachines.forEach(m => machineDailyDisplay.set(m.machineKey, m.machineName));
+
+    const getMachineRemainingSec = (mKey: string, dObj: Date): number => {
+      const dStr = format(dObj, 'yyyy-MM-dd');
+      const avail = storageService.getMachineDailyAvailableSeconds(stageInfo.id, mKey, dObj, allShiftConfigs, allMachineStatuses);
+      if (avail <= 0) return 0;
+      const used = machineDailyUsedSec.get(`${mKey}::${dStr}`) || 0;
+      return Math.max(0, avail - used);
+    };
+
+    const addMachineUsedSec = (mKey: string, mDisplay: string, dObj: Date, sec: number) => {
+      if (sec <= 0) return;
+      const dStr = format(dObj, 'yyyy-MM-dd');
+      const k = `${mKey}::${dStr}`;
+      machineDailyUsedSec.set(k, (machineDailyUsedSec.get(k) || 0) + sec);
+      if (!machineDailyDisplay.has(mKey)) machineDailyDisplay.set(mKey, mDisplay || mKey);
+    };
+
+    const capacityEvents: {
+      type: 'BROKEN' | 'REDIRECT' | 'ROLLOVER' | 'OVERLOAD';
+      model: string;
+      partName: string;
+      machine: string;
+      fromDate: string;
+      toDate: string;
+      qty: number;
+      detail: string;
+    }[] = [];
+    const seenEventKeys = new Set<string>();
     interface StagePlanUnit {
       planId: string;
       modelId: string;
@@ -660,25 +739,22 @@ export const exportDetailedProductionPlan = (
 
         const metaList: { colIdx: number; meta: CellPlanMeta }[] = [];
 
-        // Process each date column in chronological order
+        // Bước 1: Tính nhu cầu thô & trừ Tồn line theo thứ tự ngày
+        const rawNeedPerDay = new Array<number>(dayDates.length).fill(0);
+        const invCoveredPerDay = new Array<number>(dayDates.length).fill(0);
+        const netToProducePerDay = new Array<number>(dayDates.length).fill(0);
+
         dayDates.forEach((d, dIdx) => {
           const dStr = format(d, 'yyyy-MM-dd');
-          const colIdx = 5 + dIdx; // 5 columns before dates: Model, Tên LK, Định mức, HSQĐ, Tồn line
-          
-          const isPastDate = d < startOfDay(baseDate);
-          const isTodayDate = isSameDay(d, baseDate);
-
           let dayKhsxQty = 0;
 
           if (planUnit.glazingDateStr) {
-            // Kế hoạch dán kính: ngày chạy chính là Hạn (expectedCompletionTime / targetCompletionTime)
             if (planUnit.glazingDateStr === dStr) {
               const totalTarget = Math.round(p.norm * planUnit.planQty);
               const doneQty = planUnit.glazingProducedQuantities?.[p.partId] || 0;
-              dayKhsxQty = Math.max(0, totalTarget - doneQty); // Tự động trừ số lượng đã in/làm
+              dayKhsxQty = Math.max(0, totalTarget - doneQty);
             }
           } else {
-            // Find matching sub-POs for this plan unit and part on this date
             const cleanPId = p.partId.trim().toUpperCase();
             const cleanPName = (p.partName || '').trim().toUpperCase();
             const matchingSubPOs = planUnit.subPOs.filter(sub => {
@@ -692,72 +768,250 @@ export const exportDetailedProductionPlan = (
               dayKhsxQty = matchingSubPOs.reduce((sum, sub) => {
                 if (sub.status === 'COMPLETED') return sum;
                 const remQty = Math.max(0, sub.targetQuantity - (sub.producedQuantity || 0));
-                return sum + remQty; // Tự động trừ số lượng đã hoàn thành của lệnh PO
+                return sum + remQty;
               }, 0);
             } else if (planUnit.subPOs.length === 0 && format(new Date(planUnit.orderDate), 'yyyy-MM-dd') === dStr) {
               dayKhsxQty = Math.max(0, Math.round(p.norm * planUnit.planQty));
             }
           }
 
-          // Tích lũy vào tổng sản lượng chưa quy đổi và quy đổi của cột ngày này
+          rawNeedPerDay[dIdx] = dayKhsxQty;
           if (dayKhsxQty > 0) {
-            colSumUnconverted[dIdx] += dayKhsxQty;
-            colSumConverted[dIdx] += (dayKhsxQty * (hsqdVal > 0 ? hsqdVal : 1));
-          }
-
-          if (dayKhsxQty === 0) {
-            rowData.push('');
-            metaList.push({ colIdx, meta: { isPastDate, isTodayDate } });
-          } else {
             let remInventory = remainingInventoryMap.get(p.partId) || 0;
-
             if (remInventory >= dayKhsxQty) {
-              // CASE 1: Inventory fully covers KHSX (Tồn >= KHSX)
               remInventory -= dayKhsxQty;
               remainingInventoryMap.set(p.partId, remInventory);
-              const displayStr = `(${dayKhsxQty})`;
-              rowData.push(displayStr);
-              metaList.push({
-                colIdx,
-                meta: {
-                  isCoveredFull: true,
-                  displayVal: displayStr,
-                  originalQty: dayKhsxQty,
-                  isPastDate,
-                  isTodayDate
-                }
-              });
-            } else if (remInventory > 0 && remInventory < dayKhsxQty) {
-              // CASE 2: Inventory partially covers KHSX (0 < Tồn < KHSX)
-              const usedInv = remInventory;
-              remInventory = 0; // inventory fully exhausted
+              invCoveredPerDay[dIdx] = dayKhsxQty;
+              netToProducePerDay[dIdx] = 0;
+            } else if (remInventory > 0) {
+              invCoveredPerDay[dIdx] = remInventory;
+              netToProducePerDay[dIdx] = dayKhsxQty - remInventory;
               remainingInventoryMap.set(p.partId, 0);
-              const remainingNeeded = dayKhsxQty - usedInv;
-              const displayFormulaText = `${dayKhsxQty} - ${usedInv} = ${remainingNeeded}`;
-              rowData.push(displayFormulaText);
-              metaList.push({
-                colIdx,
-                meta: {
-                  isPartialDeducted: true,
-                  displayVal: displayFormulaText,
-                  originalQty: dayKhsxQty,
-                  usedInv,
-                  remainingNeeded,
-                  isPastDate,
-                  isTodayDate
-                }
-              });
             } else {
-              // CASE 3: No inventory left (Tồn = 0)
-              rowData.push(dayKhsxQty);
-              metaList.push({
-                colIdx,
-                meta: {
-                  isPastDate,
-                  isTodayDate
-                }
+              invCoveredPerDay[dIdx] = 0;
+              netToProducePerDay[dIdx] = dayKhsxQty;
+            }
+          }
+        });
+
+        // Bước 2: Phân bổ sản xuất thực tế theo năng lực khả dụng của máy từng ngày & đẩy phần vượt sang ngày làm việc kế tiếp
+        const allocatedProdPerDay = new Array<number>(dayDates.length).fill(0);
+        const isRolloverCell = new Array<boolean>(dayDates.length).fill(false);
+        const isOverloadCell = new Array<boolean>(dayDates.length).fill(false);
+        const isBrokenCell = new Array<boolean>(dayDates.length).fill(false);
+
+        const normSteps = findNormStepsForExport(p.partId, p.partName, stageInfo.id);
+        const stepCalc = calculateStageStepDuration(normSteps, 1, stageInfo.id, allMachineStatuses);
+
+        if (stepCalc.redirectedMachines.length > 0 && netToProducePerDay.some(q => q > 0)) {
+          stepCalc.redirectedMachines.forEach(r => {
+            const evKey = `REDIRECT|${planUnit.modelDisplayLabel}|${p.partName}|${r.from}|${r.to}`;
+            if (!seenEventKeys.has(evKey)) {
+              seenEventKeys.add(evKey);
+              capacityEvents.push({
+                type: 'REDIRECT',
+                model: planUnit.modelDisplayLabel,
+                partName: p.partName,
+                machine: `${r.from} -> ${r.to}`,
+                fromDate: '-',
+                toDate: '-',
+                qty: netToProducePerDay.reduce((a, b) => a + b, 0),
+                detail: `Chuyển tự động từ máy hư ${r.from} sang ${r.to}${r.reason ? ` (${r.reason})` : ''}`
               });
             }
+          });
+        }
+
+        dayDates.forEach((d, dIdx) => {
+          let remToAlloc = netToProducePerDay[dIdx];
+          if (remToAlloc <= 0) return;
+
+          const dStr = format(d, 'dd/MM/yyyy');
+
+          // Trường hợp có máy hư chưa chọn máy thay thế -> cảnh báo nổi bật và giữ nguyên trên ngày dự kiến
+          if (stepCalc.unresolvedBrokenMachines.length > 0) {
+            allocatedProdPerDay[dIdx] += remToAlloc;
+            isBrokenCell[dIdx] = true;
+            stepCalc.unresolvedBrokenMachines.forEach(ub => {
+              const evKey = `BROKEN|${planUnit.modelDisplayLabel}|${p.partName}|${ub.name}|${dStr}`;
+              if (!seenEventKeys.has(evKey)) {
+                seenEventKeys.add(evKey);
+                capacityEvents.push({
+                  type: 'BROKEN',
+                  model: planUnit.modelDisplayLabel,
+                  partName: p.partName,
+                  machine: ub.name,
+                  fromDate: dStr,
+                  toDate: 'Chưa xếp máy',
+                  qty: remToAlloc,
+                  detail: `Máy ${ub.name} đang HƯ chưa có máy thay thế${ub.reason ? ` (${ub.reason})` : ''}`
+                });
+              }
+            });
+            return;
+          }
+
+          // Không có định mức máy/bước (vd: Dán Kính hoặc LK chưa gán máy) -> chỉ kiểm tra Chủ Nhật nếu stage có config
+          if (stepCalc.blocks.length === 0) {
+            let targetIdx = dIdx;
+            while (targetIdx < dayDates.length) {
+              const targetDate = dayDates[targetIdx];
+              const stageAvail = stageShiftConfig
+                ? storageService.getStageDailyAvailableSeconds(targetDate, stageInfo.id, allShiftConfigs)
+                : 8 * 3600;
+              if (stageAvail > 0) {
+                allocatedProdPerDay[targetIdx] += remToAlloc;
+                if (targetIdx > dIdx) {
+                  isRolloverCell[targetIdx] = true;
+                  capacityEvents.push({
+                    type: 'ROLLOVER',
+                    model: planUnit.modelDisplayLabel,
+                    partName: p.partName,
+                    machine: stageInfo.sheetName,
+                    fromDate: dStr,
+                    toDate: format(targetDate, 'dd/MM/yyyy'),
+                    qty: remToAlloc,
+                    detail: `Ngày ${dStr} nghỉ / không có ca làm việc -> dời sang ${format(targetDate, 'dd/MM/yyyy')}`
+                  });
+                }
+                remToAlloc = 0;
+                break;
+              }
+              targetIdx++;
+            }
+            if (remToAlloc > 0) {
+              allocatedProdPerDay[dIdx] += remToAlloc;
+              isOverloadCell[dIdx] = true;
+            }
+            return;
+          }
+
+          // Có định mức từng bước theo máy -> phân bổ theo năng lực thực tế từng máy mỗi ngày
+          let tIdx = dIdx;
+          while (remToAlloc > 0 && tIdx < dayDates.length) {
+            const targetDate = dayDates[tIdx];
+            const targetStr = format(targetDate, 'dd/MM/yyyy');
+
+            let maxFit = remToAlloc;
+            let bottleneckMachine = stepCalc.blocks[0]?.machineDisplay || stepCalc.blocks[0]?.machineKey || '';
+            for (const b of stepCalc.blocks) {
+              const remSec = getMachineRemainingSec(b.machineKey, targetDate);
+              const fitOnMachine = b.timeSec > 0 ? Math.floor(remSec / b.timeSec) : remToAlloc;
+              if (fitOnMachine < maxFit) {
+                maxFit = fitOnMachine;
+                bottleneckMachine = b.machineDisplay || b.machineKey;
+              }
+            }
+
+            if (maxFit > 0) {
+              const take = Math.min(remToAlloc, maxFit);
+              allocatedProdPerDay[tIdx] += take;
+              stepCalc.blocks.forEach(b => {
+                addMachineUsedSec(b.machineKey, b.machineDisplay, targetDate, take * b.timeSec);
+              });
+              if (tIdx > dIdx) {
+                isRolloverCell[tIdx] = true;
+                capacityEvents.push({
+                  type: 'ROLLOVER',
+                  model: planUnit.modelDisplayLabel,
+                  partName: p.partName,
+                  machine: bottleneckMachine,
+                  fromDate: dStr,
+                  toDate: targetStr,
+                  qty: take,
+                  detail: `Quá tải năng lực ngày trước -> đẩy ${take} cái sang ${targetStr}`
+                });
+              }
+              remToAlloc -= take;
+              if (remToAlloc > 0) {
+                isOverloadCell[tIdx] = true;
+              }
+            }
+            tIdx++;
+          }
+
+          if (remToAlloc > 0) {
+            const lastIdx = dayDates.length - 1;
+            allocatedProdPerDay[lastIdx] += remToAlloc;
+            isOverloadCell[lastIdx] = true;
+            stepCalc.blocks.forEach(b => {
+              addMachineUsedSec(b.machineKey, b.machineDisplay, dayDates[lastIdx], remToAlloc * b.timeSec);
+            });
+            const lastStr = format(dayDates[lastIdx], 'dd/MM/yyyy');
+            capacityEvents.push({
+              type: 'OVERLOAD',
+              model: planUnit.modelDisplayLabel,
+              partName: p.partName,
+              machine: stepCalc.blocks.map(b => b.machineDisplay).join(', '),
+              fromDate: dStr,
+              toDate: `Sau ${lastStr}`,
+              qty: remToAlloc,
+              detail: `Vượt tổng quỹ thời gian đến hết ${lastStr} (còn dư ${remToAlloc} cái)`
+            });
+          }
+        });
+
+        // Bước 3: Ghi giá trị hiển thị & cộng dồn tổng ngày
+        dayDates.forEach((d, dIdx) => {
+          const colIdx = 5 + dIdx;
+          const isPastDate = d < startOfDay(baseDate);
+          const isTodayDate = isSameDay(d, baseDate);
+
+          const invUsed = invCoveredPerDay[dIdx];
+          const prodQty = allocatedProdPerDay[dIdx];
+          const totalDayDisplayQty = invUsed + prodQty;
+
+          if (totalDayDisplayQty > 0) {
+            colSumUnconverted[dIdx] += totalDayDisplayQty;
+            colSumConverted[dIdx] += (totalDayDisplayQty * (hsqdVal > 0 ? hsqdVal : 1));
+          }
+
+          if (totalDayDisplayQty === 0) {
+            rowData.push('');
+            metaList.push({ colIdx, meta: { isPastDate, isTodayDate } });
+          } else if (invUsed > 0 && prodQty === 0) {
+            const displayStr = `(${invUsed})`;
+            rowData.push(displayStr);
+            metaList.push({
+              colIdx,
+              meta: {
+                isCoveredFull: true,
+                displayVal: displayStr,
+                originalQty: invUsed,
+                isPastDate,
+                isTodayDate
+              }
+            });
+          } else if (invUsed > 0 && prodQty > 0) {
+            const displayFormulaText = `${totalDayDisplayQty} - ${invUsed} = ${prodQty}`;
+            rowData.push(displayFormulaText);
+            metaList.push({
+              colIdx,
+              meta: {
+                isPartialDeducted: true,
+                isCapacityRollover: isRolloverCell[dIdx],
+                isCapacityOverload: isOverloadCell[dIdx],
+                isBrokenMachine: isBrokenCell[dIdx],
+                displayVal: displayFormulaText,
+                originalQty: totalDayDisplayQty,
+                usedInv: invUsed,
+                remainingNeeded: prodQty,
+                isPastDate,
+                isTodayDate
+              }
+            });
+          } else {
+            rowData.push(prodQty);
+            metaList.push({
+              colIdx,
+              meta: {
+                isCapacityRollover: isRolloverCell[dIdx],
+                isCapacityOverload: isOverloadCell[dIdx],
+                isBrokenMachine: isBrokenCell[dIdx],
+                isPastDate,
+                isTodayDate
+              }
+            });
           }
         });
 
@@ -922,24 +1176,136 @@ export const exportDetailedProductionPlan = (
       });
     }
 
+    const dataEndRowIdx = currentRowIdx - 1;
+
+    // ==========================================
+    // PHẦN TỔNG HỢP TRẠNG THÁI MÁY & CẢNH BÁO NĂNG LỰC (CUỐI SHEET)
+    // ==========================================
+    const machineSectionStartRow = currentRowIdx + 1;
+    let machineHeaderRow = -1;
+    let machineRowsStart = -1;
+    let machineRowsEnd = -1;
+    let eventHeaderRow = -1;
+    let eventRowsStart = -1;
+    let eventRowsEnd = -1;
+
+    const repAvailableSec = storageService.getStageRepresentativeDailySeconds(stageInfo.id, allShiftConfigs);
+    const allStageMachines = Array.from(
+      new Set([
+        ...discoveredMachines.map(m => m.machineKey),
+        ...Array.from(machineDailyDisplay.keys())
+      ])
+    );
+
+    if (allStageMachines.length > 0 || capacityEvents.length > 0) {
+      wsData.push([]); // Blank spacer row
+      currentRowIdx++;
+
+      const titleRow = [`BẢNG NĂNG LỰC MÁY & CẢNH BÁO DỜI LỊCH (${stageInfo.sheetName.toUpperCase()})`, '', '', '', '', `Quỹ giờ/ngày chuẩn: ${formatHoursMinutes(repAvailableSec)} | Chủ nhật: ${stageShiftConfig?.workOnSunday ? 'Có làm' : 'Nghỉ'}`];
+      while (titleRow.length < 5 + dayDates.length) titleRow.push('');
+      merges.push({ s: { r: currentRowIdx, c: 0 }, e: { r: currentRowIdx, c: 4 } });
+      merges.push({ s: { r: currentRowIdx, c: 5 }, e: { r: currentRowIdx, c: 8 } });
+      wsData.push(titleRow);
+      currentRowIdx++;
+
+      if (allStageMachines.length > 0) {
+        machineHeaderRow = currentRowIdx;
+        const mHead: any[] = ['Tên máy', 'Trạng thái', 'Máy thay thế / Lý do', 'Quỹ thời gian/ngày', 'Tải cao nhất (ngày)'];
+        dayDates.forEach(d => mHead.push(`${format(d, 'dd/MM')} (Tải %)`));
+        wsData.push(mHead);
+        currentRowIdx++;
+
+        machineRowsStart = currentRowIdx;
+        allStageMachines.forEach(mKey => {
+          const disc = discoveredMachines.find(d => d.machineKey === mKey);
+          const mDisplay = disc?.machineName || machineDailyDisplay.get(mKey) || normalizeMachineDisplay(mKey);
+          const isBroken = disc?.statusConfig.status === 'BROKEN';
+          const statusLabel = isBroken ? 'Hư / Tạm ngưng' : 'Hoạt động';
+          const repLabel = isBroken
+            ? `${disc?.statusConfig.replacementMachineName ? `Thay thế: ${disc.statusConfig.replacementMachineName}` : 'Chưa chọn máy thay thế'}${disc?.statusConfig.brokenReason ? ` (${disc.statusConfig.brokenReason})` : ''}`
+            : '-';
+
+          let peakPct = 0;
+          const dayLoadCells: string[] = [];
+          dayDates.forEach(d => {
+            const dStr = format(d, 'yyyy-MM-dd');
+            const avail = storageService.getMachineDailyAvailableSeconds(stageInfo.id, mKey, d, allShiftConfigs, allMachineStatuses);
+            const used = machineDailyUsedSec.get(`${mKey}::${dStr}`) || 0;
+            if (avail <= 0) {
+              dayLoadCells.push(isBroken ? 'HƯ (0h)' : 'Nghỉ');
+            } else if (used <= 0) {
+              dayLoadCells.push('');
+            } else {
+              const pct = Math.round((used / avail) * 100);
+              if (pct > peakPct) peakPct = pct;
+              dayLoadCells.push(`${formatHoursMinutes(used)} (${pct}%)`);
+            }
+          });
+
+          const mRow = [
+            mDisplay,
+            statusLabel,
+            repLabel,
+            isBroken ? '0g 00p' : formatHoursMinutes(repAvailableSec),
+            peakPct > 0 ? `${peakPct}%` : '0%',
+            ...dayLoadCells
+          ];
+          wsData.push(mRow);
+          currentRowIdx++;
+        });
+        machineRowsEnd = currentRowIdx - 1;
+      }
+
+      if (capacityEvents.length > 0) {
+        wsData.push([]);
+        currentRowIdx++;
+        eventHeaderRow = currentRowIdx;
+        const eHead: any[] = ['Loại cảnh báo', 'Model (SL)', 'Linh kiện', 'Máy', 'Từ ngày -> Sang ngày', 'SL ảnh hưởng', 'Chi tiết cảnh báo'];
+        while (eHead.length < 5 + dayDates.length) eHead.push('');
+        merges.push({ s: { r: currentRowIdx, c: 6 }, e: { r: currentRowIdx, c: 9 } });
+        wsData.push(eHead);
+        currentRowIdx++;
+
+        eventRowsStart = currentRowIdx;
+        capacityEvents.forEach(ev => {
+          const typeLabel = ev.type === 'BROKEN'
+            ? 'MÁY HƯ'
+            : ev.type === 'OVERLOAD'
+              ? 'VƯỢT QUỸ GIỜ'
+              : ev.type === 'ROLLOVER'
+                ? 'DỜI NGÀY'
+                : 'CHUYỂN MÁY';
+          const eRow: any[] = [
+            typeLabel,
+            ev.model,
+            ev.partName,
+            ev.machine,
+            `${ev.fromDate} -> ${ev.toDate}`,
+            ev.qty,
+            ev.detail
+          ];
+          while (eRow.length < 5 + dayDates.length) eRow.push('');
+          merges.push({ s: { r: currentRowIdx, c: 6 }, e: { r: currentRowIdx, c: 9 } });
+          wsData.push(eRow);
+          currentRowIdx++;
+        });
+        eventRowsEnd = currentRowIdx - 1;
+      }
+    }
+
     const ws = XLSX.utils.aoa_to_sheet(wsData);
     ws['!merges'] = merges;
 
     // Set Column Widths (Generously sized so no component names or formulas are ever truncated!)
     ws['!cols'] = [
-      { wch: 18 }, // Model
-      { wch: 52 }, // Tên linh kiện (extra wide to guarantee full visibility)
-      { wch: 12 }, // Định mức
-      { wch: 14 }, // Hệ số quy đổi
-      { wch: 14 }, // Tồn line
-      ...dayDates.map(() => ({ wch: 24 })) // Date columns (width 24 for full formula display like "500 - 200 = 300")
+      { wch: 20 }, // Model / Tên máy
+      { wch: 52 }, // Tên linh kiện
+      { wch: 22 }, // Định mức / Lý do
+      { wch: 16 }, // Hệ số quy đổi
+      { wch: 16 }, // Tồn line
+      ...dayDates.map(() => ({ wch: 24 })) // Date columns
     ];
 
-    // Set Row Heights
-    // Dòng 0-5 (Tổng kết): 24pt
-    // Dòng 6 (Banner Tiêu đề): 30pt
-    // Dòng 7 (Tiêu đề cột): 26pt
-    // Dòng 8 trở đi (Chi tiết): 24pt
     ws['!rows'] = [
       { hpt: 24 }, // Row 0: Tổng sản phẩm chưa quy đổi
       { hpt: 24 }, // Row 1: Tổng sản phẩm quy đổi / ngày
@@ -974,17 +1340,14 @@ export const exportDetailedProductionPlan = (
         }
 
         if (R >= 0 && R <= 5) {
-          // ==========================================
-          // 6 DÒNG TỔNG KẾT ĐẶT TRÊN CÙNG
-          // ==========================================
           const isLabelCell = C < 5;
           let footerBg = 'F2F2F2';
-          if (R === 0) footerBg = 'E2EFDA'; // Dòng 1: Tổng sản phẩm chưa quy đổi (Soft green)
-          else if (R === 1) footerBg = 'C6E0B4'; // Dòng 2: Tổng sản phẩm quy đổi / ngày (Deeper green)
-          else if (R === 2) footerBg = 'FFF2CC'; // Dòng 3: Tổng số người định biên (Soft amber)
-          else if (R === 3) footerBg = 'FFE699'; // Dòng 4: NLSX dây chuyền 8h (Deeper amber)
-          else if (R === 4) footerBg = 'E8E5F8'; // Dòng 5: KHSX/NLSX (Soft lavender)
-          else if (R === 5) footerBg = 'FCE4D6'; // Dòng 6: Số giờ cần hoàn thành KHSX (Soft coral)
+          if (R === 0) footerBg = 'E2EFDA';
+          else if (R === 1) footerBg = 'C6E0B4';
+          else if (R === 2) footerBg = 'FFF2CC';
+          else if (R === 3) footerBg = 'FFE699';
+          else if (R === 4) footerBg = 'E8E5F8';
+          else if (R === 5) footerBg = 'FCE4D6';
 
           ws[cellAddress].s = {
             font: { bold: true, sz: 10, color: { rgb: '000000' } },
@@ -993,47 +1356,14 @@ export const exportDetailedProductionPlan = (
             border: borderStyle
           };
         } else if (R === 6) {
-          // Banner Row 1: Tiêu đề KẾ HOẠCH SẢN XUẤT... (r: 6)
           if (C < 5) {
             ws[cellAddress].s = {
               font: { bold: true, sz: 12, color: { rgb: '000000' } },
-              fill: { fgColor: { rgb: 'B4C6E7' } }, // Light Steel Blue
+              fill: { fgColor: { rgb: 'B4C6E7' } },
               alignment: { horizontal: 'center', vertical: 'center' },
               border: borderStyle
             };
           } else {
-            // Day of week header
-            let headerBg = 'FFFF00'; // Bright yellow default
-            let fontColor = isSundayDate ? 'FF0000' : '000000'; // Red for Sunday
-
-            if (isPastDate) {
-              headerBg = 'FCE4D6'; // Soft peach/orange for past 3 days
-              fontColor = isSundayDate ? 'D32F2F' : '4A5568';
-            } else if (isTodayDate) {
-              headerBg = 'FEF08A'; // Distinctive highlight for today
-              fontColor = '000000';
-            }
-
-            ws[cellAddress].s = {
-              font: { bold: true, sz: 10, color: { rgb: fontColor } },
-              fill: { fgColor: { rgb: headerBg } },
-              alignment: { horizontal: 'center', vertical: 'center' },
-              border: borderStyle
-            };
-          }
-        } else if (R === 7) {
-          // Header Row 2 (r: 7)
-          if (C < 5) {
-            const isTonLine = C === 4;
-            const isHsqd = C === 3;
-            ws[cellAddress].s = {
-              font: { bold: true, sz: 11, color: isTonLine ? { rgb: 'D32F2F' } : isHsqd ? { rgb: '1E3A8A' } : { rgb: '000000' } },
-              fill: { fgColor: { rgb: isHsqd ? 'E0E7FF' : 'FFFF00' } }, // Special tint for HSQD column header
-              alignment: { horizontal: 'center', vertical: 'center' },
-              border: borderStyle
-            };
-          } else {
-            // Date string header (dd/MM/yyyy)
             let headerBg = 'FFFF00';
             let fontColor = isSundayDate ? 'FF0000' : '000000';
 
@@ -1052,38 +1382,61 @@ export const exportDetailedProductionPlan = (
               border: borderStyle
             };
           }
-        } else {
-          // Data Rows (R >= 8)
+        } else if (R === 7) {
+          if (C < 5) {
+            const isTonLine = C === 4;
+            const isHsqd = C === 3;
+            ws[cellAddress].s = {
+              font: { bold: true, sz: 11, color: isTonLine ? { rgb: 'D32F2F' } : isHsqd ? { rgb: '1E3A8A' } : { rgb: '000000' } },
+              fill: { fgColor: { rgb: isHsqd ? 'E0E7FF' : 'FFFF00' } },
+              alignment: { horizontal: 'center', vertical: 'center' },
+              border: borderStyle
+            };
+          } else {
+            let headerBg = 'FFFF00';
+            let fontColor = isSundayDate ? 'FF0000' : '000000';
+
+            if (isPastDate) {
+              headerBg = 'FCE4D6';
+              fontColor = isSundayDate ? 'D32F2F' : '4A5568';
+            } else if (isTodayDate) {
+              headerBg = 'FEF08A';
+              fontColor = '000000';
+            }
+
+            ws[cellAddress].s = {
+              font: { bold: true, sz: 10, color: { rgb: fontColor } },
+              fill: { fgColor: { rgb: headerBg } },
+              alignment: { horizontal: 'center', vertical: 'center' },
+              border: borderStyle
+            };
+          }
+        } else if (R <= dataEndRowIdx) {
           if (C === 0) {
-            // Model column (merged vertically)
             ws[cellAddress].s = {
               font: { bold: true, sz: 10, color: { rgb: '000000' } },
               alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
               border: borderStyle
             };
           } else if (C === 1) {
-            // Tên linh kiện (Left aligned, never truncated)
             ws[cellAddress].s = {
               font: { sz: 10, color: { rgb: '000000' } },
               alignment: { horizontal: 'left', vertical: 'center', wrapText: true },
               border: borderStyle
             };
           } else if (C === 2) {
-            // Định mức (Center)
             ws[cellAddress].s = {
               font: { sz: 10, color: { rgb: '000000' } },
               alignment: { horizontal: 'center', vertical: 'center' },
               border: borderStyle
             };
           } else if (C === 3) {
-            // Hệ số quy đổi (Center, bold, distinctive font color)
             ws[cellAddress].s = {
               font: { bold: true, sz: 10, color: { rgb: '1E3A8A' } },
               alignment: { horizontal: 'center', vertical: 'center' },
               border: borderStyle
             };
           } else if (C === 4) {
-            // Tồn line
             const cellVal = ws[cellAddress].v;
             const hasInv = typeof cellVal === 'number' && cellVal > 0;
             ws[cellAddress].s = {
@@ -1092,44 +1445,54 @@ export const exportDetailedProductionPlan = (
               border: borderStyle
             };
           } else {
-            // Date data cells with inventory deduction recognition
             const cellKey = `${R}_${C}`;
             const meta = cellMetaMatrix[cellKey];
 
-            if (meta?.isCoveredFull) {
-              // CASE 1: Full inventory coverage -> Red font in parenthesis
+            if (meta?.isBrokenMachine) {
+              ws[cellAddress].s = {
+                font: { bold: true, sz: 10, color: { rgb: '991B1B' } },
+                fill: { fgColor: { rgb: 'FEE2E2' } },
+                alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+                border: borderStyle
+              };
+            } else if (meta?.isCoveredFull) {
               ws[cellAddress] = {
                 t: 's',
                 v: meta.displayVal,
                 s: {
-                  font: { bold: true, sz: 10, color: { rgb: 'D32F2F' } }, // Red font
-                  fill: { fgColor: { rgb: 'FFEBEE' } }, // Soft light red background
+                  font: { bold: true, sz: 10, color: { rgb: 'D32F2F' } },
+                  fill: { fgColor: { rgb: 'FFEBEE' } },
                   alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
                   border: borderStyle
                 }
               };
             } else if (meta?.isPartialDeducted) {
-              // CASE 2: Partial inventory deduction -> Explicit formula text e.g. "500 - 200 = 300" in Yellow highlight
               ws[cellAddress] = {
                 t: 's',
                 v: meta.displayVal,
                 s: {
-                  font: { bold: true, sz: 10, color: { rgb: '78350F' } }, // Deep amber text
-                  fill: { fgColor: { rgb: 'FEF08A' } }, // Bright yellow highlight
+                  font: { bold: true, sz: 10, color: { rgb: '78350F' } },
+                  fill: { fgColor: { rgb: meta.isCapacityRollover ? 'FED7AA' : 'FEF08A' } },
                   alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
                   border: borderStyle
                 }
               };
+            } else if (meta?.isCapacityOverload || meta?.isCapacityRollover) {
+              ws[cellAddress].s = {
+                font: { bold: true, sz: 10, color: { rgb: meta.isCapacityOverload ? '991B1B' : '9A3412' } },
+                fill: { fgColor: { rgb: meta.isCapacityOverload ? 'FECACA' : 'FFEDD5' } },
+                alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+                border: borderStyle
+              };
             } else {
-              // CASE 3: Normal cell
               const cellVal = ws[cellAddress].v;
               const hasVal = cellVal !== '' && cellVal !== undefined;
 
               let cellBg: string | undefined = undefined;
               if (isPastDate) {
-                cellBg = 'FFF8F5'; // Light tint for past 3 days
+                cellBg = 'FFF8F5';
               } else if (isTodayDate) {
-                cellBg = 'FEFCE8'; // Light tint for today
+                cellBg = 'FEFCE8';
               }
 
               ws[cellAddress].s = {
@@ -1140,6 +1503,43 @@ export const exportDetailedProductionPlan = (
               };
             }
           }
+        } else if (R === machineSectionStartRow) {
+          if (C <= 8) {
+            ws[cellAddress].s = {
+              font: { bold: true, sz: 11, color: { rgb: 'FFFFFF' } },
+              fill: { fgColor: { rgb: '1E293B' } },
+              alignment: { horizontal: 'left', vertical: 'center' },
+              border: borderStyle
+            };
+          }
+        } else if (R === machineHeaderRow || R === eventHeaderRow) {
+          const isRelevantCol = R === machineHeaderRow || C <= 9;
+          if (isRelevantCol) {
+            ws[cellAddress].s = {
+              font: { bold: true, sz: 10, color: { rgb: '0F172A' } },
+              fill: { fgColor: { rgb: R === eventHeaderRow ? 'FDE68A' : 'DBEAFE' } },
+              alignment: { horizontal: 'center', vertical: 'center' },
+              border: borderStyle
+            };
+          }
+        } else if (machineRowsStart >= 0 && R >= machineRowsStart && R <= machineRowsEnd) {
+          const statusVal = String(ws[XLSX.utils.encode_cell({ r: R, c: 1 })]?.v || '');
+          const isBrokenRow = statusVal.includes('Hư');
+          ws[cellAddress].s = {
+            font: { bold: C === 0 || (isBrokenRow && C <= 2), sz: 10, color: { rgb: isBrokenRow && C <= 2 ? '991B1B' : '0F172A' } },
+            fill: { fgColor: { rgb: isBrokenRow ? 'FEF2F2' : 'FFFFFF' } },
+            alignment: { horizontal: C === 0 || C === 2 ? 'left' : 'center', vertical: 'center', wrapText: true },
+            border: borderStyle
+          };
+        } else if (eventRowsStart >= 0 && R >= eventRowsStart && R <= eventRowsEnd && C <= 9) {
+          const typeVal = String(ws[XLSX.utils.encode_cell({ r: R, c: 0 })]?.v || '');
+          const isAlert = typeVal === 'MÁY HƯ' || typeVal === 'VƯỢT QUỸ GIỜ';
+          ws[cellAddress].s = {
+            font: { bold: C === 0, sz: 10, color: { rgb: isAlert ? '991B1B' : '9A3412' } },
+            fill: { fgColor: { rgb: isAlert ? 'FEE2E2' : 'FFF7ED' } },
+            alignment: { horizontal: C === 0 || C === 4 || C === 5 ? 'center' : 'left', vertical: 'center', wrapText: true },
+            border: borderStyle
+          };
         }
       }
     }

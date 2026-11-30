@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { InventoryItem, Transaction, StageId, STAGES, INITIAL_PARTS, Part, BOMDefinition, BOMDefinitionV2, ProductionOrder, ModelBOMDefinition, ProductivityNorm, LaserNesting, ShiftConfig, PartTransformation, UserAccount, View, DeletedPOBackup, POSnapshot, HiddenInventoryItem, Chart35DaySummaryItem } from './types';
+import { InventoryItem, Transaction, StageId, STAGES, INITIAL_PARTS, Part, BOMDefinition, BOMDefinitionV2, ProductionOrder, ModelBOMDefinition, ProductivityNorm, LaserNesting, ShiftConfig, MachineStatusConfig, PartTransformation, UserAccount, View, DeletedPOBackup, POSnapshot, HiddenInventoryItem, Chart35DaySummaryItem } from './types';
 import { format, addMilliseconds, setHours, setMinutes, setSeconds, getHours, getMinutes, isBefore, isAfter, startOfDay, addDays } from 'date-fns';
 import { supabase, isSupabaseConfigured } from './supabaseClient';
 
@@ -45,6 +45,8 @@ const STORAGE_KEYS = {
   PO_SNAPSHOTS: 'wip_po_snapshots',
   DATA_RESET_VERSION: 'data_reset_version',
   HIDDEN_INVENTORY_PARTS: 'wip_hidden_inventory_parts',
+  MACHINE_STATUSES: 'wip_machine_statuses',
+  PO_TARGET_DEADLINES: 'wip_po_target_deadlines',
 };
 
 // In-memory cache to eliminate redundant reads & preserve Free tier egress
@@ -70,32 +72,194 @@ export function normalizeMachineKey(name?: string): string {
   return normalizeMachineDisplay(name).normalize('NFC').toLowerCase();
 }
 
+export function formatHoursMinutes(totalSeconds: number): string {
+  const sec = Math.max(0, Math.round(Number(totalSeconds) || 0));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  return `${h}g ${String(m).padStart(2, '0')}p`;
+}
+
+export interface ResolvedMachineResult {
+  effectiveKey: string;
+  effectiveDisplay: string;
+  originalDisplay: string;
+  isBroken: boolean;
+  isRedirected: boolean;
+  isUnresolvedBroken: boolean;
+  brokenReason?: string;
+}
+
+export function resolveEffectiveMachine(
+  stageId: StageId,
+  machineNameOrKey: string | undefined,
+  machineStatuses: MachineStatusConfig[] = []
+): ResolvedMachineResult {
+  const originalDisplay = normalizeMachineDisplay(machineNameOrKey);
+  const originalKey = normalizeMachineKey(machineNameOrKey);
+  if (!originalKey) {
+    return {
+      effectiveKey: '',
+      effectiveDisplay: '',
+      originalDisplay: '',
+      isBroken: false,
+      isRedirected: false,
+      isUnresolvedBroken: false
+    };
+  }
+
+  const findStatus = (keyToFind: string): MachineStatusConfig | undefined => {
+    const clean = normalizeMachineKey(keyToFind);
+    return machineStatuses.find(
+      ms => ms.stageId === stageId && (ms.machineKey === clean || normalizeMachineKey(ms.machineName) === clean)
+    );
+  };
+
+  let curKey = originalKey;
+  let curDisplay = originalDisplay;
+  let firstBrokenReason: string | undefined;
+  const visited = new Set<string>();
+
+  for (let hop = 0; hop < 6; hop++) {
+    if (visited.has(curKey)) {
+      return {
+        effectiveKey: originalKey,
+        effectiveDisplay: originalDisplay,
+        originalDisplay,
+        isBroken: true,
+        isRedirected: false,
+        isUnresolvedBroken: true,
+        brokenReason: firstBrokenReason || 'Vòng lặp máy thay thế'
+      };
+    }
+    visited.add(curKey);
+
+    const statusObj = findStatus(curKey);
+    if (!statusObj || statusObj.status !== 'BROKEN') {
+      return {
+        effectiveKey: curKey,
+        effectiveDisplay: normalizeMachineDisplay(statusObj?.machineName || curDisplay) || curKey,
+        originalDisplay,
+        isBroken: curKey !== originalKey,
+        isRedirected: curKey !== originalKey,
+        isUnresolvedBroken: false,
+        brokenReason: firstBrokenReason
+      };
+    }
+
+    if (!firstBrokenReason && statusObj.brokenReason) {
+      firstBrokenReason = statusObj.brokenReason;
+    }
+
+    const repKey = normalizeMachineKey(statusObj.replacementMachineKey || statusObj.replacementMachineName);
+    if (!repKey || repKey === curKey || visited.has(repKey)) {
+      return {
+        effectiveKey: curKey,
+        effectiveDisplay: normalizeMachineDisplay(statusObj.machineName || curDisplay) || originalDisplay,
+        originalDisplay,
+        isBroken: true,
+        isRedirected: false,
+        isUnresolvedBroken: true,
+        brokenReason: statusObj.brokenReason || firstBrokenReason
+      };
+    }
+
+    const repObj = findStatus(repKey);
+    curKey = repKey;
+    curDisplay = normalizeMachineDisplay(repObj?.machineName || statusObj.replacementMachineName || statusObj.replacementMachineKey || repKey);
+  }
+
+  return {
+    effectiveKey: originalKey,
+    effectiveDisplay: originalDisplay,
+    originalDisplay,
+    isBroken: true,
+    isRedirected: false,
+    isUnresolvedBroken: true,
+    brokenReason: firstBrokenReason
+  };
+}
+
 export function calculateStageStepDuration(
   steps: ProductivityNorm[],
-  quantityNeeded: number
-): { durationSec: number; machineKeys: string[]; blocks: { machineKey: string; timeSec: number }[] } {
+  quantityNeeded: number,
+  stageId?: StageId,
+  machineStatuses?: MachineStatusConfig[]
+): {
+  durationSec: number;
+  machineKeys: string[];
+  assignedMachines: string[];
+  blocks: { machineKey: string; machineDisplay: string; timeSec: number }[];
+  redirectedMachines: { from: string; to: string; reason?: string }[];
+  unresolvedBrokenMachines: { name: string; reason?: string }[];
+} {
   const qty = Math.max(0, Number(quantityNeeded) || 0);
-  if (qty <= 0 || !steps || steps.length === 0) {
-    return { durationSec: 0, machineKeys: [], blocks: [] };
+  if (!steps || steps.length === 0) {
+    return { durationSec: 0, machineKeys: [], assignedMachines: [], blocks: [], redirectedMachines: [], unresolvedBrokenMachines: [] };
   }
 
   const ordered = [...steps].sort((a, b) => (a.stepOrder ?? 0) - (b.stepOrder ?? 0));
-  const blocks: { machineKey: string; timeSec: number }[] = [];
+  const blocks: { machineKey: string; machineDisplay: string; timeSec: number }[] = [];
+  const redirectedMap = new Map<string, { from: string; to: string; reason?: string }>();
+  const unresolvedMap = new Map<string, { name: string; reason?: string }>();
 
   for (const step of ordered) {
     const sec = Math.max(0, Number(step.secondsPerUnit) || 0);
     if (sec <= 0) continue;
-    const mKey = normalizeMachineKey(step.machineName);
+
+    let mKey = normalizeMachineKey(step.machineName);
+    let mDisplay = normalizeMachineDisplay(step.machineName);
+
+    if (stageId && machineStatuses && machineStatuses.length > 0 && mKey) {
+      const resolved = resolveEffectiveMachine(stageId, step.machineName, machineStatuses);
+      if (resolved.isRedirected) {
+        const rk = `${normalizeMachineKey(resolved.originalDisplay)}->${resolved.effectiveKey}`;
+        if (!redirectedMap.has(rk)) {
+          redirectedMap.set(rk, {
+            from: resolved.originalDisplay,
+            to: resolved.effectiveDisplay,
+            reason: resolved.brokenReason
+          });
+        }
+      }
+      if (resolved.isUnresolvedBroken) {
+        const uk = normalizeMachineKey(resolved.originalDisplay || resolved.effectiveDisplay);
+        if (!unresolvedMap.has(uk)) {
+          unresolvedMap.set(uk, {
+            name: resolved.originalDisplay || resolved.effectiveDisplay,
+            reason: resolved.brokenReason
+          });
+        }
+      }
+      mKey = resolved.effectiveKey;
+      mDisplay = resolved.effectiveDisplay;
+    }
+
     const prev = blocks[blocks.length - 1];
     if (prev && prev.machineKey === mKey) {
       prev.timeSec += sec;
     } else {
-      blocks.push({ machineKey: mKey, timeSec: sec });
+      blocks.push({ machineKey: mKey, machineDisplay: mDisplay || mKey, timeSec: sec });
     }
   }
 
-  if (blocks.length === 0) {
-    return { durationSec: 0, machineKeys: [], blocks: [] };
+  const machineKeys: string[] = [];
+  const assignedMachines: string[] = [];
+  blocks.forEach(b => {
+    if (b.machineKey && !machineKeys.includes(b.machineKey)) {
+      machineKeys.push(b.machineKey);
+      assignedMachines.push(b.machineDisplay || b.machineKey);
+    }
+  });
+
+  if (blocks.length === 0 || qty <= 0) {
+    return {
+      durationSec: 0,
+      machineKeys,
+      assignedMachines,
+      blocks: qty <= 0 ? blocks : [],
+      redirectedMachines: Array.from(redirectedMap.values()),
+      unresolvedBrokenMachines: Array.from(unresolvedMap.values())
+    };
   }
 
   let durationSec = 0;
@@ -107,14 +271,14 @@ export function calculateStageStepDuration(
     durationSec = sumBlocks + (qty - 1) * maxBlock;
   }
 
-  const machineKeys: string[] = [];
-  blocks.forEach(b => {
-    if (b.machineKey && !machineKeys.includes(b.machineKey)) {
-      machineKeys.push(b.machineKey);
-    }
-  });
-
-  return { durationSec, machineKeys, blocks };
+  return {
+    durationSec,
+    machineKeys,
+    assignedMachines,
+    blocks,
+    redirectedMachines: Array.from(redirectedMap.values()),
+    unresolvedBrokenMachines: Array.from(unresolvedMap.values())
+  };
 }
 
 const syncListeners = new Set<(status: { connected: boolean; syncing: boolean; lastSynced: number | null; error: string | null }) => void>();
@@ -1207,6 +1371,155 @@ export const storageService = {
     localStorage.setItem(STORAGE_KEYS.SHIFT_CONFIGS, JSON.stringify(configs));
     cache[STORAGE_KEYS.SHIFT_CONFIGS] = configs;
     queueConfigPersist(STORAGE_KEYS.SHIFT_CONFIGS, configs);
+  },
+
+  getMachineStatuses(): MachineStatusConfig[] {
+    return getCached(STORAGE_KEYS.MACHINE_STATUSES, () => {
+      try {
+        const data = localStorage.getItem(STORAGE_KEYS.MACHINE_STATUSES);
+        return data ? JSON.parse(data) : [];
+      } catch {
+        return [];
+      }
+    });
+  },
+
+  saveMachineStatuses(statuses: MachineStatusConfig[]) {
+    const cleaned = (statuses || []).map(s => {
+      const mKey = normalizeMachineKey(s.machineKey || s.machineName);
+      const mName = normalizeMachineDisplay(s.machineName || s.machineKey);
+      const repKey = normalizeMachineKey(s.replacementMachineKey || s.replacementMachineName);
+      const repName = normalizeMachineDisplay(s.replacementMachineName || s.replacementMachineKey);
+      return {
+        ...s,
+        id: `${s.stageId}::${mKey}`,
+        machineKey: mKey,
+        machineName: mName,
+        replacementMachineKey: s.status === 'BROKEN' && repKey && repKey !== mKey ? repKey : undefined,
+        replacementMachineName: s.status === 'BROKEN' && repKey && repKey !== mKey ? repName : undefined,
+        brokenReason: s.status === 'BROKEN' ? (s.brokenReason || '').trim() : undefined,
+        brokenSince: s.status === 'BROKEN' ? (s.brokenSince || Date.now()) : undefined,
+        updatedAt: s.updatedAt || Date.now()
+      };
+    });
+    localStorage.setItem(STORAGE_KEYS.MACHINE_STATUSES, JSON.stringify(cleaned));
+    cache[STORAGE_KEYS.MACHINE_STATUSES] = cleaned;
+    queueConfigPersist(STORAGE_KEYS.MACHINE_STATUSES, cleaned);
+  },
+
+  getPOTargetDeadlines(): Record<string, number> {
+    return getCached(STORAGE_KEYS.PO_TARGET_DEADLINES, () => {
+      try {
+        const data = localStorage.getItem(STORAGE_KEYS.PO_TARGET_DEADLINES);
+        return data ? JSON.parse(data) : {};
+      } catch {
+        return {};
+      }
+    });
+  },
+
+  savePOTargetDeadlines(map: Record<string, number>) {
+    localStorage.setItem(STORAGE_KEYS.PO_TARGET_DEADLINES, JSON.stringify(map));
+    cache[STORAGE_KEYS.PO_TARGET_DEADLINES] = map;
+    queueConfigPersist(STORAGE_KEYS.PO_TARGET_DEADLINES, map);
+  },
+
+  getDiscoveredMachines(normsArg?: ProductivityNorm[], statusesArg?: MachineStatusConfig[]): {
+    stageId: StageId;
+    stageName: string;
+    machineKey: string;
+    machineName: string;
+    stepCount: number;
+    partCount: number;
+    statusConfig: MachineStatusConfig;
+  }[] {
+    const norms = normsArg || this.getNorms();
+    const savedStatuses = statusesArg || this.getMachineStatuses();
+    const statusMap = new Map<string, MachineStatusConfig>();
+    savedStatuses.forEach(s => {
+      const mKey = normalizeMachineKey(s.machineKey || s.machineName);
+      if (mKey) {
+        statusMap.set(`${s.stageId}::${mKey}`, {
+          ...s,
+          id: `${s.stageId}::${mKey}`,
+          machineKey: mKey,
+          machineName: normalizeMachineDisplay(s.machineName || s.machineKey)
+        });
+      }
+    });
+
+    const discovered = new Map<string, {
+      stageId: StageId;
+      machineKey: string;
+      machineName: string;
+      stepCount: number;
+      partIds: Set<string>;
+    }>();
+
+    norms.forEach(n => {
+      const mDisplay = normalizeMachineDisplay(n.machineName);
+      const mKey = normalizeMachineKey(mDisplay);
+      if (!mKey || !n.stageId) return;
+      const mapKey = `${n.stageId}::${mKey}`;
+      const existing = discovered.get(mapKey);
+      if (!existing) {
+        discovered.set(mapKey, {
+          stageId: n.stageId,
+          machineKey: mKey,
+          machineName: mDisplay,
+          stepCount: 1,
+          partIds: new Set([n.partId])
+        });
+      } else {
+        existing.stepCount += 1;
+        existing.partIds.add(n.partId);
+      }
+    });
+
+    savedStatuses.forEach(s => {
+      const mKey = normalizeMachineKey(s.machineKey || s.machineName);
+      if (!mKey || !s.stageId) return;
+      const mapKey = `${s.stageId}::${mKey}`;
+      if (!discovered.has(mapKey)) {
+        discovered.set(mapKey, {
+          stageId: s.stageId,
+          machineKey: mKey,
+          machineName: normalizeMachineDisplay(s.machineName || mKey),
+          stepCount: 0,
+          partIds: new Set<string>()
+        });
+      }
+    });
+
+    const stageOrder = new Map<StageId, number>(STAGES.map((st, idx) => [st.id, idx]));
+    const stageNameMap = new Map<StageId, string>(STAGES.map(st => [st.id, st.name]));
+
+    return Array.from(discovered.values())
+      .sort((a, b) => {
+        const sDiff = (stageOrder.get(a.stageId) ?? 99) - (stageOrder.get(b.stageId) ?? 99);
+        if (sDiff !== 0) return sDiff;
+        return a.machineName.localeCompare(b.machineName, 'vi', { numeric: true });
+      })
+      .map(item => {
+        const id = `${item.stageId}::${item.machineKey}`;
+        const saved = statusMap.get(id);
+        return {
+          stageId: item.stageId,
+          stageName: stageNameMap.get(item.stageId) || item.stageId,
+          machineKey: item.machineKey,
+          machineName: item.machineName,
+          stepCount: item.stepCount,
+          partCount: item.partIds.size,
+          statusConfig: saved || {
+            id,
+            stageId: item.stageId,
+            machineKey: item.machineKey,
+            machineName: item.machineName,
+            status: 'ACTIVE',
+            updatedAt: 0
+          }
+        };
+      });
   },
 
   getTransformations(): PartTransformation[] {
@@ -4292,6 +4605,275 @@ export const storageService = {
     return merged;
   },
 
+  getStageDailyAvailableSeconds(dateInput: Date, stageId: StageId, shiftConfigsArg?: ShiftConfig[]): number {
+    const shiftConfigs = shiftConfigsArg || this.getShiftConfigs();
+    const config = shiftConfigs.find(c => c.stageId === stageId);
+    if (!config) return 0;
+    const intervals = this.getDayWorkingIntervals(dateInput, config);
+    return Math.round(intervals.reduce((sum, inv) => sum + Math.max(0, inv.end - inv.start) / 1000, 0));
+  },
+
+  getStageRepresentativeDailySeconds(stageId: StageId, shiftConfigsArg?: ShiftConfig[]): number {
+    const shiftConfigs = shiftConfigsArg || this.getShiftConfigs();
+    const config = shiftConfigs.find(c => c.stageId === stageId);
+    if (!config || !config.shifts || config.shifts.length === 0) return 0;
+    // Use Wednesday in steady state (workOnSunday: true for prevDay tail calculation)
+    const wed = new Date(2026, 10, 25, 0, 0, 0, 0);
+    const intervals = this.getDayWorkingIntervals(wed, { ...config, workOnSunday: true });
+    return Math.round(intervals.reduce((sum, inv) => sum + Math.max(0, inv.end - inv.start) / 1000, 0));
+  },
+
+  getMachineDailyAvailableSeconds(
+    stageId: StageId,
+    machineNameOrKey: string | undefined,
+    dateInput: Date,
+    shiftConfigsArg?: ShiftConfig[],
+    machineStatusesArg?: MachineStatusConfig[]
+  ): number {
+    const mKey = normalizeMachineKey(machineNameOrKey);
+    if (mKey) {
+      const statuses = machineStatusesArg || this.getMachineStatuses();
+      const found = statuses.find(
+        s => s.stageId === stageId && (s.machineKey === mKey || normalizeMachineKey(s.machineName) === mKey)
+      );
+      if (found && found.status === 'BROKEN') {
+        return 0;
+      }
+    }
+    return this.getStageDailyAvailableSeconds(dateInput, stageId, shiftConfigsArg);
+  },
+
+  subtractBusyIntervals(
+    baseIntervals: { start: number; end: number }[],
+    busyIntervals: { start: number; end: number }[]
+  ): { start: number; end: number }[] {
+    if (!baseIntervals || baseIntervals.length === 0) return [];
+    if (!busyIntervals || busyIntervals.length === 0) return baseIntervals.map(b => ({ ...b }));
+
+    let remaining = baseIntervals.map(b => ({ ...b }));
+    for (const busy of busyIntervals) {
+      if (busy.end <= busy.start) continue;
+      const next: { start: number; end: number }[] = [];
+      for (const inv of remaining) {
+        if (busy.end > inv.start && busy.start < inv.end) {
+          if (busy.start > inv.start) next.push({ start: inv.start, end: busy.start });
+          if (busy.end < inv.end) next.push({ start: busy.end, end: inv.end });
+        } else {
+          next.push(inv);
+        }
+      }
+      remaining = next;
+      if (remaining.length === 0) break;
+    }
+    return remaining;
+  },
+
+  clipRangeToWorkingIntervals(
+    rangeStart: number,
+    rangeEnd: number,
+    stageId: StageId,
+    shiftConfigs: ShiftConfig[]
+  ): { start: number; end: number }[] {
+    if (!rangeStart || !rangeEnd || rangeEnd <= rangeStart) return [];
+    const config = shiftConfigs.find(c => c.stageId === stageId);
+    if (!config || !config.shifts || config.shifts.length === 0) {
+      return [{ start: rangeStart, end: rangeEnd }];
+    }
+    const out: { start: number; end: number }[] = [];
+    let currentDay = startOfDay(new Date(rangeStart));
+    const endDayMs = startOfDay(new Date(rangeEnd)).getTime();
+    for (let guard = 0; guard < 365 && currentDay.getTime() <= endDayMs; guard++) {
+      const workInvs = this.getDayWorkingIntervals(currentDay, config);
+      for (const inv of workInvs) {
+        const s = Math.max(inv.start, rangeStart);
+        const e = Math.min(inv.end, rangeEnd);
+        if (e > s) out.push({ start: s, end: e });
+      }
+      currentDay = addDays(currentDay, 1);
+    }
+    return out;
+  },
+
+  scheduleTaskWithMachineQueue(
+    readyTime: number,
+    durationMs: number,
+    stageId: StageId,
+    machineKeys: string[],
+    shiftConfigs: ShiftConfig[],
+    occupiedMap: Map<string, { start: number; end: number }[]>
+  ): {
+    start: number;
+    end: number;
+    allocatedSegments: { start: number; end: number }[];
+    overflowDates: string[];
+  } {
+    const keys = machineKeys && machineKeys.length > 0 ? machineKeys : ['__default__'];
+    const config = shiftConfigs.find(c => c.stageId === stageId);
+    const busyCombined: { start: number; end: number }[] = [];
+    keys.forEach(k => {
+      const list = occupiedMap.get(`${stageId}::${k}`);
+      if (list && list.length > 0) busyCombined.push(...list);
+    });
+
+    if (!config || !config.shifts || config.shifts.length === 0) {
+      let s = readyTime;
+      busyCombined.sort((a, b) => a.start - b.start);
+      for (const b of busyCombined) {
+        if (s >= b.start && s < b.end) s = b.end;
+      }
+      const e = s + Math.max(0, durationMs);
+      const segs = durationMs > 0 ? [{ start: s, end: e }] : [];
+      return { start: s, end: e, allocatedSegments: segs, overflowDates: [] };
+    }
+
+    let currentDay = startOfDay(new Date(readyTime));
+    let cursor = readyTime;
+    let remaining = Math.max(0, durationMs);
+    let firstStart: number | null = null;
+    let lastEnd: number = readyTime;
+    const allocatedSegments: { start: number; end: number }[] = [];
+    const overflowDates: string[] = [];
+
+    if (remaining === 0) {
+      for (let day = 0; day < 365; day++) {
+        const dayWork = this.getDayWorkingIntervals(currentDay, config);
+        const freeSlots = this.subtractBusyIntervals(dayWork, busyCombined);
+        for (const slot of freeSlots) {
+          if (cursor < slot.end) {
+            const t = cursor < slot.start ? slot.start : cursor;
+            return { start: t, end: t, allocatedSegments: [], overflowDates: [] };
+          }
+        }
+        currentDay = addDays(currentDay, 1);
+        cursor = currentDay.getTime();
+      }
+      return { start: readyTime, end: readyTime, allocatedSegments: [], overflowDates: [] };
+    }
+
+    for (let day = 0; day < 365 && remaining > 0; day++) {
+      const dayWork = this.getDayWorkingIntervals(currentDay, config);
+      const freeSlots = this.subtractBusyIntervals(dayWork, busyCombined);
+      let usedToday = false;
+
+      for (const slot of freeSlots) {
+        if (cursor >= slot.end) continue;
+        const segStart = Math.max(cursor, slot.start);
+        const avail = slot.end - segStart;
+        if (avail <= 0) continue;
+        const take = Math.min(remaining, avail);
+        const segEnd = segStart + take;
+        allocatedSegments.push({ start: segStart, end: segEnd });
+        if (firstStart === null) firstStart = segStart;
+        lastEnd = segEnd;
+        remaining -= take;
+        cursor = segEnd;
+        usedToday = true;
+        if (remaining <= 0) break;
+      }
+
+      if (remaining > 0) {
+        if (usedToday) {
+          overflowDates.push(format(currentDay, 'dd/MM'));
+        }
+        currentDay = addDays(currentDay, 1);
+        cursor = currentDay.getTime();
+      }
+    }
+
+    if (firstStart === null) {
+      firstStart = readyTime;
+      lastEnd = readyTime + durationMs;
+    } else if (remaining > 0) {
+      lastEnd = cursor + remaining;
+    }
+
+    return {
+      start: firstStart,
+      end: lastEnd,
+      allocatedSegments,
+      overflowDates
+    };
+  },
+
+  buildOccupiedMachineIntervals(
+    excludeMasterPoId?: string,
+    ordersArg?: ProductionOrder[],
+    contextArg?: {
+      shiftConfigs?: ShiftConfig[];
+      norms?: ProductivityNorm[];
+      partsList?: Part[];
+      machineStatuses?: MachineStatusConfig[];
+    }
+  ): Map<string, { start: number; end: number }[]> {
+    const occupiedMap = new Map<string, { start: number; end: number }[]>();
+    const orders = ordersArg || this.getProductionOrders();
+    const shiftConfigs = contextArg?.shiftConfigs || this.getShiftConfigs();
+    const norms = contextArg?.norms || this.getNorms();
+    const partsList = contextArg?.partsList || this.getParts();
+    const machineStatuses = contextArg?.machineStatuses || this.getMachineStatuses();
+    const partsMap = new Map<string, Part>(partsList.map(p => [p.id.trim().toUpperCase(), p]));
+
+    const normalizeLookupKey = (s: any): string => {
+      if (!s) return '';
+      return String(s)
+        .replace(/\u00A0/g, ' ')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/đ/g, 'd')
+        .replace(/Đ/g, 'd')
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '');
+    };
+
+    const getSteps = (partId: string, stageId: StageId): ProductivityNorm[] => {
+      const sortSteps = (list: ProductivityNorm[]) => [...list].sort((a, b) => (a.stepOrder ?? 0) - (b.stepOrder ?? 0));
+      let matches = norms.filter(n => n.stageId === stageId && n.partId === partId);
+      if (matches.length > 0) return sortSteps(matches);
+      const upper = partId.trim().toUpperCase();
+      matches = norms.filter(n => n.stageId === stageId && n.partId.trim().toUpperCase() === upper);
+      if (matches.length > 0) return sortSteps(matches);
+      const pt = partsMap.get(upper);
+      if (pt?.name) {
+        const cleanName = normalizeLookupKey(pt.name);
+        matches = norms.filter(n => n.stageId === stageId && (
+          normalizeLookupKey(n.partId) === cleanName ||
+          (n.partName && normalizeLookupKey(n.partName) === cleanName)
+        ));
+        if (matches.length > 0) return sortSteps(matches);
+      }
+      const cleanId = normalizeLookupKey(partId);
+      return sortSteps(norms.filter(n => n.stageId === stageId && normalizeLookupKey(n.partId) === cleanId));
+    };
+
+    orders.forEach(po => {
+      if (!po.stageId) return;
+      if (po.status === 'COMPLETED' || po.status === 'REJECTED') return;
+      if (excludeMasterPoId && (po.masterPoId === excludeMasterPoId || po.id === excludeMasterPoId)) return;
+      if (!po.plannedStartTime || !po.expectedCompletionTime || po.expectedCompletionTime <= po.plannedStartTime) return;
+
+      const steps = getSteps(po.partId, po.stageId);
+      const calc = calculateStageStepDuration(steps, Math.max(1, po.targetQuantity - (po.producedQuantity || 0)), po.stageId, machineStatuses);
+      // Do not reserve broken machine without replacement in occupied queue
+      if (calc.unresolvedBrokenMachines.length > 0) return;
+
+      const keys = calc.machineKeys.length > 0
+        ? calc.machineKeys
+        : [po.stageId === 'LASER' ? '__laser__' : '__default__'];
+
+      const segments = this.clipRangeToWorkingIntervals(po.plannedStartTime, po.expectedCompletionTime, po.stageId, shiftConfigs);
+      if (segments.length === 0) return;
+
+      keys.forEach(k => {
+        const mapKey = `${po.stageId}::${k}`;
+        const arr = occupiedMap.get(mapKey) || [];
+        arr.push(...segments);
+        occupiedMap.set(mapKey, arr);
+      });
+    });
+
+    return occupiedMap;
+  },
+
   getNextWorkingTime(timestamp: number, stageId: StageId, shiftConfigs: ShiftConfig[]): number {
     const config = shiftConfigs.find(c => c.stageId === stageId);
     if (!config || !config.shifts || config.shifts.length === 0) return timestamp;
@@ -4493,6 +5075,11 @@ export const storageService = {
       undefined,
       isRMA
     );
+    if (plannedStartTime) {
+      const deadlines = this.getPOTargetDeadlines();
+      deadlines[masterPo.id] = plannedStartTime;
+      this.savePOTargetDeadlines(deadlines);
+    }
     const pos = this.getProductionOrders();
     const updatedPOs = [masterPo, ...allChildPOs, ...pos];
     // 1. Lưu tức thì vào Cache & LocalStorage (UI hiển thị 0ms lag)
@@ -4518,14 +5105,27 @@ export const storageService = {
     const newMasterPOs: ProductionOrder[] = [];
     const newChildPOs: ProductionOrder[] = [];
     const existingIdSet = new Set(pos.map(p => p.id));
+    const shiftConfigs = this.getShiftConfigs();
+    const norms = this.getNorms();
+    const partsList = this.getParts();
+    const machineStatuses = this.getMachineStatuses();
+    const runningOccupiedMap = this.buildOccupiedMachineIntervals(undefined, pos, {
+      shiftConfigs,
+      norms,
+      partsList,
+      machineStatuses
+    });
     const context = {
-      shiftConfigs: this.getShiftConfigs(),
-      norms: this.getNorms(),
-      partsList: this.getParts(),
+      shiftConfigs,
+      norms,
+      partsList,
       modelBom: this.getModelBOM(),
       bomV2: this.getBOMV2(),
-      laserNesting: this.getLaserNesting()
+      laserNesting: this.getLaserNesting(),
+      machineStatuses,
+      occupiedMap: runningOccupiedMap
     };
+    const deadlines = this.getPOTargetDeadlines();
 
     for (const item of orders) {
       const { masterPo, allChildPOs } = this.calculateMasterPOSchedule(
@@ -4541,12 +5141,32 @@ export const storageService = {
         existingIdSet,
         context
       );
+      if (item.expectedCompletionTime) {
+        deadlines[masterPo.id] = item.expectedCompletionTime;
+      }
+      // Reserve child POs into runningOccupiedMap for subsequent items in batch
+      allChildPOs.forEach(cp => {
+        if (!cp.stageId || !cp.plannedStartTime || !cp.expectedCompletionTime) return;
+        if (cp.machineWarning && cp.machineWarning.includes('chưa có máy thay thế')) return;
+        const segments = this.clipRangeToWorkingIntervals(cp.plannedStartTime, cp.expectedCompletionTime, cp.stageId, shiftConfigs);
+        const keys = (cp.assignedMachines && cp.assignedMachines.length > 0)
+          ? cp.assignedMachines.map(m => normalizeMachineKey(m)).filter(Boolean)
+          : [cp.stageId === 'LASER' ? '__laser__' : '__default__'];
+        keys.forEach(k => {
+          const mapKey = `${cp.stageId}::${k}`;
+          const arr = runningOccupiedMap.get(mapKey) || [];
+          arr.push(...segments);
+          runningOccupiedMap.set(mapKey, arr);
+        });
+      });
+
       existingIdSet.add(masterPo.id);
       allChildPOs.forEach(cp => existingIdSet.add(cp.id));
       newMasterPOs.push(masterPo);
       newChildPOs.push(...allChildPOs);
     }
 
+    this.savePOTargetDeadlines(deadlines);
     const updatedPOs = [...newMasterPOs, ...newChildPOs, ...pos];
     // 1. Lưu tức thì vào Cache & LocalStorage (UI hiển thị 0ms lag)
     this.saveProductionOrders(updatedPOs);
@@ -4561,12 +5181,24 @@ export const storageService = {
     plannedStartTime: number;
     expectedCompletionTime: number;
     isLate: boolean;
+    brokenWarnings: string[];
+    redirectedMachines: { from: string; to: string; reason?: string }[];
+    capacityOverflowDates: string[];
   } {
-    const { masterPo, isLate } = this.calculateMasterPOSchedule(modelId, quantity, targetCompletionTime, customLeadTime, "PO");
+    const {
+      masterPo,
+      isLate,
+      brokenWarnings,
+      redirectedMachines,
+      capacityOverflowDates
+    } = this.calculateMasterPOSchedule(modelId, quantity, targetCompletionTime, customLeadTime, "PO");
     return {
       plannedStartTime: masterPo.plannedStartTime || Date.now(),
       expectedCompletionTime: masterPo.expectedCompletionTime || Date.now(),
       isLate: Boolean(isLate),
+      brokenWarnings: brokenWarnings || [],
+      redirectedMachines: redirectedMachines || [],
+      capacityOverflowDates: capacityOverflowDates || []
     };
   },
 
@@ -4592,6 +5224,8 @@ export const storageService = {
       modelBom?: ModelBOMDefinition[];
       bomV2?: BOMDefinitionV2[];
       laserNesting?: LaserNesting[];
+      machineStatuses?: MachineStatusConfig[];
+      occupiedMap?: Map<string, { start: number; end: number }[]>;
     },
     isRMA?: boolean
   ) {
@@ -4850,10 +5484,21 @@ export const storageService = {
       return 30; // Default estimate 30s per unit so duration is never zero
     };
 
+    const machineStatuses = context?.machineStatuses || this.getMachineStatuses();
+    const baseOccupiedMap = context?.occupiedMap || this.buildOccupiedMachineIntervals(undefined, pos.length > 0 ? pos : undefined, {
+      shiftConfigs,
+      norms,
+      partsList,
+      machineStatuses
+    });
+
     const runForwardPass = (globalStart: number) => {
       const outChildPOs: ProductionOrder[] = [];
       const partStageFinishTime = new Map<string, Map<StageId, number>>();
-      const machineFreeTime = new Map<string, number>();
+      const passOccupied = new Map<string, { start: number; end: number }[]>();
+      baseOccupiedMap.forEach((arr, key) => {
+        passOccupied.set(key, arr.map(item => ({ ...item })));
+      });
 
       const recordFinish = (po: ProductionOrder, time: number) => {
         let stages = partStageFinishTime.get(po.partId);
@@ -4871,18 +5516,55 @@ export const storageService = {
         readyTime: number,
         durationMs: number,
         stageId: StageId,
-        machineKeys: string[]
-      ): { start: number; end: number } => {
+        machineKeys: string[],
+        skipReserve: boolean = false
+      ): { start: number; end: number; overflowDates: string[] } => {
         const keys = machineKeys.length > 0 ? machineKeys : ['__default__'];
-        const machineReady = Math.max(
-          ...keys.map(k => machineFreeTime.get(`${stageId}::${k}`) ?? globalStart)
+        const res = this.scheduleTaskWithMachineQueue(
+          readyTime,
+          durationMs,
+          stageId,
+          keys,
+          shiftConfigs,
+          passOccupied
         );
-        const start = this.getNextWorkingTime(Math.max(readyTime, machineReady), stageId, shiftConfigs);
-        const end = durationMs > 0
-          ? this.calculateEndTime(start, durationMs, stageId, shiftConfigs)
-          : start;
-        keys.forEach(k => machineFreeTime.set(`${stageId}::${k}`, end));
-        return { start, end };
+        if (!skipReserve && res.allocatedSegments.length > 0) {
+          keys.forEach(k => {
+            const mapKey = `${stageId}::${k}`;
+            const arr = passOccupied.get(mapKey) || [];
+            arr.push(...res.allocatedSegments);
+            passOccupied.set(mapKey, arr);
+          });
+        }
+        return { start: res.start, end: res.end, overflowDates: res.overflowDates };
+      };
+
+      const applyMachineMeta = (
+        p: ProductionOrder,
+        calc: {
+          assignedMachines: string[];
+          redirectedMachines: { from: string; to: string; reason?: string }[];
+          unresolvedBrokenMachines: { name: string; reason?: string }[];
+        },
+        overflowDates: string[]
+      ) => {
+        if (calc.assignedMachines.length > 0) p.assignedMachines = calc.assignedMachines;
+        else delete p.assignedMachines;
+
+        if (calc.redirectedMachines.length > 0) p.redirectedMachines = calc.redirectedMachines;
+        else delete p.redirectedMachines;
+
+        if (overflowDates.length > 0) p.capacityOverflowDates = overflowDates;
+        else delete p.capacityOverflowDates;
+
+        if (calc.unresolvedBrokenMachines.length > 0) {
+          const desc = calc.unresolvedBrokenMachines
+            .map(u => `${u.name}${u.reason ? ` (${u.reason})` : ''}`)
+            .join(', ');
+          p.machineWarning = `Máy hư chưa có máy thay thế: ${desc}`;
+        } else {
+          delete p.machineWarning;
+        }
       };
 
       // 1. LASER (theo tấm Nesting hoặc theo thời gian từng linh kiện, không chia cho số người/ngoại lệ)
@@ -4905,17 +5587,31 @@ export const storageService = {
           const steps = findNormStepsByPart(p.partId, 'LASER');
           let durationMs = 0;
           let machineKeys: string[] = ['__laser__'];
+          let calcMeta: {
+            assignedMachines: string[];
+            redirectedMachines: { from: string; to: string; reason?: string }[];
+            unresolvedBrokenMachines: { name: string; reason?: string }[];
+          } = { assignedMachines: [], redirectedMachines: [], unresolvedBrokenMachines: [] };
+
           if (steps.length > 0) {
-            const calc = calculateStageStepDuration(steps, qtyNeeded);
+            const calc = calculateStageStepDuration(steps, qtyNeeded, 'LASER', machineStatuses);
             durationMs = calc.durationSec * 1000;
             if (calc.machineKeys.length > 0) machineKeys = calc.machineKeys;
+            calcMeta = calc;
           } else {
             const secsPerUnit = getIndividualLaserSecs(p.partId);
             durationMs = qtyNeeded * secsPerUnit * 1000;
           }
-          const { start, end } = scheduleOnMachines(globalStart, durationMs, 'LASER', machineKeys);
+          const { start, end, overflowDates } = scheduleOnMachines(
+            globalStart,
+            durationMs,
+            'LASER',
+            machineKeys,
+            calcMeta.unresolvedBrokenMachines.length > 0
+          );
           p.plannedStartTime = start;
           p.expectedCompletionTime = end;
+          applyMachineMeta(p, calcMeta, overflowDates);
           recordFinish(p, end);
           outChildPOs.push(p);
         });
@@ -4940,10 +5636,11 @@ export const storageService = {
           }
 
           const totalDur = maxPlates * secondsPerSheet * 1000;
-          const { start, end } = scheduleOnMachines(globalStart, totalDur, 'LASER', ['__laser__']);
+          const { start, end, overflowDates } = scheduleOnMachines(globalStart, totalDur, 'LASER', ['__laser__']);
           groupPOs.forEach(p => {
             p.plannedStartTime = start;
             p.expectedCompletionTime = end;
+            if (overflowDates.length > 0) p.capacityOverflowDates = overflowDates;
             recordFinish(p, end);
             outChildPOs.push(p);
           });
@@ -4955,17 +5652,31 @@ export const storageService = {
           const steps = findNormStepsByPart(p.partId, 'LASER');
           let durationMs = 0;
           let machineKeys: string[] = ['__laser__'];
+          let calcMeta: {
+            assignedMachines: string[];
+            redirectedMachines: { from: string; to: string; reason?: string }[];
+            unresolvedBrokenMachines: { name: string; reason?: string }[];
+          } = { assignedMachines: [], redirectedMachines: [], unresolvedBrokenMachines: [] };
+
           if (steps.length > 0) {
-            const calc = calculateStageStepDuration(steps, qtyNeeded);
+            const calc = calculateStageStepDuration(steps, qtyNeeded, 'LASER', machineStatuses);
             durationMs = calc.durationSec * 1000;
             if (calc.machineKeys.length > 0) machineKeys = calc.machineKeys;
+            calcMeta = calc;
           } else {
             const secsPerUnit = getIndividualLaserSecs(p.partId);
             durationMs = qtyNeeded * secsPerUnit * 1000;
           }
-          const { start, end } = scheduleOnMachines(globalStart, durationMs, 'LASER', machineKeys);
+          const { start, end, overflowDates } = scheduleOnMachines(
+            globalStart,
+            durationMs,
+            'LASER',
+            machineKeys,
+            calcMeta.unresolvedBrokenMachines.length > 0
+          );
           p.plannedStartTime = start;
           p.expectedCompletionTime = end;
+          applyMachineMeta(p, calcMeta, overflowDates);
           recordFinish(p, end);
           outChildPOs.push(p);
         });
@@ -4977,10 +5688,17 @@ export const storageService = {
         const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
         const laserEnd = getFinishTime(p.partId, 'LASER');
         const steps = findNormStepsByPart(p.partId, 'BENDING');
-        const { durationSec, machineKeys } = calculateStageStepDuration(steps, qtyNeeded);
-        const { start, end } = scheduleOnMachines(laserEnd, durationSec * 1000, 'BENDING', machineKeys);
+        const calc = calculateStageStepDuration(steps, qtyNeeded, 'BENDING', machineStatuses);
+        const { start, end, overflowDates } = scheduleOnMachines(
+          laserEnd,
+          calc.durationSec * 1000,
+          'BENDING',
+          calc.machineKeys,
+          calc.unresolvedBrokenMachines.length > 0
+        );
         p.plannedStartTime = start;
         p.expectedCompletionTime = end;
+        applyMachineMeta(p, calc, overflowDates);
         recordFinish(p, end);
         outChildPOs.push(p);
       });
@@ -5003,10 +5721,17 @@ export const storageService = {
         const myReadyTime = myBendingEnd !== undefined ? myBendingEnd : (myLaserEnd !== undefined ? myLaserEnd : globalStart);
 
         const steps = findNormStepsByPart(p.partId, 'WELDING');
-        const { durationSec, machineKeys } = calculateStageStepDuration(steps, qtyNeeded);
-        const { start, end } = scheduleOnMachines(Math.max(componentsReadyTime, myReadyTime), durationSec * 1000, 'WELDING', machineKeys);
+        const calc = calculateStageStepDuration(steps, qtyNeeded, 'WELDING', machineStatuses);
+        const { start, end, overflowDates } = scheduleOnMachines(
+          Math.max(componentsReadyTime, myReadyTime),
+          calc.durationSec * 1000,
+          'WELDING',
+          calc.machineKeys,
+          calc.unresolvedBrokenMachines.length > 0
+        );
         p.plannedStartTime = start;
         p.expectedCompletionTime = end;
+        applyMachineMeta(p, calc, overflowDates);
         recordFinish(p, end);
         outChildPOs.push(p);
       });
@@ -5021,10 +5746,17 @@ export const storageService = {
         const readyTime = weldEnd !== undefined ? weldEnd : (bendEnd !== undefined ? bendEnd : (laserEnd !== undefined ? laserEnd : globalStart));
 
         const steps = findNormStepsByPart(p.partId, 'PAINTING');
-        const { durationSec, machineKeys } = calculateStageStepDuration(steps, qtyNeeded);
-        const { start, end } = scheduleOnMachines(readyTime, durationSec * 1000, 'PAINTING', machineKeys);
+        const calc = calculateStageStepDuration(steps, qtyNeeded, 'PAINTING', machineStatuses);
+        const { start, end, overflowDates } = scheduleOnMachines(
+          readyTime,
+          calc.durationSec * 1000,
+          'PAINTING',
+          calc.machineKeys,
+          calc.unresolvedBrokenMachines.length > 0
+        );
         p.plannedStartTime = start;
         p.expectedCompletionTime = end;
+        applyMachineMeta(p, calc, overflowDates);
         recordFinish(p, end);
         outChildPOs.push(p);
       });
@@ -5067,6 +5799,22 @@ export const storageService = {
 
     const isLate = Boolean(targetCompletionTime && bestEnd > targetCompletionTime);
 
+    const brokenSet = new Set<string>();
+    const redirectedMap = new Map<string, { from: string; to: string; reason?: string }>();
+    const overflowSet = new Set<string>();
+    const assignedSet = new Set<string>();
+
+    bestChildPOs.forEach(cp => {
+      if (cp.machineWarning) brokenSet.add(cp.machineWarning);
+      (cp.redirectedMachines || []).forEach(r => redirectedMap.set(`${r.from}->${r.to}`, r));
+      (cp.capacityOverflowDates || []).forEach(d => overflowSet.add(d));
+      (cp.assignedMachines || []).forEach(m => assignedSet.add(m));
+    });
+
+    const brokenWarnings = Array.from(brokenSet);
+    const redirectedMachines = Array.from(redirectedMap.values());
+    const capacityOverflowDates = Array.from(overflowSet);
+
     const masterPo: ProductionOrder = {
       id: masterPoId,
       partId: modelId,
@@ -5081,9 +5829,21 @@ export const storageService = {
       isOddPO: isOddPO || undefined,
       isRMA: isRMAOrder || undefined,
       note: customNote || (isOddPO ? `PO Dư Lẻ (${selectedLaserPartIds!.length} LK Cắt Laser)` : (isRMAOrder ? 'Kế hoạch RMA' : undefined)),
-      excelRequiredDate: excelRequiredDate
+      excelRequiredDate: excelRequiredDate,
+      assignedMachines: assignedSet.size > 0 ? Array.from(assignedSet) : undefined,
+      redirectedMachines: redirectedMachines.length > 0 ? redirectedMachines : undefined,
+      capacityOverflowDates: capacityOverflowDates.length > 0 ? capacityOverflowDates : undefined,
+      machineWarning: brokenWarnings.length > 0 ? brokenWarnings.join(' | ') : undefined
     };
-    return { masterPo, allChildPOs: bestChildPOs, isLate, targetCompletionTime };
+    return {
+      masterPo,
+      allChildPOs: bestChildPOs,
+      isLate,
+      targetCompletionTime,
+      brokenWarnings,
+      redirectedMachines,
+      capacityOverflowDates
+    };
   },
 
   getModelLaserComponents(modelId: string, quantity: number = 1) {
@@ -5155,11 +5915,537 @@ export const storageService = {
       undefined,
       selectedLaserPartIds
     );
+    if (targetCompletionTime) {
+      const deadlines = this.getPOTargetDeadlines();
+      deadlines[masterPo.id] = targetCompletionTime;
+      this.savePOTargetDeadlines(deadlines);
+    }
     const pos = this.getProductionOrders();
     const updatedPOs = [masterPo, ...allChildPOs, ...pos];
     this.saveProductionOrders(updatedPOs);
     persistProductionOrdersToSupabase([masterPo, ...allChildPOs]);
     return masterPo;
+  },
+
+  getSubPOMachineDiagnostics(
+    po: ProductionOrder,
+    context?: {
+      norms?: ProductivityNorm[];
+      partsList?: Part[];
+      machineStatuses?: MachineStatusConfig[];
+    }
+  ): {
+    assignedMachines: string[];
+    redirectedMachines: { from: string; to: string; reason?: string }[];
+    unresolvedBrokenMachines: { name: string; reason?: string }[];
+    capacityOverflowDates: string[];
+  } {
+    if (!po.stageId) {
+      return {
+        assignedMachines: po.assignedMachines || [],
+        redirectedMachines: po.redirectedMachines || [],
+        unresolvedBrokenMachines: [],
+        capacityOverflowDates: po.capacityOverflowDates || []
+      };
+    }
+
+    const norms = context?.norms || this.getNorms();
+    const partsList = context?.partsList || this.getParts();
+    const machineStatuses = context?.machineStatuses || this.getMachineStatuses();
+    const partsMap = new Map<string, Part>(partsList.map(p => [p.id.trim().toUpperCase(), p]));
+
+    const normalizeLookup = (s: any): string => {
+      if (!s) return '';
+      return String(s)
+        .replace(/\u00A0/g, ' ')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/đ/g, 'd')
+        .replace(/Đ/g, 'd')
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '');
+    };
+
+    const sortSteps = (list: ProductivityNorm[]) => [...list].sort((a, b) => (a.stepOrder ?? 0) - (b.stepOrder ?? 0));
+    let steps = sortSteps(norms.filter(n => n.stageId === po.stageId && n.partId === po.partId));
+    if (steps.length === 0) {
+      const upperId = po.partId.trim().toUpperCase();
+      steps = sortSteps(norms.filter(n => n.stageId === po.stageId && n.partId.trim().toUpperCase() === upperId));
+      if (steps.length === 0) {
+        const partObj = partsMap.get(upperId);
+        if (partObj?.name) {
+          const cleanName = normalizeLookup(partObj.name);
+          steps = sortSteps(norms.filter(n => n.stageId === po.stageId && (
+            normalizeLookup(n.partId) === cleanName ||
+            (n.partName && normalizeLookup(n.partName) === cleanName)
+          )));
+        }
+        if (steps.length === 0) {
+          const cleanId = normalizeLookup(po.partId);
+          steps = sortSteps(norms.filter(n => n.stageId === po.stageId && normalizeLookup(n.partId) === cleanId));
+        }
+      }
+    }
+
+    const qtyNeeded = Math.max(1, po.targetQuantity - (po.producedQuantity || 0));
+    const calc = calculateStageStepDuration(steps, qtyNeeded, po.stageId, machineStatuses);
+
+    return {
+      assignedMachines: calc.assignedMachines.length > 0 ? calc.assignedMachines : (po.assignedMachines || []),
+      redirectedMachines: calc.redirectedMachines,
+      unresolvedBrokenMachines: calc.unresolvedBrokenMachines,
+      capacityOverflowDates: po.capacityOverflowDates || []
+    };
+  },
+
+  async recalculateActivePOsSchedule(
+    customShiftConfigs?: ShiftConfig[],
+    customMachineStatuses?: MachineStatusConfig[]
+  ): Promise<{
+    updatedMasters: number;
+    updatedSubPOs: number;
+    redirectedSubPOs: number;
+    unresolvedBrokenSubPOs: number;
+    overflowSubPOs: number;
+  }> {
+    const pos = this.getProductionOrders();
+    const shiftConfigs = customShiftConfigs || this.getShiftConfigs();
+    const machineStatuses = customMachineStatuses || this.getMachineStatuses();
+    const norms = this.getNorms();
+    const partsList = this.getParts();
+    const modelBom = this.getModelBOM();
+    const bomV2 = this.getBOMV2();
+    const laserNesting = this.getLaserNesting();
+    const laserHSQDArray = this.getLaserHSQD();
+    const deadlines = this.getPOTargetDeadlines();
+
+    const partsMap = new Map<string, Part>(partsList.map(p => [p.id.trim().toUpperCase(), p]));
+    const findPart = (id: string): Part | undefined => partsMap.get(id.trim().toUpperCase());
+
+    const normalizeLookup = (s: any): string => {
+      if (!s) return '';
+      return String(s)
+        .replace(/\u00A0/g, ' ')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/đ/g, 'd')
+        .replace(/Đ/g, 'd')
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '');
+    };
+
+    const findNormStepsByPart = (partId: string, stageId: StageId): ProductivityNorm[] => {
+      const sortSteps = (list: ProductivityNorm[]) => [...list].sort((a, b) => (a.stepOrder ?? 0) - (b.stepOrder ?? 0));
+      let matches = norms.filter(n => n.stageId === stageId && n.partId === partId);
+      if (matches.length > 0) return sortSteps(matches);
+      const upperId = partId.trim().toUpperCase();
+      matches = norms.filter(n => n.stageId === stageId && n.partId.trim().toUpperCase() === upperId);
+      if (matches.length > 0) return sortSteps(matches);
+      const partObj = findPart(partId);
+      if (partObj?.name) {
+        const cleanName = normalizeLookup(partObj.name);
+        matches = norms.filter(n => n.stageId === stageId && (
+          normalizeLookup(n.partId) === cleanName ||
+          (n.partName && normalizeLookup(n.partName) === cleanName)
+        ));
+        if (matches.length > 0) return sortSteps(matches);
+      }
+      const cleanId = normalizeLookup(partId);
+      return sortSteps(norms.filter(n => n.stageId === stageId && normalizeLookup(n.partId) === cleanId));
+    };
+
+    const getIndividualLaserSecs = (poPartId: string): number => {
+      const norm = findNormStepsByPart(poPartId, 'LASER')[0];
+      if (norm && norm.secondsPerUnit > 0) return norm.secondsPerUnit;
+      const partObj = findPart(poPartId);
+      const cleanPoPart = normalizeLookup(poPartId);
+      const cleanPartName = partObj ? normalizeLookup(partObj.name) : '';
+      const hsqdItem = laserHSQDArray.find(h => {
+        const cleanH = normalizeLookup(h.partId);
+        if (cleanH === cleanPoPart) return true;
+        if (cleanPartName && cleanH === cleanPartName) return true;
+        if (h.partName && normalizeLookup(h.partName) === cleanPoPart) return true;
+        if (cleanPartName && cleanPartName.length >= 4 && (cleanH.includes(cleanPartName) || cleanPartName.includes(cleanH))) return true;
+        return false;
+      });
+      if (hsqdItem && hsqdItem.hsqd > 0) return hsqdItem.hsqd * 30;
+      return 30;
+    };
+
+    const childrenByMaster = new Map<string, ProductionOrder[]>();
+    pos.forEach(p => {
+      if (p.masterPoId) {
+        const arr = childrenByMaster.get(p.masterPoId) || [];
+        arr.push(p);
+        childrenByMaster.set(p.masterPoId, arr);
+      }
+    });
+
+    const activeMasters = pos
+      .filter(p => !p.masterPoId && !p.stageId && p.status !== 'COMPLETED' && p.status !== 'REJECTED')
+      .sort((a, b) => {
+        const da = deadlines[a.id] || a.excelRequiredDate || a.expectedCompletionTime || a.createdAt;
+        const db = deadlines[b.id] || b.excelRequiredDate || b.expectedCompletionTime || b.createdAt;
+        return da - db;
+      });
+
+    let deadlinesModified = false;
+    activeMasters.forEach(m => {
+      if (!deadlines[m.id] && (m.excelRequiredDate || m.expectedCompletionTime)) {
+        deadlines[m.id] = m.excelRequiredDate || m.expectedCompletionTime!;
+        deadlinesModified = true;
+      }
+    });
+    if (deadlinesModified) {
+      this.savePOTargetDeadlines(deadlines);
+    }
+
+    const runningOccupied = new Map<string, { start: number; end: number }[]>();
+    const changedPOs: ProductionOrder[] = [];
+    const now = Date.now();
+    let updatedMasters = 0;
+    let updatedSubPOs = 0;
+    let redirectedSubPOs = 0;
+    let unresolvedBrokenSubPOs = 0;
+    let overflowSubPOs = 0;
+
+    for (const master of activeMasters) {
+      const children = childrenByMaster.get(master.id) || [];
+      if (children.length === 0) continue;
+
+      const modelId = master.partId;
+      const targetCompletionTime = deadlines[master.id] || master.excelRequiredDate || master.expectedCompletionTime;
+      const minFloorStart = Math.max(master.createdAt || now, now);
+
+      const level1Children = new Map<string, string[]>();
+      const traverseDep = (currentId: string, level: number, parentId: string | null) => {
+        if (level > 20) return;
+        if (level >= 2 && parentId) {
+          const arr = level1Children.get(parentId) || [];
+          if (!arr.includes(currentId)) arr.push(currentId);
+          level1Children.set(parentId, arr);
+        }
+        modelBom.filter(b => b.modelId === currentId).forEach(ing => {
+          traverseDep(ing.partId, level + 1, level === 0 ? null : (level === 1 ? currentId : parentId));
+        });
+        bomV2.filter(b => b.resultPartId === currentId && (!b.applicableModel || b.applicableModel === modelId)).forEach(ing => {
+          const nextParent = level === 1 ? currentId : (level >= 2 ? parentId : null);
+          traverseDep(ing.ingredientPartId, level + 1, nextParent);
+        });
+      };
+      traverseDep(modelId, 0, null);
+
+      const laserChildren = children.filter(c => c.stageId === 'LASER');
+      const bendingChildren = children.filter(c => c.stageId === 'BENDING');
+      const weldingChildren = children.filter(c => c.stageId === 'WELDING');
+      const paintingChildren = children.filter(c => c.stageId === 'PAINTING');
+
+      const findLaserNestingItem = (poPartId: string, targetNestingId?: string): LaserNesting | undefined => {
+        const cleanPoPart = normalizeLookup(poPartId);
+        const partObj = findPart(poPartId);
+        const cleanPartName = partObj ? normalizeLookup(partObj.name) : '';
+        const cleanPartId = partObj ? normalizeLookup(partObj.id) : '';
+        const isMatch = (ln: LaserNesting) => {
+          if (targetNestingId && ln.nestingId !== targetNestingId) return false;
+          if (ln.applicableModel) {
+            const cleanApp = normalizeLookup(ln.applicableModel);
+            const cleanCur = normalizeLookup(modelId);
+            if (cleanApp && cleanCur && !cleanApp.includes(cleanCur) && !cleanCur.includes(cleanApp)) return false;
+          }
+          const cleanLn = normalizeLookup(ln.partId);
+          if (!cleanLn) return false;
+          if (cleanLn === cleanPoPart || (cleanPartId && cleanLn === cleanPartId) || (cleanPartName && cleanLn === cleanPartName)) return true;
+          if (cleanPartName && cleanPartName.length >= 4 && (cleanLn.includes(cleanPartName) || cleanPartName.includes(cleanLn))) return true;
+          if (cleanPoPart && cleanPoPart.length >= 4 && (cleanLn.includes(cleanPoPart) || cleanPoPart.includes(cleanLn))) return true;
+          return false;
+        };
+        return laserNesting.find(ln => ln.applicableModel && normalizeLookup(ln.applicableModel) === normalizeLookup(modelId) && isMatch(ln)) || laserNesting.find(isMatch);
+      };
+
+      const runExistingForwardPass = (globalStart: number) => {
+        const partStageFinishTime = new Map<string, Map<StageId, number>>();
+        const passOccupied = new Map<string, { start: number; end: number }[]>();
+        runningOccupied.forEach((arr, k) => passOccupied.set(k, arr.map(s => ({ ...s }))));
+
+        const results = new Map<string, {
+          plannedStartTime: number;
+          expectedCompletionTime: number;
+          assignedMachines?: string[];
+          redirectedMachines?: { from: string; to: string; reason?: string }[];
+          capacityOverflowDates?: string[];
+          machineWarning?: string;
+          machineKeys: string[];
+          allocatedSegments: { start: number; end: number }[];
+          skipReserve: boolean;
+        }>();
+
+        const recordFinish = (partId: string, stageId: StageId, time: number) => {
+          let stages = partStageFinishTime.get(partId);
+          if (!stages) {
+            stages = new Map<StageId, number>();
+            partStageFinishTime.set(partId, stages);
+          }
+          stages.set(stageId, time);
+        };
+
+        const getFinish = (partId: string, stageId: StageId) => {
+          return partStageFinishTime.get(partId)?.get(stageId) || globalStart;
+        };
+
+        const scheduleExistingChild = (
+          c: ProductionOrder,
+          readyTime: number,
+          stageId: StageId
+        ) => {
+          if (c.status === 'COMPLETED' || c.status === 'REJECTED') {
+            const finish = c.completedAt || c.expectedCompletionTime || globalStart;
+            recordFinish(c.partId, stageId, finish);
+            return;
+          }
+          const qtyNeeded = Math.max(0, c.targetQuantity - (c.producedQuantity || 0));
+          const steps = findNormStepsByPart(c.partId, stageId);
+          let durationMs = 0;
+          let machineKeys: string[] = stageId === 'LASER' ? ['__laser__'] : ['__default__'];
+          let calcMeta: {
+            assignedMachines: string[];
+            redirectedMachines: { from: string; to: string; reason?: string }[];
+            unresolvedBrokenMachines: { name: string; reason?: string }[];
+          } = { assignedMachines: [], redirectedMachines: [], unresolvedBrokenMachines: [] };
+
+          if (steps.length > 0) {
+            const calc = calculateStageStepDuration(steps, qtyNeeded, stageId, machineStatuses);
+            durationMs = calc.durationSec * 1000;
+            if (calc.machineKeys.length > 0) machineKeys = calc.machineKeys;
+            calcMeta = calc;
+          } else if (stageId === 'LASER') {
+            durationMs = qtyNeeded * getIndividualLaserSecs(c.partId) * 1000;
+          }
+
+          const skipReserve = calcMeta.unresolvedBrokenMachines.length > 0;
+          const res = this.scheduleTaskWithMachineQueue(readyTime, durationMs, stageId, machineKeys, shiftConfigs, passOccupied);
+          if (!skipReserve && res.allocatedSegments.length > 0) {
+            machineKeys.forEach(k => {
+              const mapKey = `${stageId}::${k}`;
+              const arr = passOccupied.get(mapKey) || [];
+              arr.push(...res.allocatedSegments);
+              passOccupied.set(mapKey, arr);
+            });
+          }
+
+          const warning = calcMeta.unresolvedBrokenMachines.length > 0
+            ? `Máy hư chưa có máy thay thế: ${calcMeta.unresolvedBrokenMachines.map(u => `${u.name}${u.reason ? ` (${u.reason})` : ''}`).join(', ')}`
+            : undefined;
+
+          results.set(c.id, {
+            plannedStartTime: res.start,
+            expectedCompletionTime: res.end,
+            assignedMachines: calcMeta.assignedMachines.length > 0 ? calcMeta.assignedMachines : undefined,
+            redirectedMachines: calcMeta.redirectedMachines.length > 0 ? calcMeta.redirectedMachines : undefined,
+            capacityOverflowDates: res.overflowDates.length > 0 ? res.overflowDates : undefined,
+            machineWarning: warning,
+            machineKeys,
+            allocatedSegments: res.allocatedSegments,
+            skipReserve
+          });
+          recordFinish(c.partId, stageId, res.end);
+        };
+
+        // 1. LASER
+        if (laserNesting.length > 0) {
+          const nestedGroupMap = new Map<string, ProductionOrder[]>();
+          const individualLasers: ProductionOrder[] = [];
+          laserChildren.forEach(c => {
+            if (c.status === 'COMPLETED' || c.status === 'REJECTED') {
+              recordFinish(c.partId, 'LASER', c.completedAt || c.expectedCompletionTime || globalStart);
+              return;
+            }
+            const nest = findLaserNestingItem(c.partId);
+            if (nest) {
+              const g = nestedGroupMap.get(nest.nestingId) || [];
+              g.push(c);
+              nestedGroupMap.set(nest.nestingId, g);
+            } else {
+              individualLasers.push(c);
+            }
+          });
+          individualLasers.forEach(c => scheduleExistingChild(c, globalStart, 'LASER'));
+          nestedGroupMap.forEach((groupPOs, nestingId) => {
+            let maxPlates = 0;
+            let secondsPerSheet = 0;
+            groupPOs.forEach(c => {
+              const qtyNeeded = Math.max(0, c.targetQuantity - (c.producedQuantity || 0));
+              const nest = findLaserNestingItem(c.partId, nestingId);
+              if (nest && nest.qtyPerSheet > 0) {
+                const plates = Math.ceil(qtyNeeded / nest.qtyPerSheet);
+                if (plates > maxPlates) maxPlates = plates;
+                if (nest.secondsPerSheet) secondsPerSheet = nest.secondsPerSheet;
+              }
+            });
+            if (secondsPerSheet === 0) secondsPerSheet = 120;
+            if (maxPlates === 0) {
+              const totalQty = groupPOs.reduce((acc, item) => acc + Math.max(0, item.targetQuantity - (item.producedQuantity || 0)), 0);
+              maxPlates = Math.ceil(totalQty / 10) || 1;
+            }
+            const totalDur = maxPlates * secondsPerSheet * 1000;
+            const res = this.scheduleTaskWithMachineQueue(globalStart, totalDur, 'LASER', ['__laser__'], shiftConfigs, passOccupied);
+            if (res.allocatedSegments.length > 0) {
+              const arr = passOccupied.get('LASER::__laser__') || [];
+              arr.push(...res.allocatedSegments);
+              passOccupied.set('LASER::__laser__', arr);
+            }
+            groupPOs.forEach(c => {
+              results.set(c.id, {
+                plannedStartTime: res.start,
+                expectedCompletionTime: res.end,
+                capacityOverflowDates: res.overflowDates.length > 0 ? res.overflowDates : undefined,
+                machineKeys: ['__laser__'],
+                allocatedSegments: res.allocatedSegments,
+                skipReserve: false
+              });
+              recordFinish(c.partId, 'LASER', res.end);
+            });
+          });
+        } else {
+          laserChildren.forEach(c => scheduleExistingChild(c, globalStart, 'LASER'));
+        }
+
+        // 2. BENDING
+        bendingChildren.forEach(c => {
+          scheduleExistingChild(c, getFinish(c.partId, 'LASER'), 'BENDING');
+        });
+
+        // 3. WELDING
+        weldingChildren.forEach(c => {
+          const deps = level1Children.get(c.partId) || [];
+          const compReady = deps.length === 0 ? globalStart : Math.max(...deps.map(cid => {
+            const wEnd = partStageFinishTime.get(cid)?.get('WELDING');
+            if (wEnd !== undefined) return wEnd;
+            const bEnd = partStageFinishTime.get(cid)?.get('BENDING');
+            if (bEnd !== undefined) return bEnd;
+            return getFinish(cid, 'LASER');
+          }));
+          const myBend = partStageFinishTime.get(c.partId)?.get('BENDING');
+          const myLaser = partStageFinishTime.get(c.partId)?.get('LASER');
+          const myReady = myBend !== undefined ? myBend : (myLaser !== undefined ? myLaser : globalStart);
+          scheduleExistingChild(c, Math.max(compReady, myReady), 'WELDING');
+        });
+
+        // 4. PAINTING
+        paintingChildren.forEach(c => {
+          const w = partStageFinishTime.get(c.partId)?.get('WELDING');
+          const b = partStageFinishTime.get(c.partId)?.get('BENDING');
+          const l = partStageFinishTime.get(c.partId)?.get('LASER');
+          const ready = w !== undefined ? w : (b !== undefined ? b : (l !== undefined ? l : globalStart));
+          scheduleExistingChild(c, ready, 'PAINTING');
+        });
+
+        const activeEnds = Array.from(results.values()).map(r => r.expectedCompletionTime);
+        const activeStarts = Array.from(results.values()).map(r => r.plannedStartTime);
+        const allEnds = [...activeEnds, ...children.filter(c => c.status === 'COMPLETED' && c.expectedCompletionTime).map(c => c.expectedCompletionTime!)];
+        const allStarts = [...activeStarts, ...children.filter(c => c.status === 'COMPLETED' && c.plannedStartTime).map(c => c.plannedStartTime!)];
+
+        return {
+          results,
+          maxEnd: allEnds.length > 0 ? Math.max(...allEnds) : globalStart,
+          minStart: allStarts.length > 0 ? Math.min(...allStarts) : globalStart
+        };
+      };
+
+      const fwd = runExistingForwardPass(minFloorStart);
+      let best = fwd;
+
+      if (targetCompletionTime && targetCompletionTime > minFloorStart && fwd.maxEnd <= targetCompletionTime) {
+        let low = minFloorStart;
+        let high = targetCompletionTime;
+        for (let i = 0; i < 24; i++) {
+          if (high - low < 15000) break;
+          const mid = low + Math.floor((high - low) / 2);
+          const attempt = runExistingForwardPass(mid);
+          if (attempt.maxEnd <= targetCompletionTime) {
+            best = attempt;
+            low = mid + 1;
+          } else {
+            high = mid - 1;
+          }
+        }
+      }
+
+      const masterAssigned = new Set<string>();
+      const masterRedirected = new Map<string, { from: string; to: string; reason?: string }>();
+      const masterOverflow = new Set<string>();
+      const masterWarnings = new Set<string>();
+
+      children.forEach(c => {
+        const res = best.results.get(c.id);
+        if (!res) return;
+        c.plannedStartTime = res.plannedStartTime;
+        c.expectedCompletionTime = res.expectedCompletionTime;
+        if (res.assignedMachines) {
+          c.assignedMachines = res.assignedMachines;
+          res.assignedMachines.forEach(m => masterAssigned.add(m));
+        } else {
+          delete c.assignedMachines;
+        }
+        if (res.redirectedMachines) {
+          c.redirectedMachines = res.redirectedMachines;
+          res.redirectedMachines.forEach(r => masterRedirected.set(`${r.from}->${r.to}`, r));
+          redirectedSubPOs++;
+        } else {
+          delete c.redirectedMachines;
+        }
+        if (res.capacityOverflowDates) {
+          c.capacityOverflowDates = res.capacityOverflowDates;
+          res.capacityOverflowDates.forEach(d => masterOverflow.add(d));
+          overflowSubPOs++;
+        } else {
+          delete c.capacityOverflowDates;
+        }
+        if (res.machineWarning) {
+          c.machineWarning = res.machineWarning;
+          masterWarnings.add(res.machineWarning);
+          unresolvedBrokenSubPOs++;
+        } else {
+          delete c.machineWarning;
+        }
+
+        if (!res.skipReserve && res.allocatedSegments.length > 0 && c.stageId) {
+          res.machineKeys.forEach(k => {
+            const mapKey = `${c.stageId}::${k}`;
+            const arr = runningOccupied.get(mapKey) || [];
+            arr.push(...res.allocatedSegments);
+            runningOccupied.set(mapKey, arr);
+          });
+        }
+
+        updatedSubPOs++;
+        changedPOs.push(c);
+      });
+
+      master.plannedStartTime = best.minStart;
+      master.expectedCompletionTime = best.maxEnd;
+      master.assignedMachines = masterAssigned.size > 0 ? Array.from(masterAssigned) : undefined;
+      master.redirectedMachines = masterRedirected.size > 0 ? Array.from(masterRedirected.values()) : undefined;
+      master.capacityOverflowDates = masterOverflow.size > 0 ? Array.from(masterOverflow) : undefined;
+      master.machineWarning = masterWarnings.size > 0 ? Array.from(masterWarnings).join(' | ') : undefined;
+
+      updatedMasters++;
+      changedPOs.push(master);
+    }
+
+    if (changedPOs.length > 0) {
+      this.saveProductionOrders(pos);
+      await persistProductionOrdersToSupabase(changedPOs).catch(err => {
+        console.warn('[Supabase] recalculateActivePOsSchedule error:', err);
+      });
+    }
+
+    return {
+      updatedMasters,
+      updatedSubPOs,
+      redirectedSubPOs,
+      unresolvedBrokenSubPOs,
+      overflowSubPOs
+    };
   },
 
   createSingleOddPO(
@@ -5878,6 +7164,8 @@ export const storageService = {
         STORAGE_KEYS.MODEL_BOM,
         STORAGE_KEYS.NORMS,
         STORAGE_KEYS.SHIFT_CONFIGS,
+        STORAGE_KEYS.MACHINE_STATUSES,
+        STORAGE_KEYS.PO_TARGET_DEADLINES,
         STORAGE_KEYS.LABEL_SETTINGS,
         STORAGE_KEYS.TRANSFORMATIONS,
         STORAGE_KEYS.LASER_NESTING,
@@ -6010,6 +7298,11 @@ export const storageService = {
                 const map = new Map<string, any>();
                 existingVal.forEach(item => item && map.set(`${item.stageId}_${item.partId}_${item.stepOrder || 1}_${item.operationName || ''}_${item.machineName || ''}`, item));
                 incomingParsed.forEach(item => item && map.set(`${item.stageId}_${item.partId}_${item.stepOrder || 1}_${item.operationName || ''}_${item.machineName || ''}`, item));
+                localStorage.setItem(key, JSON.stringify(Array.from(map.values())));
+              } else if (key === STORAGE_KEYS.MACHINE_STATUSES) {
+                const map = new Map<string, any>();
+                existingVal.forEach(item => item && map.set(item.id || `${item.stageId}::${item.machineKey}`, item));
+                incomingParsed.forEach(item => item && map.set(item.id || `${item.stageId}::${item.machineKey}`, item));
                 localStorage.setItem(key, JSON.stringify(Array.from(map.values())));
               } else {
                 const combined = [...existingVal, ...incomingParsed];
@@ -6702,6 +7995,8 @@ export const storageService = {
         STORAGE_KEYS.NORMS,
         STORAGE_KEYS.LASER_NESTING,
         STORAGE_KEYS.SHIFT_CONFIGS,
+        STORAGE_KEYS.MACHINE_STATUSES,
+        STORAGE_KEYS.PO_TARGET_DEADLINES,
         STORAGE_KEYS.LABEL_SETTINGS,
         STORAGE_KEYS.TRANSFORMATIONS,
         STORAGE_KEYS.GLAZING_CONFIGS,

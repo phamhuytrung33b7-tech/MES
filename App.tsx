@@ -87,8 +87,8 @@ import {
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
-import { STAGES, INITIAL_PARTS, StageId, Part, InventoryItem, Transaction, BOMDefinition, BOMDefinitionV2, ProductionOrder, ModelBOMDefinition, ProductivityNorm, LaserNesting, ShiftConfig, PartTransformation, DEFECT_REASONS, StagePlannedWorkers, UserAccount, View, getUserDefaultStage, DeletedPOBackup, POSnapshot } from './types';
-import { storageService, HOURLY_DAY_SLOTS, HOURLY_NIGHT_SLOTS, ALL_HOURLY_TIME_SLOTS, normalizeMachineDisplay } from './storage';
+import { STAGES, INITIAL_PARTS, StageId, Part, InventoryItem, Transaction, BOMDefinition, BOMDefinitionV2, ProductionOrder, ModelBOMDefinition, ProductivityNorm, LaserNesting, ShiftConfig, MachineStatusConfig, PartTransformation, DEFECT_REASONS, StagePlannedWorkers, UserAccount, View, getUserDefaultStage, DeletedPOBackup, POSnapshot } from './types';
+import { storageService, HOURLY_DAY_SLOTS, HOURLY_NIGHT_SLOTS, ALL_HOURLY_TIME_SLOTS, normalizeMachineDisplay, normalizeMachineKey, formatHoursMinutes } from './storage';
 import { supabase, SUPABASE_URL, SUPABASE_SQL_SCHEMA, testSupabaseConnection, isSupabaseConfigured } from './supabaseClient';
 import { exportPreparationReport } from './exportPreparationReport';
 import { exportDetailedProductionPlan } from './exportDetailedPlan';
@@ -1963,7 +1963,7 @@ export default function App() {
                 <NormsView parts={parts} onNormsChange={refreshData} />
               )}
               {currentView === 'working_hours' && (
-                <WorkingHoursView />
+                <WorkingHoursView onUpdate={refreshData} />
               )}
               {currentView === 'settings' && (
                 <SettingsView 
@@ -2827,7 +2827,15 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   const [searchTerm, setSearchTerm] = useState("");
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'IN_PROGRESS' | 'PAUSED' | 'COMPLETED'>('ALL');
   const [estimatedStart, setEstimatedStart] = useState<number | null>(null);
-  const [estimatedSchedule, setEstimatedSchedule] = useState<{ start: number; end: number; isLate: boolean; targetEnd: number } | null>(null);
+  const [estimatedSchedule, setEstimatedSchedule] = useState<{
+    start: number;
+    end: number;
+    isLate: boolean;
+    targetEnd: number;
+    brokenWarnings: string[];
+    redirectedMachines: { from: string; to: string; reason?: string }[];
+    capacityOverflowDates: string[];
+  } | null>(null);
   const [showDeleteModal, setShowDeleteModal] = useState<string | null>(null);
   const [showEditModal, setShowEditModal] = useState<{ id: string, qty: number } | null>(null);
   const [showEditTimeModal, setShowEditTimeModal] = useState<{ id: string, timeStr: string } | null>(null);
@@ -2964,15 +2972,23 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
           const targetTs = batchItems[idx]?.expectedCompletionTime;
           return Boolean(targetTs && m.expectedCompletionTime && m.expectedCompletionTime > targetTs);
         });
+        const brokenMastersCount = createdMasters.filter(m => Boolean(m.machineWarning)).length;
+        const redirectedMastersCount = createdMasters.filter(m => (m.redirectedMachines || []).length > 0).length;
+        const overflowMastersCount = createdMasters.filter(m => (m.capacityOverflowDates || []).length > 0).length;
         onUpdate();
         setExcelImportList(null);
+        const warningParts: string[] = [];
+        if (lateMasters.length > 0) warningParts.push(`${lateMasters.length} lệnh trễ hơn hạn mong muốn`);
+        if (brokenMastersCount > 0) warningParts.push(`${brokenMastersCount} lệnh gặp máy hư chưa có máy thay thế`);
+        if (redirectedMastersCount > 0) warningParts.push(`${redirectedMastersCount} lệnh đã chuyển sang máy thay thế`);
+        if (overflowMastersCount > 0) warningParts.push(`${overflowMastersCount} lệnh vượt tải ngày đã dời sang ngày làm việc kế tiếp`);
         setPoFeedback({
-          message: lateMasters.length > 0
-            ? `✓ Đã tạo ${createdMasters.length} Lệnh PO từ Excel. ⚠️ Lưu ý: Có ${lateMasters.length} lệnh không đủ thời gian lùi lịch (sẽ xếp xuôi từ hiện tại và dự kiến hoàn thành trễ hơn hạn mong muốn).`
+          message: warningParts.length > 0
+            ? `✓ Đã tạo ${createdMasters.length} Lệnh PO từ Excel. ⚠️ Lưu ý: ${warningParts.join('; ')}.`
             : `✓ Đã nhập và tạo thành công ${createdMasters.length} Lệnh Sản Xuất (PO) từ Excel kèm toàn bộ PO con đã sinh ra đầy đủ và tự động đồng bộ siêu tốc lên Supabase!`,
           type: 'success'
         });
-        setTimeout(() => setPoFeedback(null), 8000);
+        setTimeout(() => setPoFeedback(null), 9000);
       } catch (err: any) {
         setPoFeedback({
           message: err?.message || 'Có lỗi xảy ra khi tạo các Lệnh Sản Xuất!',
@@ -3002,7 +3018,10 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
         start: preview.plannedStartTime,
         end: preview.expectedCompletionTime,
         isLate: preview.isLate,
-        targetEnd: endTs
+        targetEnd: endTs,
+        brokenWarnings: preview.brokenWarnings || [],
+        redirectedMachines: preview.redirectedMachines || [],
+        capacityOverflowDates: preview.capacityOverflowDates || []
       });
     } else {
       setEstimatedStart(null);
@@ -3194,13 +3213,22 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
         setIsRMA(false);
       }
       const isLateCreated = Boolean(createdMaster.expectedCompletionTime && endTs && createdMaster.expectedCompletionTime > endTs);
+      const createNotices: string[] = [];
+      if (isLateCreated) createNotices.push(`vượt hạn mong muốn (dự kiến xong ${format(new Date(createdMaster.expectedCompletionTime!), 'HH:mm dd/MM/yyyy')})`);
+      if (createdMaster.machineWarning) createNotices.push(createdMaster.machineWarning);
+      if (createdMaster.redirectedMachines && createdMaster.redirectedMachines.length > 0) {
+        createNotices.push(`chuyển máy thay thế (${createdMaster.redirectedMachines.map(r => `${r.from} → ${r.to}`).join(', ')})`);
+      }
+      if (createdMaster.capacityOverflowDates && createdMaster.capacityOverflowDates.length > 0) {
+        createNotices.push(`vượt tải ngày ${createdMaster.capacityOverflowDates.join(', ')} (đã dời sang ngày kế tiếp)`);
+      }
       setPoFeedback({
-        message: isLateCreated
-          ? `✓ Đã tạo Lệnh PO [${createdMaster.id}]. ⚠️ Cảnh báo: Thời gian gia công vượt quá hạn mong muốn — hệ thống đã xếp xuôi từ hiện tại (Dự kiến xong: ${format(new Date(createdMaster.expectedCompletionTime!), 'HH:mm dd/MM/yyyy')}).`
+        message: createNotices.length > 0
+          ? `✓ Đã tạo Lệnh PO [${createdMaster.id}]. ⚠️ Lưu ý: ${createNotices.join(' • ')}.`
           : `✓ Đã tạo thành công Lệnh PO [${createdMaster.id}] (${wasRMA ? 'Kế hoạch RMA' : 'Sản xuất chính'}) với toàn bộ PO con sinh ra đầy đủ! Đang đồng bộ siêu tốc lên Supabase.`,
         type: 'success'
       });
-      setTimeout(() => setPoFeedback(null), 8000);
+      setTimeout(() => setPoFeedback(null), 9000);
     } catch (err) {
       setPoFeedback({
         message: err instanceof Error ? err.message : 'Lỗi khi tạo PO',
@@ -3298,6 +3326,32 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
       masters,
     }));
   }, [filteredMasterOrders]);
+
+  const machineStatusesList = useMemo(() => storageService.getMachineStatuses(), [orders]);
+  const allNormsList = useMemo(() => storageService.getNorms(), [orders]);
+
+  const subPoDiagnosticsMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof storageService.getSubPOMachineDiagnostics>>();
+    const ctx = { norms: allNormsList, partsList: parts, machineStatuses: machineStatusesList };
+    orders.forEach(o => {
+      if (o.stageId && o.status !== 'COMPLETED' && o.status !== 'REJECTED') {
+        map.set(o.id, storageService.getSubPOMachineDiagnostics(o, ctx));
+      }
+    });
+    return map;
+  }, [orders, allNormsList, parts, machineStatusesList]);
+
+  const globalMachineWarningSummary = useMemo(() => {
+    let brokenSubCount = 0;
+    let redirectedSubCount = 0;
+    let overflowSubCount = 0;
+    subPoDiagnosticsMap.forEach(d => {
+      if (d.unresolvedBrokenMachines.length > 0) brokenSubCount++;
+      if (d.redirectedMachines.length > 0) redirectedSubCount++;
+      if (d.capacityOverflowDates.length > 0) overflowSubCount++;
+    });
+    return { brokenSubCount, redirectedSubCount, overflowSubCount };
+  }, [subPoDiagnosticsMap]);
 
   const toggleExpandModel = (partId: string) => {
     const newExpanded = new Set(expandedModels);
@@ -3488,6 +3542,30 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                   </span>
                 </div>
               )}
+              {estimatedSchedule && estimatedSchedule.brokenWarnings.length > 0 && (
+                <div className="flex items-start gap-2 text-xs font-bold text-red-800 bg-red-50 border border-red-300 px-3 py-2 rounded-xl">
+                  <AlertCircle size={15} className="text-red-600 shrink-0 mt-0.5" />
+                  <span>
+                    Cảnh báo máy hư: {estimatedSchedule.brokenWarnings.join(' | ')}. Vui lòng chọn máy thay thế ở mục Thời gian Ca & Nghỉ.
+                  </span>
+                </div>
+              )}
+              {estimatedSchedule && estimatedSchedule.redirectedMachines.length > 0 && (
+                <div className="flex items-start gap-2 text-xs font-bold text-blue-800 bg-blue-50 border border-blue-200 px-3 py-2 rounded-xl">
+                  <RefreshCw size={14} className="text-blue-600 shrink-0 mt-0.5" />
+                  <span>
+                    Chuyển sang máy thay thế: {estimatedSchedule.redirectedMachines.map(r => `${r.from} → ${r.to}${r.reason ? ` (${r.reason})` : ''}`).join(', ')}
+                  </span>
+                </div>
+              )}
+              {estimatedSchedule && estimatedSchedule.capacityOverflowDates.length > 0 && (
+                <div className="flex items-start gap-2 text-xs font-bold text-orange-800 bg-orange-50 border border-orange-200 px-3 py-2 rounded-xl">
+                  <Clock size={14} className="text-orange-600 shrink-0 mt-0.5" />
+                  <span>
+                    Vượt quỹ thời gian ngày ({estimatedSchedule.capacityOverflowDates.join(', ')}), hệ thống đã tự động dời phần vượt sang ngày làm việc kế tiếp.
+                  </span>
+                </div>
+              )}
             </div>
             <div className="flex justify-end">
               <button 
@@ -3604,6 +3682,30 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
             </div>
           </div>
         </div>
+        {(globalMachineWarningSummary.brokenSubCount > 0 || globalMachineWarningSummary.redirectedSubCount > 0 || globalMachineWarningSummary.overflowSubCount > 0) && (
+          <div className="mx-8 mb-4 p-4 rounded-2xl border bg-amber-50/80 border-amber-200 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3 text-xs font-bold">
+              {globalMachineWarningSummary.brokenSubCount > 0 && (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600 text-white shadow-xs">
+                  <AlertCircle size={14} />
+                  {globalMachineWarningSummary.brokenSubCount} PO con gặp MÁY HƯ (chưa có máy thay thế)
+                </span>
+              )}
+              {globalMachineWarningSummary.redirectedSubCount > 0 && (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-100 text-blue-800 border border-blue-200">
+                  <RefreshCw size={13} />
+                  {globalMachineWarningSummary.redirectedSubCount} PO con đã tự động chuyển sang máy thay thế
+                </span>
+              )}
+              {globalMachineWarningSummary.overflowSubCount > 0 && (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-100 text-orange-800 border border-orange-200">
+                  <Clock size={13} />
+                  {globalMachineWarningSummary.overflowSubCount} PO con vượt năng lực ngày (đã dời sang ngày kế tiếp)
+                </span>
+              )}
+            </div>
+          </div>
+        )}
         <div className="overflow-x-auto">
           <table className="w-full text-left">
             <thead className="bg-gray-50 text-sm font-bold uppercase tracking-wider text-gray-500">
@@ -3676,22 +3778,48 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                         }
                       }
 
+                      const masterBrokenCount = subOrders.filter(s => (subPoDiagnosticsMap.get(s.id)?.unresolvedBrokenMachines.length || 0) > 0).length;
+                      const masterRedirectCount = subOrders.filter(s => (subPoDiagnosticsMap.get(s.id)?.redirectedMachines.length || 0) > 0).length;
+                      const masterOverflowCount = subOrders.filter(s => (s.capacityOverflowDates || []).length > 0).length;
+
                       return (
                         <React.Fragment key={`${master.id}-${idx}`}>
                           <tr 
                             className={cn(
                               "bg-blue-50/10 font-bold cursor-pointer hover:bg-blue-50/50 transition-colors group",
-                              isExpanded && "bg-blue-50/80"
+                              isExpanded && "bg-blue-50/80",
+                              masterBrokenCount > 0 && "bg-red-50/60 hover:bg-red-50"
                             )}
                             onClick={() => toggleExpand(master.id)}
                           >
-                      <td className="px-8 py-5 font-mono text-blue-700 flex items-center gap-3 text-lg">
-                        <div className={cn("transition-transform duration-200", isExpanded ? "rotate-90" : "rotate-0")}>
-                          <ChevronRight size={18} />
+                      <td className="px-8 py-5 font-mono text-blue-700 text-lg">
+                        <div className="flex items-center gap-3">
+                          <div className={cn("transition-transform duration-200", isExpanded ? "rotate-90" : "rotate-0")}>
+                            <ChevronRight size={18} />
+                          </div>
+                          <span>{master.id}</span>
+                          {master.id.startsWith('REPAIR') && (
+                            <span className="bg-red-100 text-red-600 px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-tighter shadow-sm animate-pulse">REPAIR</span>
+                          )}
                         </div>
-                        {master.id}
-                        {master.id.startsWith('REPAIR') && (
-                          <span className="bg-red-100 text-red-600 px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-tighter shadow-sm animate-pulse">REPAIR</span>
+                        {(masterBrokenCount > 0 || masterRedirectCount > 0 || masterOverflowCount > 0) && (
+                          <div className="flex flex-wrap gap-1 mt-1.5 pl-7 font-sans">
+                            {masterBrokenCount > 0 && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-600 text-white text-[10px] font-extrabold">
+                                <AlertCircle size={11} /> {masterBrokenCount} CĐ hư máy
+                              </span>
+                            )}
+                            {masterRedirectCount > 0 && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200 text-[10px] font-bold">
+                                <RefreshCw size={10} /> {masterRedirectCount} CĐ đổi máy
+                              </span>
+                            )}
+                            {masterOverflowCount > 0 && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-orange-100 text-orange-800 border border-orange-200 text-[10px] font-bold">
+                                <Clock size={10} /> {masterOverflowCount} CĐ vượt tải ngày
+                              </span>
+                            )}
+                          </div>
                         )}
                       </td>
                       <td className="px-8 py-5 text-lg">{parts.find(p => p.id === master.partId)?.name || master.partId}</td>
@@ -3836,12 +3964,22 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                     }).map((sub, subIdx) => {
                       const progress = sub.status === 'COMPLETED' ? 100 : (sub.producedQuantity / sub.targetQuantity) * 100;
                       const isSubSelected = selectedSubPoIds.has(sub.id);
+                      const diag = sub.status !== 'COMPLETED' ? subPoDiagnosticsMap.get(sub.id) : undefined;
+                      const hasBrokenUnresolved = Boolean(diag && diag.unresolvedBrokenMachines.length > 0);
+                      const hasRedirected = Boolean(diag && diag.redirectedMachines.length > 0);
+                      const hasOverflow = Boolean((sub.capacityOverflowDates || []).length > 0);
                       return (
                         <tr
                           key={`${sub.id}-${subIdx}`}
                           className={cn(
                             "text-base text-gray-600 transition-colors",
-                            isSubSelected ? "bg-blue-50/70" : "bg-gray-50/50"
+                            hasBrokenUnresolved
+                              ? "bg-red-50/80"
+                              : isSubSelected
+                                ? "bg-blue-50/70"
+                                : hasRedirected
+                                  ? "bg-amber-50/40"
+                                  : "bg-gray-50/50"
                           )}
                         >
                           <td className="px-8 py-4 pl-16 font-mono text-sm">
@@ -3858,7 +3996,33 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                             </div>
                           </td>
                           <td className="px-8 py-4 text-xl">
-                            {getProcessValue(parts.find(p => p.id === sub.partId)?.name, parts.find(p => p.id === sub.partId), sub.stageId as StageId, 'OUT')}
+                            <div>
+                              {getProcessValue(parts.find(p => p.id === sub.partId)?.name, parts.find(p => p.id === sub.partId), sub.stageId as StageId, 'OUT')}
+                            </div>
+                            {diag && (diag.assignedMachines.length > 0 || hasBrokenUnresolved || hasRedirected || hasOverflow) && (
+                              <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                                {diag.assignedMachines.map((mName, mIdx) => (
+                                  <span key={mIdx} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-semibold">
+                                    {mName}
+                                  </span>
+                                ))}
+                                {diag.redirectedMachines.map((r, rIdx) => (
+                                  <span key={rIdx} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200 text-[11px] font-bold">
+                                    ↪ {r.from} → {r.to}{r.reason ? ` (${r.reason})` : ''}
+                                  </span>
+                                ))}
+                                {diag.unresolvedBrokenMachines.map((ub, uIdx) => (
+                                  <span key={uIdx} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-600 text-white text-[11px] font-extrabold shadow-xs">
+                                    ⚠️ Máy {ub.name} HƯ{ub.reason ? ` (${ub.reason})` : ''} — chưa có máy thay thế
+                                  </span>
+                                ))}
+                                {hasOverflow && (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-orange-100 text-orange-800 border border-orange-200 text-[11px] font-bold">
+                                    ⚡ Vượt tải ngày ({sub.capacityOverflowDates!.join(', ')})
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </td>
                           <td className="px-8 py-4">
                             <span className="px-2 py-1 bg-gray-100 text-gray-700 rounded text-xs font-bold">
@@ -19884,20 +20048,116 @@ function HistoryView({ transactions, parts }: HistoryProps) {
   );
 }
 
-function WorkingHoursView() {
+function WorkingHoursView({ onUpdate }: { onUpdate?: () => void }) {
   const [configs, setConfigs] = useState<ShiftConfig[]>([]);
-  
+  const [machineStatuses, setMachineStatuses] = useState<MachineStatusConfig[]>([]);
+  const [norms, setNorms] = useState<ProductivityNorm[]>([]);
+  const [isRecalculating, setIsRecalculating] = useState(false);
+  const [saveFeedback, setSaveFeedback] = useState<{ message: string; type: 'success' | 'warning' } | null>(null);
+
   useEffect(() => {
     setConfigs(storageService.getShiftConfigs());
+    setMachineStatuses(storageService.getMachineStatuses());
+    setNorms(storageService.getNorms());
   }, []);
 
-  const handleSave = () => {
-    storageService.saveShiftConfigs(configs);
-    alert('Đã lưu cài đặt ca làm việc, giờ nghỉ ngơi & lịch Chủ Nhật! \nHệ thống sẽ tự động áp dụng khi tính kế hoạch sản xuất theo máy và bước công đoạn cho PO mới.');
+  const discoveredMachines = useMemo(
+    () => storageService.getDiscoveredMachines(norms, machineStatuses),
+    [norms, machineStatuses]
+  );
+
+  const machinesByStage = useMemo(() => {
+    const map = new Map<StageId, typeof discoveredMachines>();
+    discoveredMachines.forEach(m => {
+      const list = map.get(m.stageId) || [];
+      list.push(m);
+      map.set(m.stageId, list);
+    });
+    return map;
+  }, [discoveredMachines]);
+
+  const machineStats = useMemo(() => {
+    const total = discoveredMachines.length;
+    const broken = discoveredMachines.filter(m => m.statusConfig.status === 'BROKEN').length;
+    const brokenNoRep = discoveredMachines.filter(
+      m => m.statusConfig.status === 'BROKEN' && !m.statusConfig.replacementMachineKey
+    ).length;
+    return { total, active: total - broken, broken, brokenNoRep };
+  }, [discoveredMachines]);
+
+  const upsertMachineStatus = (
+    stageId: StageId,
+    machineKey: string,
+    machineName: string,
+    patch: Partial<MachineStatusConfig>
+  ) => {
+    setMachineStatuses(prev => {
+      const id = `${stageId}::${machineKey}`;
+      const idx = prev.findIndex(s => s.id === id || (s.stageId === stageId && normalizeMachineKey(s.machineKey || s.machineName) === machineKey));
+      const base: MachineStatusConfig = idx >= 0
+        ? prev[idx]
+        : {
+            id,
+            stageId,
+            machineKey,
+            machineName,
+            status: 'ACTIVE',
+            updatedAt: Date.now()
+          };
+      const nextItem: MachineStatusConfig = {
+        ...base,
+        ...patch,
+        id,
+        stageId,
+        machineKey,
+        machineName,
+        updatedAt: Date.now()
+      };
+      if (nextItem.status === 'ACTIVE') {
+        nextItem.replacementMachineKey = undefined;
+        nextItem.replacementMachineName = undefined;
+        nextItem.brokenReason = undefined;
+        nextItem.brokenSince = undefined;
+      } else if (!nextItem.brokenSince) {
+        nextItem.brokenSince = Date.now();
+      }
+      if (idx >= 0) {
+        const clone = [...prev];
+        clone[idx] = nextItem;
+        return clone;
+      }
+      return [...prev, nextItem];
+    });
+  };
+
+  const handleSave = async () => {
+    if (isRecalculating) return;
+    setIsRecalculating(true);
+    try {
+      storageService.saveShiftConfigs(configs);
+      storageService.saveMachineStatuses(machineStatuses);
+      const summary = await storageService.recalculateActivePOsSchedule(configs, machineStatuses);
+      onUpdate?.();
+
+      const partsMsg: string[] = [
+        `Đã lưu cấu hình ca, giờ nghỉ & trạng thái máy`,
+        `cập nhật lại lịch cho ${summary.updatedMasters} PO tổng (${summary.updatedSubPOs} PO con)`
+      ];
+      if (summary.redirectedSubPOs > 0) partsMsg.push(`chuyển máy thay thế ${summary.redirectedSubPOs} PO con`);
+      if (summary.overflowSubPOs > 0) partsMsg.push(`dời ngày quá tải ${summary.overflowSubPOs} PO con`);
+      if (summary.unresolvedBrokenSubPOs > 0) partsMsg.push(`⚠️ ${summary.unresolvedBrokenSubPOs} PO con đang gặp máy hư chưa có máy thay thế`);
+
+      setSaveFeedback({
+        message: partsMsg.join(' • '),
+        type: summary.unresolvedBrokenSubPOs > 0 ? 'warning' : 'success'
+      });
+    } finally {
+      setIsRecalculating(false);
+    }
   };
 
   const handleReset = () => {
-    if (confirm('Bạn có chắc muốn khôi phục về cài đặt mặc định từ hệ thống?')) {
+    if (confirm('Bạn có chắc muốn khôi phục cài đặt ca & nghỉ ngơi về mặc định từ hệ thống?')) {
       storageService.resetShiftConfigs();
       setConfigs(storageService.getShiftConfigs());
     }
@@ -19968,33 +20228,58 @@ function WorkingHoursView() {
       exit={{ opacity: 0, y: -20 }}
       className="space-y-8"
     >
-      <div className="flex justify-between items-center mb-6">
+      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-6">
         <div>
-          <h2 className="text-2xl font-bold tracking-tight">Cấu hình thời gian làm việc</h2>
-          <p className="text-sm text-gray-500 mt-1">Cài đặt ca làm việc, giờ nghỉ ngơi và tùy chọn làm Chủ Nhật để hệ thống lập lịch chạy máy cho PO chính xác nhất.</p>
+          <h2 className="text-2xl font-bold tracking-tight">Cấu hình thời gian làm việc & Quản lý máy</h2>
+          <p className="text-sm text-gray-500 mt-1">
+            Cài đặt ca làm việc, giờ nghỉ ngơi, lịch Chủ Nhật và trạng thái máy hoạt động / máy hư để hệ thống tự động tính quỹ giờ máy và lập lịch PO chính xác.
+          </p>
         </div>
         <div className="flex gap-4">
           <button 
             onClick={handleReset}
-            className="flex items-center gap-2 px-6 py-4 bg-gray-100 text-gray-600 rounded-xl font-bold uppercase tracking-widest hover:bg-gray-200 transition-all"
+            className="flex items-center gap-2 px-6 py-4 bg-gray-100 text-gray-600 rounded-xl font-bold uppercase tracking-widest hover:bg-gray-200 transition-all cursor-pointer"
           >
             <RotateCcw size={20} />
             Mặc định
           </button>
           <button 
             onClick={handleSave}
-            className="flex items-center gap-2 px-8 py-4 bg-blue-600 text-white rounded-xl font-bold uppercase tracking-widest hover:bg-blue-700 transition-all shadow-lg"
+            disabled={isRecalculating}
+            className="flex items-center gap-2 px-8 py-4 bg-blue-600 text-white rounded-xl font-bold uppercase tracking-widest hover:bg-blue-700 transition-all shadow-lg disabled:opacity-60 cursor-pointer"
           >
-            <Save size={20} />
-            Lưu cài đặt
+            {isRecalculating ? <Loader2 size={20} className="animate-spin" /> : <Save size={20} />}
+            {isRecalculating ? 'Đang tính lại lịch...' : 'Lưu cài đặt'}
           </button>
         </div>
       </div>
+
+      {saveFeedback && (
+        <div className={cn(
+          "p-4 rounded-2xl border flex items-center justify-between gap-3 text-sm font-bold shadow-sm",
+          saveFeedback.type === 'warning'
+            ? "bg-amber-50 border-amber-300 text-amber-900"
+            : "bg-emerald-50 border-emerald-200 text-emerald-800"
+        )}>
+          <div className="flex items-center gap-2.5">
+            {saveFeedback.type === 'warning' ? <AlertCircle size={18} className="text-amber-600 shrink-0" /> : <CheckCircle2 size={18} className="text-emerald-600 shrink-0" />}
+            <span>{saveFeedback.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSaveFeedback(null)}
+            className="p-1 text-gray-400 hover:text-gray-700 rounded cursor-pointer"
+          >
+            <X size={16} />
+          </button>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
         {STAGES.map(stage => {
           const config = configs.find(c => c.stageId === stage.id);
           if (!config) return null;
+          const repDailySec = storageService.getStageRepresentativeDailySeconds(stage.id, configs);
 
           return (
             <div key={stage.id} className={cn(
@@ -20017,11 +20302,25 @@ function WorkingHoursView() {
               </div>
               
               <div className="p-8 space-y-8">
-                {/* Lịch Chủ Nhật & Quy tắc tính theo máy */}
+                {/* Lịch Chủ Nhật & Quy tắc tính theo máy + Quỹ giờ thực tế */}
                 <div className="flex flex-wrap items-center justify-between gap-3 bg-blue-50/70 p-4 rounded-xl border border-blue-100">
-                  <div>
+                  <div className="space-y-1.5">
                     <h4 className="text-sm font-bold text-gray-800">Lịch vận hành theo Máy & Ca</h4>
                     <p className="text-xs text-gray-500">Thời gian PO được tính trực tiếp theo định mức máy/bước và khung giờ làm việc bên dưới.</p>
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-blue-200 text-xs font-bold text-blue-700 shadow-2xs">
+                        <Clock size={13} />
+                        Quỹ thời gian khả dụng / 1 máy / ngày: {formatHoursMinutes(repDailySec)}
+                      </span>
+                      <span className={cn(
+                        "inline-flex items-center px-2.5 py-1 rounded-lg text-[11px] font-bold border",
+                        config.workOnSunday
+                          ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                          : "bg-gray-100 text-gray-600 border-gray-200"
+                      )}>
+                        Chủ Nhật: {config.workOnSunday ? `Làm (${formatHoursMinutes(repDailySec)})` : 'Nghỉ (0g 00p)'}
+                      </span>
+                    </div>
                   </div>
                   <label className="flex items-center gap-2 cursor-pointer bg-white px-3.5 py-2 rounded-lg border border-gray-200 shadow-sm hover:border-blue-300 transition-all">
                     <input
@@ -20123,6 +20422,212 @@ function WorkingHoursView() {
             </div>
           );
         })}
+      </div>
+
+      {/* Quản lý Trạng thái Máy & Máy thay thế */}
+      <div className="bg-white rounded-3xl border border-gray-200 shadow-sm overflow-hidden">
+        <div className="p-6 sm:p-8 border-b border-gray-100 bg-gray-50/60 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div>
+            <h3 className="text-xl font-bold text-gray-900 flex items-center gap-2.5">
+              <Settings className="text-blue-600" size={22} />
+              <span>Danh sách Máy & Trạng thái Hoạt động</span>
+            </h3>
+            <p className="text-xs text-gray-500 mt-1">
+              Tự động tổng hợp toàn bộ máy từ cột <strong>Máy sử dụng</strong> trong bảng Định mức Năng suất. Khi đánh dấu máy hư, bạn có thể chọn <strong>Máy thay thế</strong> để tự động dồn hàng chờ và tính lại lịch PO.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="px-3 py-1.5 rounded-xl bg-gray-100 text-gray-700 text-xs font-bold border border-gray-200">
+              Tổng: {machineStats.total} máy
+            </span>
+            <span className="px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 text-xs font-bold border border-emerald-200">
+              Hoạt động: {machineStats.active}
+            </span>
+            {machineStats.broken > 0 && (
+              <span className="px-3 py-1.5 rounded-xl bg-red-50 text-red-700 text-xs font-bold border border-red-200">
+                Hư / Tạm ngưng: {machineStats.broken}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={handleSave}
+              disabled={isRecalculating}
+              className="inline-flex items-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold uppercase tracking-wider shadow-md transition-all disabled:opacity-60 cursor-pointer"
+            >
+              {isRecalculating ? <Loader2 size={15} className="animate-spin" /> : <RefreshCw size={15} />}
+              <span>{isRecalculating ? 'Đang tính lại...' : 'Lưu & Tính lại lịch PO'}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="p-6 sm:p-8 space-y-6">
+          {discoveredMachines.length === 0 ? (
+            <div className="p-8 text-center rounded-2xl border border-dashed border-gray-200 bg-gray-50/50 text-gray-500 text-sm">
+              Chưa phát hiện tên máy nào trong bảng Định mức Năng suất. Vui lòng nhập cột <strong>Máy sử dụng</strong> ở tab <strong>Định mức Năng suất</strong>.
+            </div>
+          ) : (
+            STAGES.map(stage => {
+              const stageMachines = machinesByStage.get(stage.id) || [];
+              if (stageMachines.length === 0) return null;
+              const stageDailySec = storageService.getStageRepresentativeDailySeconds(stage.id, configs);
+              const activeCandidates = stageMachines.filter(m => m.statusConfig.status !== 'BROKEN');
+
+              return (
+                <div key={stage.id} className="rounded-2xl border border-gray-200 overflow-hidden">
+                  <div className="px-5 py-3.5 bg-gray-50 border-b border-gray-200 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <span className="font-bold text-sm text-gray-900 uppercase">{stage.name}</span>
+                      <span className="text-xs font-bold px-2 py-0.5 rounded bg-white border border-gray-200 text-gray-600">
+                        {stageMachines.length} máy
+                      </span>
+                    </div>
+                    <div className="text-xs font-bold text-blue-700 bg-blue-50 border border-blue-200 px-2.5 py-1 rounded-lg">
+                      Quỹ giờ chuẩn / máy / ngày: {formatHoursMinutes(stageDailySec)}
+                    </div>
+                  </div>
+
+                  <div className="divide-y divide-gray-100">
+                    {stageMachines.map(m => {
+                      const isBroken = m.statusConfig.status === 'BROKEN';
+                      const repKey = m.statusConfig.replacementMachineKey || '';
+                      const replacementOptions = activeCandidates.filter(cand => cand.machineKey !== m.machineKey);
+
+                      return (
+                        <div
+                          key={`${stage.id}-${m.machineKey}`}
+                          className={cn(
+                            "p-4 sm:p-5 flex flex-col gap-3 transition-colors",
+                            isBroken ? "bg-red-50/50" : "bg-white hover:bg-gray-50/50"
+                          )}
+                        >
+                          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center gap-2.5">
+                                <span className={cn("font-bold text-base", isBroken ? "text-red-800" : "text-gray-900")}>
+                                  {m.machineName}
+                                </span>
+                                <span className={cn(
+                                  "px-2.5 py-0.5 rounded-full text-[11px] font-bold border",
+                                  isBroken
+                                    ? "bg-red-100 text-red-700 border-red-200"
+                                    : "bg-emerald-100 text-emerald-700 border-emerald-200"
+                                )}>
+                                  {isBroken ? 'HƯ / TẠM NGƯNG' : 'HOẠT ĐỘNG'}
+                                </span>
+                                <span className={cn(
+                                  "px-2.5 py-0.5 rounded-lg text-[11px] font-mono font-bold border",
+                                  isBroken
+                                    ? "bg-red-50 text-red-700 border-red-200"
+                                    : "bg-blue-50 text-blue-700 border-blue-200"
+                                )}>
+                                  {isBroken ? '0g 00p / ngày' : `${formatHoursMinutes(stageDailySec)} / ngày`}
+                                </span>
+                              </div>
+                              <div className="text-xs text-gray-500">
+                                {m.stepCount} bước định mức • {m.partCount} linh kiện đang gán
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => upsertMachineStatus(stage.id, m.machineKey, m.machineName, { status: 'ACTIVE' })}
+                                className={cn(
+                                  "px-3.5 py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer",
+                                  !isBroken
+                                    ? "bg-emerald-600 text-white border-emerald-600 shadow-sm"
+                                    : "bg-white text-gray-600 border-gray-200 hover:bg-emerald-50 hover:text-emerald-700"
+                                )}
+                              >
+                                Hoạt động
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => upsertMachineStatus(stage.id, m.machineKey, m.machineName, { status: 'BROKEN' })}
+                                className={cn(
+                                  "px-3.5 py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer",
+                                  isBroken
+                                    ? "bg-red-600 text-white border-red-600 shadow-sm"
+                                    : "bg-white text-gray-600 border-gray-200 hover:bg-red-50 hover:text-red-700"
+                                )}
+                              >
+                                Hư / Tạm ngưng
+                              </button>
+                            </div>
+                          </div>
+
+                          {isBroken && (
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-red-100">
+                              <div>
+                                <label className="block text-[11px] font-bold uppercase text-red-700 mb-1">
+                                  Lý do hư / Ghi chú ngắn
+                                </label>
+                                <input
+                                  type="text"
+                                  value={m.statusConfig.brokenReason || ''}
+                                  onChange={(e) => upsertMachineStatus(stage.id, m.machineKey, m.machineName, {
+                                    status: 'BROKEN',
+                                    brokenReason: e.target.value
+                                  })}
+                                  placeholder="VD: Hỏng dao chấn, chờ bảo trì..."
+                                  className="w-full px-3 py-2 bg-white border border-red-200 rounded-xl text-xs font-medium focus:border-red-500 outline-none"
+                                />
+                              </div>
+
+                              <div>
+                                <label className="block text-[11px] font-bold uppercase text-red-700 mb-1">
+                                  Máy thay thế (cùng công đoạn)
+                                </label>
+                                <select
+                                  value={repKey}
+                                  onChange={(e) => {
+                                    const chosenKey = e.target.value;
+                                    const chosenObj = replacementOptions.find(opt => opt.machineKey === chosenKey);
+                                    upsertMachineStatus(stage.id, m.machineKey, m.machineName, {
+                                      status: 'BROKEN',
+                                      replacementMachineKey: chosenKey || undefined,
+                                      replacementMachineName: chosenObj?.machineName || undefined
+                                    });
+                                  }}
+                                  className="w-full px-3 py-2 bg-white border border-red-200 rounded-xl text-xs font-bold text-gray-800 focus:border-blue-500 outline-none cursor-pointer"
+                                >
+                                  <option value="">-- Chưa chọn máy thay thế (Cảnh báo trên PO) --</option>
+                                  {replacementOptions.map(opt => (
+                                    <option key={opt.machineKey} value={opt.machineKey}>
+                                      {opt.machineName} (Đang hoạt động)
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+
+                              <div className="md:col-span-2">
+                                {repKey ? (
+                                  <div className="text-xs font-bold text-blue-800 bg-blue-50 border border-blue-200 px-3 py-2 rounded-xl flex items-center gap-2">
+                                    <RefreshCw size={13} className="text-blue-600 shrink-0" />
+                                    <span>
+                                      Khi bấm Lưu &amp; Tính lại: toàn bộ PO/bước của <strong>{m.machineName}</strong> sẽ tự động dồn sang <strong>{m.statusConfig.replacementMachineName || repKey}</strong> (cộng dồn thời gian nếu cùng linh kiện về 1 máy) và cập nhật lại ngày giờ dự kiến.
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <div className="text-xs font-bold text-red-800 bg-red-100/80 border border-red-200 px-3 py-2 rounded-xl flex items-center gap-2">
+                                    <AlertCircle size={14} className="text-red-600 shrink-0" />
+                                    <span>
+                                      Chưa có máy thay thế: các PO/bước sử dụng <strong>{m.machineName}</strong> sẽ hiện cảnh báo đỏ nổi bật trong danh sách PO và file Excel Kế hoạch chi tiết.
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
       </div>
     </motion.div>
   );

@@ -99,6 +99,10 @@ export interface ProductionOrder {
   approvedBy?: string;
   approvedByName?: string;
   approvedAt?: number;
+  assignedMachines?: string[];
+  redirectedMachines?: { from: string; to: string; reason?: string }[];
+  machineWarning?: string;
+  capacityOverflowDates?: string[];
 }
 
 export interface ProductivityNorm {
@@ -140,6 +144,21 @@ export interface ShiftConfig {
     end: string;   // HH:mm
   }[];
   breaks: BreakTime[];
+}
+
+export type MachineOperationalStatus = 'ACTIVE' | 'BROKEN';
+
+export interface MachineStatusConfig {
+  id: string; // `${stageId}::${machineKey}`
+  stageId: StageId;
+  machineKey: string;
+  machineName: string;
+  status: MachineOperationalStatus;
+  brokenReason?: string;
+  replacementMachineKey?: string;
+  replacementMachineName?: string;
+  brokenSince?: number;
+  updatedAt: number;
 }
 
 export interface PartTransformation {
