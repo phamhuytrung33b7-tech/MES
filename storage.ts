@@ -743,6 +743,236 @@ export function clearReportCache(dateStr?: string) {
   rangeTxCache.clear();
 }
 
+export const DEFAULT_SYSTEM_USERS: UserAccount[] = [
+  {
+    id: 'usr_admin',
+    username: 'admin',
+    password: 'admin123',
+    fullName: 'Quản trị viên Hệ thống',
+    role: 'ADMIN',
+    allowedViews: [
+      'dashboard', 'produce', 'inbound', 'laser_inbound', 'welding_inbound',
+      'glazing', 'labels', 'po', 'defects', 'working_hours', 'norms', 'odd_po', 'settings'
+    ],
+    canApproveOddPO: true,
+    canViewOwnStageExportedLabels: true,
+    canViewAllStageLabels: true,
+    canAddInventory: true,
+    canEditPOTime: true,
+    canInstantInboundQR: true,
+    isActive: true,
+    createdAt: 1700000000000
+  },
+  {
+    id: 'usr_chan',
+    username: 'chan',
+    password: '123456',
+    fullName: 'chan',
+    role: 'USER',
+    defaultStage: 'BENDING',
+    allowedViews: ['dashboard', 'produce', 'inbound', 'labels'],
+    canApproveOddPO: false,
+    canViewOwnStageExportedLabels: true,
+    canViewAllStageLabels: false,
+    canAddInventory: false,
+    canEditPOTime: false,
+    canInstantInboundQR: false,
+    isActive: true,
+    createdAt: 1700000000001
+  },
+  {
+    id: 'usr_laser',
+    username: 'laser',
+    password: '123456',
+    fullName: 'laser',
+    role: 'USER',
+    defaultStage: 'LASER',
+    allowedViews: ['dashboard', 'laser_inbound', 'produce', 'labels', 'odd_po'],
+    canApproveOddPO: false,
+    canViewOwnStageExportedLabels: true,
+    canViewAllStageLabels: false,
+    canAddInventory: false,
+    canEditPOTime: false,
+    canInstantInboundQR: false,
+    isActive: true,
+    createdAt: 1700000000002
+  },
+  {
+    id: 'usr_son',
+    username: 'son',
+    password: '123456',
+    fullName: 'son',
+    role: 'USER',
+    defaultStage: 'PAINTING',
+    allowedViews: ['dashboard', 'produce', 'inbound', 'labels'],
+    canApproveOddPO: false,
+    canViewOwnStageExportedLabels: true,
+    canViewAllStageLabels: false,
+    canAddInventory: false,
+    canEditPOTime: false,
+    canInstantInboundQR: false,
+    isActive: true,
+    createdAt: 1700000000003
+  },
+  {
+    id: 'usr_han',
+    username: 'han',
+    password: '123456',
+    fullName: 'han',
+    role: 'USER',
+    defaultStage: 'WELDING',
+    allowedViews: ['dashboard', 'produce', 'inbound', 'welding_inbound', 'labels'],
+    canApproveOddPO: false,
+    canViewOwnStageExportedLabels: true,
+    canViewAllStageLabels: false,
+    canAddInventory: false,
+    canEditPOTime: false,
+    canInstantInboundQR: false,
+    isActive: true,
+    createdAt: 1700000000004
+  },
+  {
+    id: 'usr_dankinh',
+    username: 'dankinh',
+    password: '123456',
+    fullName: 'dankinh',
+    role: 'USER',
+    defaultStage: 'GLAZING',
+    allowedViews: ['dashboard', 'produce', 'inbound', 'glazing', 'labels'],
+    canApproveOddPO: false,
+    canViewOwnStageExportedLabels: true,
+    canViewAllStageLabels: false,
+    canAddInventory: false,
+    canEditPOTime: false,
+    canInstantInboundQR: false,
+    isActive: true,
+    createdAt: 1700000000005
+  },
+  {
+    id: 'usr_totruong',
+    username: 'totruong',
+    password: '123456',
+    fullName: 'totruong',
+    role: 'USER',
+    allowedViews: [
+      'dashboard', 'produce', 'inbound', 'laser_inbound', 'welding_inbound',
+      'glazing', 'labels', 'po', 'defects', 'working_hours', 'odd_po'
+    ],
+    canApproveOddPO: false,
+    canViewOwnStageExportedLabels: true,
+    canViewAllStageLabels: true,
+    canAddInventory: false,
+    canEditPOTime: false,
+    canInstantInboundQR: false,
+    isActive: true,
+    createdAt: 1700000000006
+  },
+  {
+    id: 'usr_laprap',
+    username: 'laprap',
+    password: '123456',
+    fullName: 'laprap',
+    role: 'USER',
+    defaultStage: 'DCLR',
+    allowedViews: ['dashboard', 'produce', 'inbound'],
+    canApproveOddPO: false,
+    canViewOwnStageExportedLabels: true,
+    canViewAllStageLabels: false,
+    canAddInventory: false,
+    canEditPOTime: false,
+    canInstantInboundQR: false,
+    isActive: true,
+    createdAt: 1700000000007
+  }
+];
+
+export function persistUsersToSupabaseNow(users: UserAccount[]) {
+  if (!isSupabaseConfigured || !users || users.length === 0) return;
+  supabase
+    .from('system_configs')
+    .upsert({ key: STORAGE_KEYS.USERS, value: users }, { onConflict: 'key' })
+    .then(({ error }) => {
+      if (error) quietWarn('saveUsers', 'Failed to persist wip_users immediately:', error);
+    });
+}
+
+export function ensureDefaultSystemUsers(existing?: UserAccount[] | null): { users: UserAccount[]; changed: boolean } {
+  const list = Array.isArray(existing) ? existing.map(u => ({ ...u })) : [];
+  let changed = false;
+
+  if (list.length === 0) {
+    return {
+      users: DEFAULT_SYSTEM_USERS.map(u => ({ ...u, allowedViews: [...u.allowedViews] })),
+      changed: true
+    };
+  }
+
+  let needsOneTimeSync = false;
+  try {
+    needsOneTimeSync = !localStorage.getItem('wip_default_users_v2_applied');
+  } catch {}
+
+  for (const def of DEFAULT_SYSTEM_USERS) {
+    const defKey = def.username.trim().toLowerCase();
+    const idx = list.findIndex(u => (u.username || '').trim().toLowerCase() === defKey);
+    if (idx === -1) {
+      list.push({ ...def, allowedViews: [...def.allowedViews] });
+      changed = true;
+    } else if (needsOneTimeSync) {
+      const cur = list[idx];
+      if (defKey === 'laser') {
+        const mergedViews = Array.from(new Set([...(cur.allowedViews || []), ...def.allowedViews])) as View[];
+        if (
+          mergedViews.length !== (cur.allowedViews || []).length ||
+          cur.defaultStage !== 'LASER'
+        ) {
+          list[idx] = { ...cur, defaultStage: 'LASER', allowedViews: mergedViews };
+          changed = true;
+        }
+      } else if (defKey === 'totruong') {
+        const expectedViews = [...def.allowedViews];
+        const curViews = cur.allowedViews || [];
+        const sameViews = expectedViews.length === curViews.length && expectedViews.every(v => curViews.includes(v));
+        if (!sameViews || cur.canViewAllStageLabels !== true || cur.role !== 'USER') {
+          list[idx] = {
+            ...cur,
+            role: 'USER',
+            allowedViews: expectedViews,
+            canViewAllStageLabels: true,
+            canViewOwnStageExportedLabels: true
+          };
+          changed = true;
+        }
+      } else if (defKey === 'chan' || defKey === 'son' || defKey === 'han' || defKey === 'dankinh' || defKey === 'laprap') {
+        const mergedViews = Array.from(new Set([...(cur.allowedViews || []), ...def.allowedViews])) as View[];
+        if (
+          mergedViews.length !== (cur.allowedViews || []).length ||
+          cur.defaultStage !== def.defaultStage
+        ) {
+          list[idx] = { ...cur, defaultStage: def.defaultStage, allowedViews: mergedViews };
+          changed = true;
+        }
+      }
+    }
+  }
+
+  if (needsOneTimeSync) {
+    try { localStorage.setItem('wip_default_users_v2_applied', '1'); } catch {}
+  }
+
+  const normalized = list.map(u => {
+    if (u.role === 'ADMIN') {
+      if (!u.canApproveOddPO || !u.canViewOwnStageExportedLabels || !u.canViewAllStageLabels) {
+        changed = true;
+        return { ...u, canApproveOddPO: true, canViewOwnStageExportedLabels: true, canViewAllStageLabels: true };
+      }
+    }
+    return u;
+  });
+
+  return { users: normalized, changed };
+}
+
 export const storageService = {
   normalize(s: string): string {
     if (!s) return '';
@@ -940,32 +1170,16 @@ export const storageService = {
   getUsers(): UserAccount[] {
     return getCached(STORAGE_KEYS.USERS, () => {
       const data = localStorage.getItem(STORAGE_KEYS.USERS);
-      let users: UserAccount[] = [];
+      let parsed: UserAccount[] = [];
       if (data) {
-        try { users = JSON.parse(data); } catch {}
+        try { parsed = JSON.parse(data); } catch {}
       }
-      if (!users || !Array.isArray(users) || users.length === 0) {
-        const defaultAdmin: UserAccount = {
-          id: 'usr_admin',
-          username: 'admin',
-          password: 'admin123',
-          fullName: 'Quản trị viên Hệ thống',
-          role: 'ADMIN',
-          allowedViews: [
-            'dashboard', 'produce', 'inbound', 'laser_inbound', 'welding_inbound',
-            'glazing', 'labels', 'po', 'defects', 'working_hours', 'norms', 'odd_po', 'settings'
-          ],
-          canApproveOddPO: true,
-          canViewOwnStageExportedLabels: true,
-          canViewAllStageLabels: true,
-          isActive: true,
-          createdAt: Date.now()
-        };
-        users = [defaultAdmin];
+      const { users, changed } = ensureDefaultSystemUsers(parsed);
+      if (changed) {
         try { localStorage.setItem(STORAGE_KEYS.USERS, JSON.stringify(users)); } catch {}
-      } else {
-        // Ensure all ADMIN accounts have canApproveOddPO, canViewOwnStageExportedLabels & canViewAllStageLabels enabled
-        users = users.map(u => u.role === 'ADMIN' ? { ...u, canApproveOddPO: true, canViewOwnStageExportedLabels: true, canViewAllStageLabels: true } : u);
+        if (isRemoteHydrated) {
+          persistUsersToSupabaseNow(users);
+        }
       }
       return users;
     });
@@ -975,6 +1189,7 @@ export const storageService = {
     localStorage.setItem(STORAGE_KEYS.USERS, JSON.stringify(users));
     cache[STORAGE_KEYS.USERS] = users;
     queueConfigPersist(STORAGE_KEYS.USERS, users);
+    persistUsersToSupabaseNow(users);
   },
 
   getAdminActionPassword(): string {
@@ -1077,7 +1292,9 @@ export const storageService = {
     }
 
     user.lastLoginAt = Date.now();
-    this.saveUsers(users);
+    // Chỉ cập nhật lastLoginAt cục bộ, không đẩy wip_users lên Supabase khi đăng nhập để tránh máy trạm cũ ghi đè danh sách tài khoản mới
+    try { localStorage.setItem(STORAGE_KEYS.USERS, JSON.stringify(users)); } catch {}
+    cache[STORAGE_KEYS.USERS] = users;
     this.setCurrentUser(user, remember);
     return { success: true, user };
   },
@@ -5934,13 +6151,19 @@ export const storageService = {
     notifySyncChange();
 
     try {
-      // 0. KIỂM TRA CỜ RESET HỆ THỐNG (CHỈ TRUY VẤN ĐÚNG 1 DÒNG DUY NHẤT TRONG system_configs)
+      // 0. KIỂM TRA CỜ RESET HỆ THỐNG & ĐỒNG BỘ DANH SÁCH TÀI KHOẢN (1 TRUY VẤN NHẸ TRONG system_configs)
       let resetOccurred = false;
-      const { data: resetRow, error: resetErr } = await supabase
+      const { data: startupCfgRows, error: resetErr } = await supabase
         .from('system_configs')
-        .select('value')
-        .eq('key', 'data_reset_version')
-        .maybeSingle();
+        .select('key, value')
+        .in('key', [STORAGE_KEYS.DATA_RESET_VERSION, STORAGE_KEYS.USERS]);
+
+      const resetRow = !resetErr && Array.isArray(startupCfgRows)
+        ? startupCfgRows.find((r: any) => r.key === STORAGE_KEYS.DATA_RESET_VERSION)
+        : null;
+      const remoteUsersRow = !resetErr && Array.isArray(startupCfgRows)
+        ? startupCfgRows.find((r: any) => r.key === STORAGE_KEYS.USERS)
+        : null;
 
       if (!resetErr && resetRow && resetRow.value !== undefined && resetRow.value !== null) {
         let remoteResetVersion = typeof resetRow.value === 'string'
@@ -5972,6 +6195,23 @@ export const storageService = {
 
           // Lưu lại cờ phiên bản reset mới
           localStorage.setItem(STORAGE_KEYS.DATA_RESET_VERSION, remoteResetVersion);
+        }
+      }
+
+      // Đồng bộ danh sách tài khoản từ Supabase và đảm bảo đủ 8 tài khoản mặc định hệ thống
+      if (!resetErr) {
+        const remoteUsersRaw = remoteUsersRow?.value;
+        const parsedRemoteUsers: UserAccount[] | null = Array.isArray(remoteUsersRaw)
+          ? remoteUsersRaw
+          : (typeof remoteUsersRaw === 'string' ? (() => { try { return JSON.parse(remoteUsersRaw); } catch { return null; } })() : null);
+        if (parsedRemoteUsers && parsedRemoteUsers.length > 0) {
+          const { users: mergedUsers, changed } = ensureDefaultSystemUsers(parsedRemoteUsers);
+          cache[STORAGE_KEYS.USERS] = mergedUsers;
+          try { localStorage.setItem(STORAGE_KEYS.USERS, JSON.stringify(mergedUsers)); } catch {}
+          if (changed) persistUsersToSupabaseNow(mergedUsers);
+        } else {
+          const localOrDefaultUsers = this.getUsers();
+          persistUsersToSupabaseNow(localOrDefaultUsers);
         }
       }
 
@@ -6102,12 +6342,27 @@ export const storageService = {
       if (configRes.data && configRes.data.length > 0) {
         configRes.data.forEach((row: any) => {
           if (row && row.key) {
-            cache[row.key] = row.value;
-            try {
-              localStorage.setItem(row.key, typeof row.value === 'string' ? row.value : JSON.stringify(row.value));
-            } catch {}
+            if (row.key === STORAGE_KEYS.USERS) {
+              const rawUsers = Array.isArray(row.value)
+                ? row.value
+                : (typeof row.value === 'string' ? (() => { try { return JSON.parse(row.value); } catch { return null; } })() : null);
+              const { users: mergedUsers, changed } = ensureDefaultSystemUsers(rawUsers);
+              cache[STORAGE_KEYS.USERS] = mergedUsers;
+              try { localStorage.setItem(STORAGE_KEYS.USERS, JSON.stringify(mergedUsers)); } catch {}
+              if (changed) persistUsersToSupabaseNow(mergedUsers);
+            } else {
+              cache[row.key] = row.value;
+              try {
+                localStorage.setItem(row.key, typeof row.value === 'string' ? row.value : JSON.stringify(row.value));
+              } catch {}
+            }
           }
         });
+      }
+      // Đảm bảo nếu Supabase chưa có wip_users thì khởi tạo và đẩy 8 tài khoản mặc định lên
+      if (!configRes.data?.some((r: any) => r.key === STORAGE_KEYS.USERS)) {
+        const defaultUsers = this.getUsers();
+        persistUsersToSupabaseNow(defaultUsers);
       }
 
       if (poRows && poRows.length > 0) {
@@ -6547,21 +6802,37 @@ export const storageService = {
   },
 
   async resetAllData() {
+    const existingUsers = this.getUsers();
+    const currentUser = this.getCurrentUser();
     clearCache();
     const newVersion = `reset_${Date.now()}`;
     if (typeof window !== 'undefined' && window.localStorage) {
       localStorage.clear();
       localStorage.setItem(STORAGE_KEYS.DATA_RESET_VERSION, newVersion);
+      const { users: preservedUsers } = ensureDefaultSystemUsers(existingUsers);
+      localStorage.setItem(STORAGE_KEYS.USERS, JSON.stringify(preservedUsers));
+      cache[STORAGE_KEYS.USERS] = preservedUsers;
+      if (currentUser) {
+        this.setCurrentUser(currentUser, true);
+      }
     }
 
     if (isSupabaseConfigured) {
       try {
+        const preservedUsers = cache[STORAGE_KEYS.USERS] || DEFAULT_SYSTEM_USERS;
         await Promise.allSettled([
-          supabase.from('system_configs').upsert({
-            key: 'data_reset_version',
-            value: newVersion,
-            updated_at: new Date().toISOString()
-          }, { onConflict: 'key' }),
+          supabase.from('system_configs').upsert([
+            {
+              key: 'data_reset_version',
+              value: newVersion,
+              updated_at: new Date().toISOString()
+            },
+            {
+              key: STORAGE_KEYS.USERS,
+              value: preservedUsers,
+              updated_at: new Date().toISOString()
+            }
+          ], { onConflict: 'key' }),
           supabase.from('production_orders').delete().neq('id', ''),
           supabase.from('wip_inventory').delete().neq('id', ''),
           supabase.from('wip_transactions').delete().neq('id', ''),

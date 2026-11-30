@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { 
   Users, 
   UserPlus, 
@@ -85,6 +85,14 @@ export function UserManagementView({ currentUser, onUserUpdated }: UserManagemen
     setUsers(list);
     onUserUpdated();
   };
+
+  useEffect(() => {
+    const handleSyncUpdate = () => {
+      setUsers(storageService.getUsers());
+    };
+    window.addEventListener('wip_data_updated', handleSyncUpdate);
+    return () => window.removeEventListener('wip_data_updated', handleSyncUpdate);
+  }, []);
 
   // Filtered users
   const filteredUsers = useMemo(() => {

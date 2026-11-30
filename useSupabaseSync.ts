@@ -82,12 +82,11 @@ export async function checkAndHandleSystemReset(client = supabase): Promise<{
   }
 
   try {
-    // Chỉ truy vấn đúng 1 dòng key = 'data_reset_version'
-    const { data, error } = await client
+    // Chỉ truy vấn 2 dòng nhẹ (data_reset_version & wip_users) để đồng bộ tài khoản mới nhất giữa các máy trạm
+    const { data: cfgRows, error } = await client
       .from('system_configs')
-      .select('value')
-      .eq('key', RESET_VERSION_KEY)
-      .maybeSingle();
+      .select('key, value')
+      .in('key', [RESET_VERSION_KEY, 'wip_users']);
 
     if (error) {
       console.warn('[SyncService] Không thể đọc data_reset_version từ Supabase:', error.message);
@@ -100,7 +99,19 @@ export async function checkAndHandleSystemReset(client = supabase): Promise<{
       };
     }
 
+    const data = Array.isArray(cfgRows) ? cfgRows.find((r: any) => r.key === RESET_VERSION_KEY) : null;
+    const remoteUsersRow = Array.isArray(cfgRows) ? cfgRows.find((r: any) => r.key === 'wip_users') : null;
+
     if (!data || data.value === undefined || data.value === null) {
+      if (remoteUsersRow?.value) {
+        const rawUsers = Array.isArray(remoteUsersRow.value)
+          ? remoteUsersRow.value
+          : (typeof remoteUsersRow.value === 'string' ? (() => { try { return JSON.parse(remoteUsersRow.value); } catch { return null; } })() : null);
+        const { users: mergedUsers, changed } = ensureDefaultSystemUsers(rawUsers);
+        localStorage.setItem('wip_users', JSON.stringify(mergedUsers));
+        clearCache();
+        if (changed) persistUsersToSupabaseNow(mergedUsers);
+      }
       const localVersion = localStorage.getItem(RESET_VERSION_KEY);
       return {
         resetOccurred: false,
@@ -130,12 +141,36 @@ export async function checkAndHandleSystemReset(client = supabase): Promise<{
       // Lưu lại cờ version mới nhất vào LocalStorage
       localStorage.setItem(RESET_VERSION_KEY, remoteVersion);
 
+      if (remoteUsersRow?.value) {
+        const rawUsers = Array.isArray(remoteUsersRow.value)
+          ? remoteUsersRow.value
+          : (typeof remoteUsersRow.value === 'string' ? (() => { try { return JSON.parse(remoteUsersRow.value); } catch { return null; } })() : null);
+        const { users: mergedUsers } = ensureDefaultSystemUsers(rawUsers);
+        localStorage.setItem('wip_users', JSON.stringify(mergedUsers));
+      } else {
+        localStorage.setItem('wip_users', JSON.stringify(DEFAULT_SYSTEM_USERS));
+      }
+
       return {
         resetOccurred: true,
         remoteVersion,
         localVersion,
         isMatch: false
       };
+    }
+
+    // Đồng bộ wip_users từ Supabase khi khởi động (tránh máy trạm dùng danh sách cũ)
+    if (remoteUsersRow?.value) {
+      const rawUsers = Array.isArray(remoteUsersRow.value)
+        ? remoteUsersRow.value
+        : (typeof remoteUsersRow.value === 'string' ? (() => { try { return JSON.parse(remoteUsersRow.value); } catch { return null; } })() : null);
+      const { users: mergedUsers, changed } = ensureDefaultSystemUsers(rawUsers);
+      localStorage.setItem('wip_users', JSON.stringify(mergedUsers));
+      clearCache();
+      if (changed) persistUsersToSupabaseNow(mergedUsers);
+    } else {
+      const ensured = storageService.getUsers();
+      persistUsersToSupabaseNow(ensured);
     }
 
     return {
@@ -156,7 +191,7 @@ export async function checkAndHandleSystemReset(client = supabase): Promise<{
   }
 }
 
-import { setRemoteHydrated, clearCache, storageService } from './storage';
+import { setRemoteHydrated, clearCache, storageService, DEFAULT_SYSTEM_USERS, ensureDefaultSystemUsers, persistUsersToSupabaseNow } from './storage';
 import { ProductionOrder, InventoryItem, Transaction, GlazingPlan } from './types';
 
 function mapDbPoToPo(dbRow: any): ProductionOrder {
@@ -322,11 +357,24 @@ export async function pullLatestFromSupabase(client = supabase): Promise<{
       cfgRes.data.forEach((item: any) => {
         if (item && item.key) {
           try {
-            const valStr = typeof item.value === 'string' ? item.value : JSON.stringify(item.value);
-            localStorage.setItem(item.key, valStr);
+            if (item.key === 'wip_users') {
+              const rawUsers = Array.isArray(item.value)
+                ? item.value
+                : (typeof item.value === 'string' ? (() => { try { return JSON.parse(item.value); } catch { return null; } })() : null);
+              const { users: mergedUsers, changed } = ensureDefaultSystemUsers(rawUsers);
+              localStorage.setItem('wip_users', JSON.stringify(mergedUsers));
+              if (changed) persistUsersToSupabaseNow(mergedUsers);
+            } else {
+              const valStr = typeof item.value === 'string' ? item.value : JSON.stringify(item.value);
+              localStorage.setItem(item.key, valStr);
+            }
           } catch {}
         }
       });
+    }
+    if (!cfgRes.data?.some((item: any) => item.key === 'wip_users')) {
+      const ensured = storageService.getUsers();
+      persistUsersToSupabaseNow(ensured);
     }
 
     if (poRows && poRows.length > 0) {
@@ -445,18 +493,28 @@ export async function triggerAdminCloudReset(
       client.from('qr_labels').delete().neq('id', '')
     ]);
 
-    // 2. Cập nhật cờ reset phiên bản mới lên system_configs
-    const { error: resetErr } = await client.from('system_configs').upsert({
-      key: RESET_VERSION_KEY,
-      value: newVersion,
-      updated_at: new Date().toISOString()
-    }, { onConflict: 'key' });
+    // 2. Cập nhật cờ reset phiên bản mới và bảo toàn danh sách tài khoản lên system_configs
+    const preservedUsers = storageService.getUsers();
+    const { error: resetErr } = await client.from('system_configs').upsert([
+      {
+        key: RESET_VERSION_KEY,
+        value: newVersion,
+        updated_at: new Date().toISOString()
+      },
+      {
+        key: 'wip_users',
+        value: preservedUsers,
+        updated_at: new Date().toISOString()
+      }
+    ], { onConflict: 'key' });
 
     if (resetErr) throw resetErr;
 
-    // 3. Xóa cache của máy Admin hiện tại và gán version mới
+    // 3. Xóa cache của máy Admin hiện tại, gán version mới và giữ lại danh sách tài khoản
     localStorage.clear();
     localStorage.setItem(RESET_VERSION_KEY, newVersion);
+    localStorage.setItem('wip_users', JSON.stringify(preservedUsers));
+    clearCache();
 
     return { success: true, newVersion };
   } catch (err: any) {
