@@ -88,7 +88,7 @@ import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
 import { STAGES, INITIAL_PARTS, StageId, Part, InventoryItem, Transaction, BOMDefinition, BOMDefinitionV2, ProductionOrder, ModelBOMDefinition, ProductivityNorm, LaserNesting, ShiftConfig, PartTransformation, DEFECT_REASONS, StagePlannedWorkers, UserAccount, View, getUserDefaultStage, DeletedPOBackup, POSnapshot } from './types';
-import { storageService, HOURLY_DAY_SLOTS, HOURLY_NIGHT_SLOTS, ALL_HOURLY_TIME_SLOTS } from './storage';
+import { storageService, HOURLY_DAY_SLOTS, HOURLY_NIGHT_SLOTS, ALL_HOURLY_TIME_SLOTS, normalizeMachineDisplay } from './storage';
 import { supabase, SUPABASE_URL, SUPABASE_SQL_SCHEMA, testSupabaseConnection, isSupabaseConfigured } from './supabaseClient';
 import { exportPreparationReport } from './exportPreparationReport';
 import { exportDetailedProductionPlan } from './exportDetailedPlan';
@@ -2827,6 +2827,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   const [searchTerm, setSearchTerm] = useState("");
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'IN_PROGRESS' | 'PAUSED' | 'COMPLETED'>('ALL');
   const [estimatedStart, setEstimatedStart] = useState<number | null>(null);
+  const [estimatedSchedule, setEstimatedSchedule] = useState<{ start: number; end: number; isLate: boolean; targetEnd: number } | null>(null);
   const [showDeleteModal, setShowDeleteModal] = useState<string | null>(null);
   const [showEditModal, setShowEditModal] = useState<{ id: string, qty: number } | null>(null);
   const [showEditTimeModal, setShowEditTimeModal] = useState<{ id: string, timeStr: string } | null>(null);
@@ -2959,13 +2960,19 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
         }));
 
         const createdMasters = await storageService.createBatchMasterPOs(batchItems);
+        const lateMasters = createdMasters.filter((m, idx) => {
+          const targetTs = batchItems[idx]?.expectedCompletionTime;
+          return Boolean(targetTs && m.expectedCompletionTime && m.expectedCompletionTime > targetTs);
+        });
         onUpdate();
         setExcelImportList(null);
         setPoFeedback({
-          message: `✓ Đã nhập và tạo thành công ${createdMasters.length} Lệnh Sản Xuất (PO) từ Excel kèm toàn bộ PO con đã sinh ra đầy đủ và tự động đồng bộ siêu tốc lên Supabase!`,
+          message: lateMasters.length > 0
+            ? `✓ Đã tạo ${createdMasters.length} Lệnh PO từ Excel. ⚠️ Lưu ý: Có ${lateMasters.length} lệnh không đủ thời gian lùi lịch (sẽ xếp xuôi từ hiện tại và dự kiến hoàn thành trễ hơn hạn mong muốn).`
+            : `✓ Đã nhập và tạo thành công ${createdMasters.length} Lệnh Sản Xuất (PO) từ Excel kèm toàn bộ PO con đã sinh ra đầy đủ và tự động đồng bộ siêu tốc lên Supabase!`,
           type: 'success'
         });
-        setTimeout(() => setPoFeedback(null), 6000);
+        setTimeout(() => setPoFeedback(null), 8000);
       } catch (err: any) {
         setPoFeedback({
           message: err?.message || 'Có lỗi xảy ra khi tạo các Lệnh Sản Xuất!',
@@ -2985,14 +2992,21 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
     setTargetCompletion(format(new Date(), "yyyy-MM-dd'T'HH:mm"));
   }, []);
 
-  // Update estimatedStart directly based on storageService calculation
+  // Update estimatedStart and late status directly based on storageService calculation
   useEffect(() => {
     if (selectedPart && quantity > 0 && targetCompletion) {
       const endTs = new Date(targetCompletion).getTime();
-      const calculatedStartTs = storageService.previewMasterPOStart(selectedPart, quantity, endTs);
-      setEstimatedStart(calculatedStartTs);
+      const preview = storageService.previewMasterPOSchedule(selectedPart, quantity, endTs);
+      setEstimatedStart(preview.plannedStartTime);
+      setEstimatedSchedule({
+        start: preview.plannedStartTime,
+        end: preview.expectedCompletionTime,
+        isLate: preview.isLate,
+        targetEnd: endTs
+      });
     } else {
       setEstimatedStart(null);
+      setEstimatedSchedule(null);
     }
   }, [selectedPart, quantity, targetCompletion]);
 
@@ -3179,11 +3193,14 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
         setActiveTab('RMA');
         setIsRMA(false);
       }
+      const isLateCreated = Boolean(createdMaster.expectedCompletionTime && endTs && createdMaster.expectedCompletionTime > endTs);
       setPoFeedback({
-        message: `✓ Đã tạo thành công Lệnh PO [${createdMaster.id}] (${wasRMA ? 'Kế hoạch RMA' : 'Sản xuất chính'}) với toàn bộ PO con sinh ra đầy đủ! Đang đồng bộ siêu tốc lên Supabase.`,
+        message: isLateCreated
+          ? `✓ Đã tạo Lệnh PO [${createdMaster.id}]. ⚠️ Cảnh báo: Thời gian gia công vượt quá hạn mong muốn — hệ thống đã xếp xuôi từ hiện tại (Dự kiến xong: ${format(new Date(createdMaster.expectedCompletionTime!), 'HH:mm dd/MM/yyyy')}).`
+          : `✓ Đã tạo thành công Lệnh PO [${createdMaster.id}] (${wasRMA ? 'Kế hoạch RMA' : 'Sản xuất chính'}) với toàn bộ PO con sinh ra đầy đủ! Đang đồng bộ siêu tốc lên Supabase.`,
         type: 'success'
       });
-      setTimeout(() => setPoFeedback(null), 6000);
+      setTimeout(() => setPoFeedback(null), 8000);
     } catch (err) {
       setPoFeedback({
         message: err instanceof Error ? err.message : 'Lỗi khi tạo PO',
@@ -3436,9 +3453,9 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-center pt-4 border-t border-gray-50">
-            <div className="space-y-1">
+            <div className="space-y-2">
               <label className="text-xs font-bold uppercase opacity-30">Dự kiến bắt đầu cơ khí</label>
-              <div className="flex items-center gap-4">
+              <div className="flex flex-wrap items-center gap-4">
                 <div className="bg-gray-50 px-6 py-3 rounded-xl border border-gray-100 flex items-center gap-3">
                   <Clock className="text-blue-600" size={20} />
                   {estimatedStart ? (
@@ -3449,12 +3466,28 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                     <span className="text-xl font-bold text-gray-300">--:--</span>
                   )}
                 </div>
-                {estimatedStart && (
-                  <p className="text-sm font-medium text-gray-500 italic">
-                    * Tính toán tự động theo định mức sản xuất
-                  </p>
+                {estimatedSchedule && (
+                  <div className="text-sm font-medium text-gray-500">
+                    <div>
+                      Dự kiến xong:{' '}
+                      <span className={cn("font-bold", estimatedSchedule.isLate ? "text-amber-600" : "text-emerald-700")}>
+                        {format(new Date(estimatedSchedule.end), 'HH:mm - dd/MM/yyyy')}
+                      </span>
+                    </div>
+                    <div className="text-xs italic text-gray-400">
+                      * Tính tự động theo bước & máy, ca làm việc, giờ nghỉ
+                    </div>
+                  </div>
                 )}
               </div>
+              {estimatedSchedule?.isLate && (
+                <div className="flex items-center gap-2 text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 px-3 py-2 rounded-xl">
+                  <AlertCircle size={15} className="text-amber-600 shrink-0" />
+                  <span>
+                    Không đủ thời gian để lùi về hạn mong muốn ({format(new Date(estimatedSchedule.targetEnd), 'HH:mm dd/MM')}). Hệ thống đã tự động xếp xuôi từ thời điểm hiện tại và dự kiến sẽ trễ hơn hạn.
+                  </span>
+                </div>
+              )}
             </div>
             <div className="flex justify-end">
               <button 
@@ -14812,23 +14845,31 @@ function GlazingView({ parts, inventory: globalInventory, onManualInbound, setDe
                 </div>
 
                 <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center bg-white/70 p-3 sm:p-4 rounded-xl border border-blue-100 gap-3">
-                  <div className="grid grid-cols-2 gap-2 bg-white px-3 sm:px-5 py-2.5 rounded-xl border border-blue-100 shadow-2xs">
-                    <div className="flex flex-col">
-                      <span className="text-[9px] font-bold text-blue-900/50 uppercase tracking-wider leading-none mb-1 flex items-center gap-1">
-                        <Clock size={10} className="text-blue-400" /> Bắt đầu dự kiến
-                      </span>
-                      <span className="text-xs sm:text-sm font-black text-blue-800">
-                        {estimatedGlazingStart ? format(new Date(estimatedGlazingStart), 'HH:mm - dd/MM') : '--:--'}
-                      </span>
+                  <div className="flex flex-col gap-2">
+                    <div className="grid grid-cols-2 gap-2 bg-white px-3 sm:px-5 py-2.5 rounded-xl border border-blue-100 shadow-2xs">
+                      <div className="flex flex-col">
+                        <span className="text-[9px] font-bold text-blue-900/50 uppercase tracking-wider leading-none mb-1 flex items-center gap-1">
+                          <Clock size={10} className="text-blue-400" /> Bắt đầu dự kiến
+                        </span>
+                        <span className="text-xs sm:text-sm font-black text-blue-800">
+                          {estimatedGlazingStart ? format(new Date(estimatedGlazingStart), 'HH:mm - dd/MM') : '--:--'}
+                        </span>
+                      </div>
+                      <div className="flex flex-col border-l border-blue-100 pl-2">
+                        <span className="text-[9px] font-bold text-orange-900/50 uppercase tracking-wider leading-none mb-1 flex items-center gap-1">
+                          <CheckCircle2 size={10} className="text-orange-400" /> Dự kiến hoàn thành
+                        </span>
+                        <span className="text-xs sm:text-sm font-black text-orange-600">
+                          {estimatedGlazingEnd ? format(new Date(estimatedGlazingEnd), 'HH:mm - dd/MM') : '--:--'}
+                        </span>
+                      </div>
                     </div>
-                    <div className="flex flex-col border-l border-blue-100 pl-2">
-                      <span className="text-[9px] font-bold text-orange-900/50 uppercase tracking-wider leading-none mb-1 flex items-center gap-1">
-                        <CheckCircle2 size={10} className="text-orange-400" /> Dự kiến hoàn thành
-                      </span>
-                      <span className="text-xs sm:text-sm font-black text-orange-600">
-                        {estimatedGlazingEnd ? format(new Date(estimatedGlazingEnd), 'HH:mm - dd/MM') : '--:--'}
-                      </span>
-                    </div>
+                    {estimatedGlazingEnd && targetCompletion && estimatedGlazingEnd > new Date(targetCompletion).getTime() && (
+                      <div className="flex items-center gap-1.5 text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-3 py-1.5 rounded-lg">
+                        <AlertCircle size={13} className="text-amber-600 shrink-0" />
+                        <span>Dự kiến hoàn thành trễ hơn hạn mong muốn (hệ thống tự xếp xuôi từ hiện tại).</span>
+                      </div>
+                    )}
                   </div>
                   <button 
                     type="submit"
@@ -18569,7 +18610,17 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
         const parseNum = (val: any): number => {
           if (typeof val === 'number') return isNaN(val) ? 0 : val;
           if (val === undefined || val === null || val === '') return 0;
-          const s = String(val).replace(/\s/g, '').replace(',', '.');
+          let s = String(val).replace(/\u00A0/g, '').replace(/\s+/g, '').trim();
+          if (!s) return 0;
+          if (s.includes(',') && s.includes('.')) {
+            if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+              s = s.replace(/\./g, '').replace(',', '.');
+            } else {
+              s = s.replace(/,/g, '');
+            }
+          } else if (s.includes(',')) {
+            s = s.replace(/,/g, '.');
+          }
           const n = parseFloat(s);
           return isNaN(n) ? 0 : n;
         };
@@ -18856,11 +18907,17 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
             onNormsChange();
           }
         } else {
-          // Standard Stage Norm Import (BENDING, WELDING, PAINTING, DCLR, GLAZING)
+          // Standard Stage Norm Import:
+          // - DCLR / GLAZING: Hệ số quy đổi (HSQĐ)
+          // - BENDING / WELDING / PAINTING: Định mức 6 cột theo bước & máy
+          const isMachineStageTab = activeTab !== 'DCLR' && activeTab !== 'GLAZING';
+
           interface NormCandidate {
             sheetName: string;
             score: number;
             items: ProductivityNorm[];
+            warnings: string[];
+            missingMachineColumn?: boolean;
           }
 
           const normCandidates: NormCandidate[] = [];
@@ -18873,23 +18930,34 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
             const sNameClean = cleanKey(sheetName);
             let sheetBaseScore = 0;
             const currentStageNameClean = cleanKey(STAGES.find(s => s.id === activeTab)?.name || '');
-            if (sNameClean.includes(currentStageNameClean)) sheetBaseScore += 50;
+            if (currentStageNameClean && sNameClean.includes(currentStageNameClean)) sheetBaseScore += 50;
 
             let headerRowIdx = -1;
-            let idCol = -1, nameCol = -1, normCol = -1;
+            let idCol = -1, nameCol = -1, opCol = -1, normCol = -1, machineCol = -1;
             let bestScore = -1;
 
             for (let r = 0; r < Math.min(rawGrid.length, 15); r++) {
               const row = rawGrid[r] || [];
-              let foundId = -1, foundName = -1, foundNorm = -1;
+              let foundId = -1, foundName = -1, foundOp = -1, foundNorm = -1, foundMachine = -1;
               let hasExactId = false;
 
               row.forEach((cell, cIdx) => {
                 const k = cleanKey(cell);
                 if (!k) return;
 
-                // STT / Order không phải là Mã linh kiện
                 if (k === 'stt' || k === 'sothutu' || k === 'tt' || k === 'no' || k === 'order' || k === 'index') {
+                  return;
+                }
+
+                // Kiểm tra cột Máy sử dụng trước (tránh nhầm tiền tố 'ma' sang Mã linh kiện)
+                if (k.includes('maysudung') || k.includes('machine') || k === 'may' || k.startsWith('may') || k.includes('thietbi')) {
+                  foundMachine = cIdx;
+                  return;
+                }
+
+                // Kiểm tra cột Công đoạn / Bước
+                if (k === 'congdoan' || k.includes('congdoan') || k.includes('buoc') || k.includes('operation') || k.includes('step')) {
+                  foundOp = cIdx;
                   return;
                 }
 
@@ -18910,20 +18978,34 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
               });
 
               if (foundId !== -1 && foundNorm !== -1) {
-                const rScore = (hasExactId ? 50 : 10) + (foundName !== -1 ? 20 : 0);
+                const rScore = (hasExactId ? 50 : 10)
+                  + (foundName !== -1 ? 20 : 0)
+                  + (isMachineStageTab && foundOp !== -1 ? 20 : 0)
+                  + (isMachineStageTab && foundMachine !== -1 ? 30 : 0);
                 if (rScore > bestScore) {
                   bestScore = rScore;
                   headerRowIdx = r;
                   idCol = foundId;
                   nameCol = foundName;
+                  opCol = foundOp;
                   normCol = foundNorm;
+                  machineCol = foundMachine;
                 }
               }
             }
 
             if (headerRowIdx === -1 && rawGrid.length >= 2) {
               const r1 = rawGrid[1] || [];
-              if (r1.length >= 2) {
+              if (isMachineStageTab && r1.length >= 6) {
+                // Fallback chuẩn 6 cột: STT | Tên linh kiện | Mã linh kiện | Công đoạn | Thời gian sx 1 linh kiện (s) | Máy sử dụng
+                headerRowIdx = 0;
+                nameCol = 1;
+                idCol = 2;
+                opCol = 3;
+                normCol = 4;
+                machineCol = 5;
+                bestScore = 5;
+              } else if (r1.length >= 2) {
                 headerRowIdx = 0;
                 const isCol0Seq = typeof r1[0] === 'number' || (typeof r1[0] === 'string' && /^\d+$/.test(r1[0].trim()));
                 if (isCol0Seq && r1.length >= 3) {
@@ -18941,17 +19023,39 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
 
             if (headerRowIdx !== -1 && idCol !== -1 && normCol !== -1) {
               const sheetNorms: ProductivityNorm[] = [];
+              const warnings: string[] = [];
               let isIdNumericSequence = true;
               let sampleCount = 0;
+
+              let lastPartId = '';
+              let lastPartName = '';
+              const partStepCounter = new Map<string, number>();
 
               for (let r = headerRowIdx + 1; r < rawGrid.length; r++) {
                 const row = rawGrid[r];
                 if (!row) continue;
-                let partIdRaw = String(row[idCol] || '').trim();
-                const partNameRaw = nameCol !== -1 && row[nameCol] !== undefined ? String(row[nameCol]).trim() : '';
-                const normVal = parseNum(row[normCol]);
 
-                if (/^\d{1,4}$/.test(partIdRaw)) {
+                const rowHasAnyContent = row.some(c => c !== undefined && c !== null && String(c).trim() !== '');
+                if (!rowHasAnyContent) continue;
+
+                let partIdRaw = String(row[idCol] ?? '').trim();
+                let partNameRaw = nameCol !== -1 && row[nameCol] !== undefined ? String(row[nameCol]).trim() : '';
+                const opRaw = opCol !== -1 && row[opCol] !== undefined ? String(row[opCol]).replace(/\s+/g, ' ').trim() : '';
+                const machineRaw = machineCol !== -1 && row[machineCol] !== undefined ? normalizeMachineDisplay(String(row[machineCol])) : '';
+                const rawNormCell = row[normCol];
+                const normVal = parseNum(rawNormCell);
+
+                // Kế thừa Mã/Tên từ dòng hợp lệ ngay phía trên nếu dòng bước sau để trống Mã/Tên nhưng có dữ liệu bước/thời gian/máy
+                if (isMachineStageTab && !partIdRaw && !partNameRaw && (opRaw || machineRaw || (rawNormCell !== undefined && String(rawNormCell).trim() !== ''))) {
+                  if (lastPartId) {
+                    partIdRaw = lastPartId;
+                    partNameRaw = lastPartName;
+                  }
+                } else if (isMachineStageTab && !partIdRaw && partNameRaw && lastPartName && cleanKey(partNameRaw) === cleanKey(lastPartName)) {
+                  partIdRaw = lastPartId;
+                }
+
+                if (!isMachineStageTab && /^\d{1,4}$/.test(partIdRaw)) {
                   for (let c = 0; c < row.length; c++) {
                     if (c !== idCol && c !== normCol) {
                       const val = String(row[c] || '').trim();
@@ -18969,27 +19073,74 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
                   if (found) finalPartId = found.id;
                 }
 
-                if (finalPartId && normVal > 0) {
+                if (isMachineStageTab) {
+                  const hasStepInfo = Boolean(finalPartId || partNameRaw || opRaw || machineRaw || (rawNormCell !== undefined && String(rawNormCell).trim() !== ''));
+                  if (!hasStepInfo) continue;
+
+                  // Kiểm tra lỗi dòng dữ liệu
+                  const rowNum = r + 1;
+                  if (!finalPartId) {
+                    warnings.push(`Dòng ${rowNum}: Thiếu Mã linh kiện.`);
+                    continue;
+                  }
+                  if (normVal <= 0) {
+                    warnings.push(`Dòng ${rowNum} (${finalPartId}): Thời gian sx 1 linh kiện <= 0 hoặc không hợp lệ.`);
+                    continue;
+                  }
+                  if (machineCol !== -1 && !machineRaw) {
+                    warnings.push(`Dòng ${rowNum} (${finalPartId}): Thiếu Máy sử dụng.`);
+                    continue;
+                  }
+
+                  const resolvedPart = parts.find(p => p.id.trim().toUpperCase() === finalPartId.trim().toUpperCase());
+                  const resolvedName = partNameRaw || resolvedPart?.name || '';
+                  lastPartId = finalPartId;
+                  lastPartName = resolvedName;
+
+                  const partKey = finalPartId.trim().toUpperCase();
+                  const nextStepOrder = (partStepCounter.get(partKey) || 0) + 1;
+                  partStepCounter.set(partKey, nextStepOrder);
+
                   sampleCount++;
                   if (!/^\d+$/.test(finalPartId)) {
                     isIdNumericSequence = false;
                   }
                   sheetNorms.push({
                     partId: finalPartId,
+                    partName: resolvedName || undefined,
                     stageId: activeTab as StageId,
+                    stepOrder: nextStepOrder,
+                    operationName: opRaw || `Bước ${nextStepOrder}`,
+                    machineName: machineRaw || undefined,
                     secondsPerUnit: normVal
                   });
+                } else {
+                  if (finalPartId && normVal > 0) {
+                    sampleCount++;
+                    if (!/^\d+$/.test(finalPartId)) {
+                      isIdNumericSequence = false;
+                    }
+                    sheetNorms.push({
+                      partId: finalPartId,
+                      partName: partNameRaw || undefined,
+                      stageId: activeTab as StageId,
+                      secondsPerUnit: normVal
+                    });
+                  }
                 }
               }
 
-              if (sheetNorms.length > 0) {
+              if (sheetNorms.length > 0 || warnings.length > 0) {
                 let totalScore = sheetBaseScore + bestScore;
                 if (!isIdNumericSequence && sampleCount > 0) totalScore += 200;
                 else if (isIdNumericSequence && sampleCount > 0) totalScore -= 150;
+                if (isMachineStageTab && machineCol === -1) totalScore -= 100;
                 normCandidates.push({
                   sheetName,
                   score: totalScore,
-                  items: sheetNorms
+                  items: sheetNorms,
+                  warnings,
+                  missingMachineColumn: isMachineStageTab && machineCol === -1
                 });
               }
             }
@@ -18998,19 +19149,41 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
           normCandidates.sort((a, b) => b.score - a.score);
           const bestCandidate = normCandidates[0];
 
-          if (!bestCandidate || bestCandidate.items.length === 0) {
-            alert(`Không tìm thấy dữ liệu hợp lệ. Cần các cột: Mã linh kiện / Mã thành phẩm hoặc Tên linh kiện, ${(activeTab === 'DCLR' || activeTab === 'GLAZING') ? 'Hệ số quy đổi' : 'Định mức (Giây)'}`);
+          if (!bestCandidate) {
+            alert(
+              isMachineStageTab
+                ? 'Không tìm thấy dữ liệu hợp lệ. File Excel cần đủ 6 cột: STT | Tên linh kiện | Mã linh kiện | Công đoạn | Thời gian sx 1 linh kiện (s) | Máy sử dụng'
+                : 'Không tìm thấy dữ liệu hợp lệ. Cần các cột: Mã linh kiện / Mã thành phẩm hoặc Tên linh kiện, Hệ số quy đổi'
+            );
+          } else if (isMachineStageTab && bestCandidate.missingMachineColumn) {
+            alert('File Excel thiếu cột "Máy sử dụng". Vui lòng dùng đúng mẫu 6 cột: STT | Tên linh kiện | Mã linh kiện | Công đoạn | Thời gian sx 1 linh kiện (s) | Máy sử dụng.');
+          } else if (bestCandidate.items.length === 0) {
+            const detail = bestCandidate.warnings.slice(0, 6).join('\n');
+            alert(`Không nhập được dòng định mức hợp lệ nào từ sheet "${bestCandidate.sheetName}".\n\nChi tiết lỗi:\n${detail}`);
           } else {
             const imported = bestCandidate.items;
             const currentNorms = storageService.getNorms();
-            const updated = [...currentNorms];
-            imported.forEach(newNorm => {
-              const index = updated.findIndex(n => n.partId === newNorm.partId && n.stageId === newNorm.stageId);
-              if (index > -1) updated[index] = newNorm;
-              else updated.push(newNorm);
-            });
-            storageService.saveNorms(updated);
-            alert(`Đã nhập thành công ${imported.length} định mức cho ${STAGES.find(s => s.id === activeTab)?.name} (từ sheet "${bestCandidate.sheetName}")!`);
+            if (isMachineStageTab) {
+              // Thay thế toàn bộ danh sách bước cho từng Mã linh kiện thuộc công đoạn đang nhập (giữ nguyên nhiều bước/mã)
+              const importedPartKeys = new Set(imported.map(n => n.partId.trim().toUpperCase()));
+              const preserved = currentNorms.filter(n => !(n.stageId === activeTab && importedPartKeys.has(n.partId.trim().toUpperCase())));
+              const updated = [...preserved, ...imported];
+              storageService.saveNorms(updated);
+              const uniqueParts = importedPartKeys.size;
+              const warnText = bestCandidate.warnings.length > 0
+                ? `\n\n⚠️ Đã bỏ qua ${bestCandidate.warnings.length} dòng lỗi:\n${bestCandidate.warnings.slice(0, 5).join('\n')}${bestCandidate.warnings.length > 5 ? `\n... và ${bestCandidate.warnings.length - 5} dòng khác` : ''}`
+                : '';
+              alert(`Đã nhập thành công ${imported.length} bước định mức (${uniqueParts} linh kiện) cho ${STAGES.find(s => s.id === activeTab)?.name} từ sheet "${bestCandidate.sheetName}"!${warnText}`);
+            } else {
+              const updated = [...currentNorms];
+              imported.forEach(newNorm => {
+                const index = updated.findIndex(n => n.partId === newNorm.partId && n.stageId === newNorm.stageId);
+                if (index > -1) updated[index] = newNorm;
+                else updated.push(newNorm);
+              });
+              storageService.saveNorms(updated);
+              alert(`Đã nhập thành công ${imported.length} định mức cho ${STAGES.find(s => s.id === activeTab)?.name} (từ sheet "${bestCandidate.sheetName}")!`);
+            }
             onNormsChange();
           }
         }
@@ -19464,15 +19637,13 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
                 )}
               </tbody>
             </table>
-          ) : (
+          ) : (activeTab === 'DCLR' || activeTab === 'GLAZING') ? (
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-gray-50/50 border-b border-gray-100">
                   <th className="p-8 pl-12 text-sm font-mono uppercase opacity-75">Mã linh kiện</th>
                   <th className="p-8 text-sm font-mono uppercase opacity-75">Tên linh kiện</th>
-                    <th className="p-8 pb-4 text-sm font-mono uppercase opacity-75 text-center">
-                      {(activeTab === 'DCLR' || activeTab === 'GLAZING') ? 'Hệ số quy đổi' : 'Thời gian (Giây/Đơn vị)'}
-                    </th>
+                  <th className="p-8 pb-4 text-sm font-mono uppercase opacity-75 text-center">Hệ số quy đổi</th>
                   <th className="p-8 pr-12 text-sm font-mono uppercase opacity-75 text-right">Thao tác</th>
                 </tr>
               </thead>
@@ -19487,19 +19658,16 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
                     <tr key={idx} className="hover:bg-gray-50/30 transition-colors">
                       <td className="p-8 pl-12 font-mono text-lg font-bold">{norm.partId}</td>
                       <td className="p-8 text-lg font-medium text-gray-700">
-                        {part?.name ? (
-                          <span className="font-semibold text-gray-800">{part.name}</span>
+                        {norm.partName || part?.name ? (
+                          <span className="font-semibold text-gray-800">{norm.partName || part?.name}</span>
                         ) : (
                           <span className="text-gray-400 italic font-mono text-sm">Chưa có tên trong danh mục</span>
                         )}
                       </td>
                       <td className="p-8 text-center">
-                        <span className={cn("font-mono text-2xl font-black", (activeTab === 'DCLR' || activeTab === 'GLAZING') ? "text-emerald-600" : "text-blue-600")}>
+                        <span className="font-mono text-2xl font-black text-emerald-600">
                           {norm.secondsPerUnit}
                         </span>
-                        {activeTab !== 'DCLR' && activeTab !== 'GLAZING' && (
-                          <span className="ml-2 text-xs font-bold uppercase opacity-40">giây</span>
-                        )}
                       </td>
                       <td className="p-8 pr-12 text-right">
                         <button 
@@ -19523,6 +19691,98 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
                         <ClipboardList size={64} className="opacity-10 mb-6" />
                         <p className="text-xl">Chưa có định mức cho công đoạn này.</p>
                         <p className="text-sm mt-2">Vui lòng nhập file Excel định mức linh kiện.</p>
+                      </div>
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          ) : (
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="bg-gray-50/50 border-b border-gray-100">
+                  <th className="p-6 pl-10 text-xs font-mono uppercase opacity-75 text-center w-16">STT</th>
+                  <th className="p-6 text-xs font-mono uppercase opacity-75">Tên linh kiện</th>
+                  <th className="p-6 text-xs font-mono uppercase opacity-75">Mã linh kiện</th>
+                  <th className="p-6 text-xs font-mono uppercase opacity-75">Công đoạn (Bước)</th>
+                  <th className="p-6 text-xs font-mono uppercase opacity-75 text-center">Thời gian sx 1 LK (s)</th>
+                  <th className="p-6 text-xs font-mono uppercase opacity-75">Máy sử dụng</th>
+                  <th className="p-6 pr-10 text-xs font-mono uppercase opacity-75 text-right">Thao tác</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-50">
+                {norms.filter(n => n.stageId === activeTab).map((norm, idx) => {
+                  const part = parts.find(p => 
+                    p.id === norm.partId || 
+                    p.id.toUpperCase() === norm.partId.toUpperCase() ||
+                    p.name.trim().toLowerCase() === norm.partId.trim().toLowerCase()
+                  );
+                  const displayName = norm.partName || part?.name;
+                  return (
+                    <tr key={`${norm.partId}-${norm.stepOrder || idx}`} className="hover:bg-gray-50/30 transition-colors">
+                      <td className="p-6 pl-10 text-center font-mono text-sm font-bold text-gray-400">{idx + 1}</td>
+                      <td className="p-6 text-base font-medium text-gray-700">
+                        {displayName ? (
+                          <span className="font-semibold text-gray-800">{displayName}</span>
+                        ) : (
+                          <span className="text-gray-400 italic font-mono text-xs">Chưa có tên trong danh mục</span>
+                        )}
+                      </td>
+                      <td className="p-6 font-mono text-sm font-bold text-gray-900">{norm.partId}</td>
+                      <td className="p-6">
+                        <div className="flex items-center gap-2">
+                          {norm.stepOrder && (
+                            <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 font-mono text-xs font-bold border border-blue-100">
+                              B{norm.stepOrder}
+                            </span>
+                          )}
+                          <span className="text-sm font-semibold text-gray-700">
+                            {norm.operationName || 'Mặc định'}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="p-6 text-center">
+                        <span className="font-mono text-xl font-black text-blue-600">{norm.secondsPerUnit}</span>
+                        <span className="ml-1.5 text-xs font-bold uppercase opacity-40">s</span>
+                      </td>
+                      <td className="p-6">
+                        {norm.machineName ? (
+                          <span className="inline-flex items-center px-3 py-1 rounded-lg bg-slate-100 text-slate-800 text-xs font-bold border border-slate-200">
+                            {norm.machineName}
+                          </span>
+                        ) : (
+                          <span className="text-xs italic text-gray-400">Chưa gán máy</span>
+                        )}
+                      </td>
+                      <td className="p-6 pr-10 text-right">
+                        <button 
+                          onClick={() => {
+                            let removed = false;
+                            const updated = norms.filter(n => {
+                              if (!removed && n === norm) {
+                                removed = true;
+                                return false;
+                              }
+                              return true;
+                            });
+                            storageService.saveNorms(updated);
+                            onNormsChange();
+                          }}
+                          className="p-2.5 text-red-400 hover:text-red-600 hover:bg-red-50 rounded-xl transition-all cursor-pointer"
+                        >
+                          <Trash2 size={20} />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {norms.filter(n => n.stageId === activeTab).length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="p-24 text-center text-gray-400 italic">
+                      <div className="flex flex-col items-center">
+                        <ClipboardList size={64} className="opacity-10 mb-6" />
+                        <p className="text-xl">Chưa có định mức cho công đoạn này.</p>
+                        <p className="text-sm mt-2">Vui lòng tải file mẫu 6 cột (STT, Tên LK, Mã LK, Công đoạn, Thời gian (s), Máy sử dụng) và nhập vào hệ thống.</p>
                       </div>
                     </td>
                   </tr>
@@ -19633,7 +19893,7 @@ function WorkingHoursView() {
 
   const handleSave = () => {
     storageService.saveShiftConfigs(configs);
-    alert('Đã lưu cài đặt ca làm việc & nghỉ ngơi! \nHệ thống sẽ tự động áp dụng nguồn lực ngoại lệ khi tính toán kế hoạch sản xuất cho PO mới.');
+    alert('Đã lưu cài đặt ca làm việc, giờ nghỉ ngơi & lịch Chủ Nhật! \nHệ thống sẽ tự động áp dụng khi tính kế hoạch sản xuất theo máy và bước công đoạn cho PO mới.');
   };
 
   const handleReset = () => {
@@ -19701,78 +19961,6 @@ function WorkingHoursView() {
     }));
   };
 
-  const updateWorkerCount = (stageId: StageId, val: number) => {
-    setConfigs(prev => prev.map(c => {
-      if (c.stageId === stageId) {
-        return { ...c, workerCount: Math.max(1, val) };
-      }
-      return c;
-    }));
-  };
-
-  const addOverride = (stageId: StageId) => {
-    setConfigs(prev => prev.map(c => {
-      if (c.stageId === stageId) {
-        return { ...c, workerOverrides: [...(c.workerOverrides || []), { modelId: 'Gói khung tủ', workerCount: 2 }] };
-      }
-      return c;
-    }));
-  };
-
-  const updateOverride = (stageId: StageId, idx: number, key: 'modelId'|'workerCount', val: string|number) => {
-    setConfigs(prev => prev.map(c => {
-      if (c.stageId === stageId) {
-        const newOverrides = [...(c.workerOverrides || [])];
-        newOverrides[idx] = { ...newOverrides[idx], [key]: val };
-        return { ...c, workerOverrides: newOverrides };
-      }
-      return c;
-    }));
-  };
-
-  const removeOverride = (stageId: StageId, idx: number) => {
-    setConfigs(prev => prev.map(c => {
-      if (c.stageId === stageId) {
-        return { ...c, workerOverrides: (c.workerOverrides || []).filter((_, i) => i !== idx) };
-      }
-      return c;
-    }));
-  };
-
-  const handleImportOverrides = (e: React.ChangeEvent<HTMLInputElement>, stageId: StageId) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (evt) => {
-      const bstr = evt.target?.result;
-      const wb = XLSX.read(bstr, { type: 'binary' });
-      const wsname = wb.SheetNames[0];
-      const ws = wb.Sheets[wsname];
-      const data = XLSX.utils.sheet_to_json(ws) as any[];
-
-      const imported = data.map(row => ({
-        modelId: String(row['Tên linh kiện'] || row['Model'] || row['Mã linh kiện'] || row['ModelId'] || '').trim(),
-        workerCount: parseInt(row['Định mức ngoại lệ'] || row['Số lượng nhân sự'] || row['WorkerCount'] || '1')
-      })).filter(o => o.modelId && o.workerCount > 0);
-
-      if (imported.length > 0) {
-        setConfigs(prev => prev.map(c => {
-          if (c.stageId === stageId) {
-            // Merge or replace? Replacing is cleaner for bulk updates
-            return { ...c, workerOverrides: imported };
-          }
-          return c;
-        }));
-        alert(`Đã nhập thành công ${imported.length} ngoại lệ định mức cho công đoạn ${stageId}!`);
-      } else {
-        alert('Không tìm thấy dữ hiệu hợp lệ. Cần các cột: Tên linh kiện, Định mức ngoại lệ');
-      }
-    };
-    reader.readAsBinaryString(file);
-    e.target.value = ''; // Reset input
-  };
-
   return (
     <motion.div 
       initial={{ opacity: 0, y: 20 }}
@@ -19783,7 +19971,7 @@ function WorkingHoursView() {
       <div className="flex justify-between items-center mb-6">
         <div>
           <h2 className="text-2xl font-bold tracking-tight">Cấu hình thời gian làm việc</h2>
-          <p className="text-sm text-gray-500 mt-1">Cài đặt số ca và các khoảng nghỉ ngơi để hệ thống tính toán kế hoạch sản xuất PO chính xác nhất.</p>
+          <p className="text-sm text-gray-500 mt-1">Cài đặt ca làm việc, giờ nghỉ ngơi và tùy chọn làm Chủ Nhật để hệ thống lập lịch chạy máy cho PO chính xác nhất.</p>
         </div>
         <div className="flex gap-4">
           <button 
@@ -19829,99 +20017,23 @@ function WorkingHoursView() {
               </div>
               
               <div className="p-8 space-y-8">
-                {/* Worker Count */}
-                <div className="flex flex-col gap-3 bg-blue-50 p-4 rounded-xl border border-blue-100">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-3">
-                      <div className="p-2 bg-white rounded-lg shadow-sm">
-                        <Users size={20} className="text-blue-600" />
-                      </div>
-                      <div>
-                        <h4 className="text-sm font-bold text-gray-700">Số lượng nhân sự / nguồn lực</h4>
-                        <p className="text-xs text-gray-500">Mặc định cho công đoạn này</p>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-6">
-                      <label className="flex items-center gap-2 cursor-pointer bg-white px-3 py-2 rounded-lg border border-gray-200 shadow-sm hover:border-blue-300 transition-all">
-                        <input
-                          type="checkbox"
-                          checked={config.workOnSunday || false}
-                          onChange={(e) => {
-                            setConfigs(prev => prev.map(c => c.stageId === stage.id ? { ...c, workOnSunday: e.target.checked } : c));
-                          }}
-                          className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500"
-                        />
-                        <span className="text-xs font-bold text-gray-700 select-none">LÀM CHỦ NHẬT</span>
-                      </label>
-                      <div className="flex items-center gap-3">
-                        <input 
-                          type="number" 
-                          min="1"
-                          value={config.workerCount || 1}
-                          onChange={(e) => updateWorkerCount(stage.id, parseInt(e.target.value))}
-                          className="w-20 bg-white border border-gray-200 rounded-lg p-2 font-mono text-center font-bold text-blue-600 focus:border-blue-500 outline-none"
-                        />
-                        <span className="text-xs font-bold text-gray-400">NGƯỜI</span>
-                      </div>
-                    </div>
+                {/* Lịch Chủ Nhật & Quy tắc tính theo máy */}
+                <div className="flex flex-wrap items-center justify-between gap-3 bg-blue-50/70 p-4 rounded-xl border border-blue-100">
+                  <div>
+                    <h4 className="text-sm font-bold text-gray-800">Lịch vận hành theo Máy & Ca</h4>
+                    <p className="text-xs text-gray-500">Thời gian PO được tính trực tiếp theo định mức máy/bước và khung giờ làm việc bên dưới.</p>
                   </div>
-
-                  {/* Overrides Table */}
-                  <div className="mt-2 border-t border-blue-200 pt-3">
-                    <div className="flex justify-between items-center mb-2">
-                      <h5 className="text-xs font-bold text-blue-700 uppercase">Ngoại lệ theo Model</h5>
-                      <div className="flex gap-2">
-                        <label className="text-xs font-bold bg-white text-blue-600 px-2 py-1 rounded shadow-sm hover:bg-blue-100 transition-colors cursor-pointer border border-blue-200">
-                          <Upload size={12} className="inline mr-1" />
-                          Nhập Excel
-                          <input 
-                            type="file" 
-                            accept=".xlsx, .xls"
-                            className="hidden"
-                            onChange={(e) => handleImportOverrides(e, stage.id)}
-                          />
-                        </label>
-                        <button 
-                          onClick={() => addOverride(stage.id)}
-                          className="text-xs font-bold bg-white text-blue-600 px-2 py-1 rounded shadow-sm hover:bg-blue-100 transition-colors border border-blue-200"
-                        >
-                          + Thêm thủ công
-                        </button>
-                      </div>
-                    </div>
-                    {config.workerOverrides && config.workerOverrides.length > 0 ? (
-                      <div className="space-y-2">
-                        {config.workerOverrides.map((ov, oIdx) => (
-                          <div key={oIdx} className="flex items-center gap-2 bg-white p-2 rounded-lg shadow-sm border border-blue-100">
-                            <input 
-                              type="text"
-                              value={ov.modelId}
-                              onChange={e => updateOverride(stage.id, oIdx, 'modelId', e.target.value)}
-                              placeholder="Tên model (VD: Gói khung tủ)"
-                              className="flex-1 bg-transparent border-none text-sm outline-none px-2 font-bold text-gray-700"
-                            />
-                            <div className="flex items-center gap-2">
-                              <input 
-                                type="number"
-                                min="1"
-                                value={ov.workerCount}
-                                onChange={e => updateOverride(stage.id, oIdx, 'workerCount', parseInt(e.target.value))}
-                                className="w-16 bg-gray-50 border border-gray-200 rounded p-1 font-mono text-center text-sm focus:border-blue-500 outline-none"
-                              />
-                              <button 
-                                onClick={() => removeOverride(stage.id, oIdx)}
-                                className="p-1 text-gray-400 hover:text-red-500 transition-colors"
-                              >
-                                <Trash2 size={16} />
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <p className="text-xs text-blue-500/70 italic">Chưa có cài đặt ngoại lệ.</p>
-                    )}
-                  </div>
+                  <label className="flex items-center gap-2 cursor-pointer bg-white px-3.5 py-2 rounded-lg border border-gray-200 shadow-sm hover:border-blue-300 transition-all">
+                    <input
+                      type="checkbox"
+                      checked={config.workOnSunday || false}
+                      onChange={(e) => {
+                        setConfigs(prev => prev.map(c => c.stageId === stage.id ? { ...c, workOnSunday: e.target.checked } : c));
+                      }}
+                      className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500"
+                    />
+                    <span className="text-xs font-bold text-gray-700 select-none">LÀM CHỦ NHẬT</span>
+                  </label>
                 </div>
 
                 {/* Shifts */}

@@ -162,39 +162,65 @@ export function downloadNormTemplate(tabKey: NormTabKey) {
 
   const stageName = STAGES.find(s => s.id === tabKey)?.name || tabKey;
   const isCoefficient = (tabKey === 'DCLR' || tabKey === 'GLAZING');
-  
+
+  if (!isCoefficient) {
+    const headers = [
+      'STT',
+      'Tên linh kiện',
+      'Mã linh kiện',
+      'Công đoạn',
+      'Thời gian sx 1 linh kiện (s)',
+      'Máy sử dụng'
+    ];
+
+    let sampleRows: any[][] = [];
+    if (tabKey === 'BENDING') {
+      sampleRows = [
+        [1, 'Thân tủ R.O SHA76623KL-CT', '04-29-08-SHA76623KL-0028', 'Chấn tạo hình 1', 34.5, 'Máy chấn 1'],
+        [2, 'Thân tủ R.O SHA76623KL-CT', '04-29-08-SHA76623KL-0028', 'Chấn tạo hình 2', 49.4, 'Máy chấn 2'],
+        [3, 'Thanh giằng trên SHA76622KL', '04-29-08-SHA76622KL-0008', 'Dập tạo hình 1', 8.9, 'Máy dập 2'],
+        [4, 'Thanh giằng trên SHA76622KL', '04-29-08-SHA76622KL-0008', 'Dập tạo hình 2', 12.8, 'Máy dập 2'],
+        [5, 'Nẹp hàn lưng tủ SHA76213CK-S', '04-29-08-SHA76213CK-0026', 'Dập tạo hình 1', 8.2, 'Máy dập 2'],
+      ];
+    } else if (tabKey === 'WELDING') {
+      sampleRows = [
+        [1, 'Thân tủ R.O SHA76210KL', '04-29-08-SHA76210KL-0001', 'Hàn gá khung 1', 85.5, 'Máy hàn 1'],
+        [2, 'Thân tủ R.O SHA76210KL', '04-29-08-SHA76210KL-0001', 'Hàn hoàn thiện 2', 95.0, 'Máy hàn 2'],
+        [3, 'Cụm khung đỡ hàn SHA76210KL', '04-29-08-SHA76210KL-0002', 'Hàn 1', 65.0, 'Máy hàn 1'],
+      ];
+    } else {
+      sampleRows = [
+        [1, 'Thân tủ R.O SHA76210KL', '04-29-08-SHA76210KL-0001', 'Treo & phun sơn 1', 120.0, 'Buồng sơn 1'],
+        [2, 'Vỏ ngoài sơn tĩnh điện SHA76210KL', '04-29-08-SHA76210KL-0002', 'Phun sơn 1', 85.0, 'Buồng sơn 1'],
+      ];
+    }
+
+    const ws = XLSX.utils.aoa_to_sheet([headers, ...sampleRows]);
+    ws['!cols'] = [
+      { wch: 8 },
+      { wch: 38 },
+      { wch: 30 },
+      { wch: 24 },
+      { wch: 28 },
+      { wch: 20 },
+    ];
+    styleHeaderAndData(ws, headers.length, sampleRows.length);
+    XLSX.utils.book_append_sheet(wb, ws, `DinhMuc_${tabKey}`);
+    XLSX.writeFile(wb, `Mau_DinhMuc_${stageName.replace(/[\/\s]/g, '_')}.xlsx`);
+    return;
+  }
+
   const headers = [
     'STT',
     'Mã linh kiện',
     'Tên linh kiện',
-    isCoefficient ? 'Hệ số quy đổi' : 'Thời gian (Giây/Đơn vị)'
+    'Hệ số quy đổi'
   ];
 
-  let sampleRows: any[][] = [];
-  if (tabKey === 'BENDING') {
-    sampleRows = [
-      [1, '04-29-08-SHA76210KL-0001', 'Thân tủ R.O SHA76210KL', 217.1],
-      [2, '04-29-08-SHA76210KL-0002', 'Thanh giằng dưới thân tủ SHA76210KL', 18.2],
-      [3, '04-29-08-SHA76210KL-0003', 'Thanh giằng trên thân tủ SHA76210KL', 18.2],
-      [4, '04-29-08-SHA76210KL-0004', 'Nẹp đỡ khay trái/phải SHA76210KL', 10.3],
-    ];
-  } else if (tabKey === 'WELDING') {
-    sampleRows = [
-      [1, '04-29-08-SHA76210KL-0001', 'Thân tủ R.O SHA76210KL', 180.5],
-      [2, '04-29-08-SHA76210KL-0002', 'Cụm khung đỡ hàn SHA76210KL', 95.0],
-      [3, '04-29-08-SHA76222KL-0001', 'Khung thân máy hàn SHA76222KL', 145.0],
-    ];
-  } else if (tabKey === 'PAINTING') {
-    sampleRows = [
-      [1, '04-29-08-SHA76210KL-0001', 'Thân tủ R.O SHA76210KL', 120.0],
-      [2, '04-29-08-SHA76210KL-0002', 'Vỏ ngoài sơn tĩnh điện SHA76210KL', 85.0],
-    ];
-  } else {
-    sampleRows = [
-      [1, '04-29-08-SHA76210KL-0001', 'Thân tủ R.O SHA76210KL', 1.0],
-      [2, '04-29-08-SHA76210KL-0002', 'Bộ linh kiện kèm theo SHA76210KL', 1.15],
-    ];
-  }
+  const sampleRows: any[][] = [
+    [1, '04-29-08-SHA76210KL-0001', 'Thân tủ R.O SHA76210KL', 1.0],
+    [2, '04-29-08-SHA76210KL-0002', 'Bộ linh kiện kèm theo SHA76210KL', 1.15],
+  ];
 
   const ws = XLSX.utils.aoa_to_sheet([headers, ...sampleRows]);
   ws['!cols'] = [
@@ -320,18 +346,55 @@ export function exportNormData(tabKey: NormTabKey, parts: Part[]) {
   }
   const stageName = STAGES.find(s => s.id === tabKey)?.name || tabKey;
   const isCoefficient = (tabKey === 'DCLR' || tabKey === 'GLAZING');
+
+  if (!isCoefficient) {
+    const headers = [
+      'STT',
+      'Tên linh kiện',
+      'Mã linh kiện',
+      'Công đoạn',
+      'Thời gian sx 1 linh kiện (s)',
+      'Máy sử dụng'
+    ];
+    const rows = stageNorms.map((norm, idx) => {
+      const part = findPartInfo(parts, norm.partId);
+      return [
+        idx + 1,
+        norm.partName || part?.name || '',
+        part?.id || norm.partId,
+        norm.operationName || '',
+        norm.secondsPerUnit,
+        norm.machineName || ''
+      ];
+    });
+
+    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
+    ws['!cols'] = [
+      { wch: 8 },
+      { wch: 40 },
+      { wch: 32 },
+      { wch: 24 },
+      { wch: 28 },
+      { wch: 22 },
+    ];
+    styleHeaderAndData(ws, headers.length, rows.length);
+    XLSX.utils.book_append_sheet(wb, ws, `DinhMuc_${tabKey}`);
+    XLSX.writeFile(wb, `DinhMuc_${stageName.replace(/[\/\s()]/g, '_')}_${dateSuffix}.xlsx`);
+    return;
+  }
+
   const headers = [
     'STT',
     'Mã linh kiện',
     'Tên linh kiện',
-    isCoefficient ? 'Hệ số quy đổi' : 'Thời gian (Giây/Đơn vị)'
+    'Hệ số quy đổi'
   ];
   const rows = stageNorms.map((norm, idx) => {
     const part = findPartInfo(parts, norm.partId);
     return [
       idx + 1,
       part?.id || norm.partId,
-      part?.name || '',
+      norm.partName || part?.name || '',
       norm.secondsPerUnit
     ];
   });

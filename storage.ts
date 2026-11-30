@@ -61,6 +61,62 @@ export function setRemoteHydrated(val: boolean = true) {
   isRemoteHydrated = val;
 }
 
+export function normalizeMachineDisplay(name?: string): string {
+  if (!name) return '';
+  return String(name).replace(/\u00A0/g, ' ').trim().replace(/\s+/g, ' ');
+}
+
+export function normalizeMachineKey(name?: string): string {
+  return normalizeMachineDisplay(name).normalize('NFC').toLowerCase();
+}
+
+export function calculateStageStepDuration(
+  steps: ProductivityNorm[],
+  quantityNeeded: number
+): { durationSec: number; machineKeys: string[]; blocks: { machineKey: string; timeSec: number }[] } {
+  const qty = Math.max(0, Number(quantityNeeded) || 0);
+  if (qty <= 0 || !steps || steps.length === 0) {
+    return { durationSec: 0, machineKeys: [], blocks: [] };
+  }
+
+  const ordered = [...steps].sort((a, b) => (a.stepOrder ?? 0) - (b.stepOrder ?? 0));
+  const blocks: { machineKey: string; timeSec: number }[] = [];
+
+  for (const step of ordered) {
+    const sec = Math.max(0, Number(step.secondsPerUnit) || 0);
+    if (sec <= 0) continue;
+    const mKey = normalizeMachineKey(step.machineName);
+    const prev = blocks[blocks.length - 1];
+    if (prev && prev.machineKey === mKey) {
+      prev.timeSec += sec;
+    } else {
+      blocks.push({ machineKey: mKey, timeSec: sec });
+    }
+  }
+
+  if (blocks.length === 0) {
+    return { durationSec: 0, machineKeys: [], blocks: [] };
+  }
+
+  let durationSec = 0;
+  const sumBlocks = blocks.reduce((acc, b) => acc + b.timeSec, 0);
+  if (blocks.length === 1 || qty <= 1) {
+    durationSec = qty * sumBlocks;
+  } else {
+    const maxBlock = Math.max(...blocks.map(b => b.timeSec));
+    durationSec = sumBlocks + (qty - 1) * maxBlock;
+  }
+
+  const machineKeys: string[] = [];
+  blocks.forEach(b => {
+    if (b.machineKey && !machineKeys.includes(b.machineKey)) {
+      machineKeys.push(b.machineKey);
+    }
+  });
+
+  return { durationSec, machineKeys, blocks };
+}
+
 const syncListeners = new Set<(status: { connected: boolean; syncing: boolean; lastSynced: number | null; error: string | null }) => void>();
 
 function notifySyncChange() {
@@ -2003,12 +2059,10 @@ export const storageService = {
     const allNorms = context?.allNorms || this.getGlazingPlanNorms();
     const norms = allNorms.filter(n => n.appliedModel === modelId);
     const shiftConfigs = context?.shiftConfigs || this.getShiftConfigs();
-    const glazingConfig = shiftConfigs.find(c => c.stageId === 'GLAZING');
-    const workerCount = glazingConfig?.workerCount || 2;
 
-    const totalDurationMs = norms.length > 0 
-      ? norms.reduce((sum, n) => sum + (n.norm * quantity * 1000) / workerCount, 0)
-      : (quantity * 300 * 1000) / workerCount; // Default 5 min per unit if no norms
+    const totalDurationMs = norms.length > 0
+      ? norms.reduce((sum, n) => sum + (n.norm * quantity * 1000), 0)
+      : (quantity * 300 * 1000); // Default 5 min per unit if no norms
 
     const runForward = (baseStartTime: number) => {
       const actualStart = this.getNextWorkingTime(baseStartTime, 'GLAZING', shiftConfigs);
@@ -2016,12 +2070,18 @@ export const storageService = {
       return { start: actualStart, end };
     };
 
-    let low = targetCompletion - 60 * 24 * 60 * 60 * 1000;
-    let high = targetCompletion;
-    let best = runForward(low);
+    const nowTs = Date.now();
+    const forwardNow = runForward(nowTs);
+    if (!targetCompletion || targetCompletion <= nowTs || forwardNow.end > targetCompletion) {
+      return { ...forwardNow, isLate: Boolean(targetCompletion && forwardNow.end > targetCompletion) };
+    }
 
-    for (let i = 0; i < 20; i++) {
-      if (high - low < 60000) break;
+    let low = nowTs;
+    let high = targetCompletion;
+    let best = forwardNow;
+
+    for (let i = 0; i < 28; i++) {
+      if (high - low < 15000) break;
       const mid = low + Math.floor((high - low) / 2);
       const res = runForward(mid);
       if (res.end <= targetCompletion) {
@@ -2031,7 +2091,7 @@ export const storageService = {
         high = mid - 1;
       }
     }
-    return best;
+    return { ...best, isLate: false };
   },
 
   calculateGlazingStartTime(modelId: string, quantity: number, targetCompletion: number) {
@@ -4132,228 +4192,200 @@ export const storageService = {
     clearCache(STORAGE_KEYS.SHIFT_CONFIGS);
   },
 
-  getNextWorkingTime(timestamp: number, stageId: StageId, shiftConfigs: ShiftConfig[]): number {
-    const config = shiftConfigs.find(c => c.stageId === stageId);
-    if (!config) return timestamp;
+  getDayWorkingIntervals(baseDayInput: Date, config: ShiftConfig): { start: number; end: number }[] {
+    const baseDay = startOfDay(baseDayInput);
+    if (!config || !config.shifts || config.shifts.length === 0) return [];
+    if (baseDay.getDay() === 0 && !config.workOnSunday) return [];
 
-    const timeToDate = (timeStr: string, baseDate: Date) => {
-      const [h, m] = timeStr.split(':').map(Number);
-      return setSeconds(setMinutes(setHours(baseDate, h), m), 0);
+    const dayStart = baseDay.getTime();
+    const nextDay = addDays(baseDay, 1);
+    const dayEnd = startOfDay(nextDay).getTime();
+    const prevDay = addDays(baseDay, -1);
+
+    const parseTimeOnDate = (timeStr: string, date: Date): number => {
+      const [h, m] = String(timeStr || '00:00').split(':').map(Number);
+      return setSeconds(setMinutes(setHours(date, h || 0), m || 0), 0).getTime();
     };
 
-    let checkTime = new Date(timestamp);
-    for (let day = 0; day < 100; day++) { // Increase day limit
-      const baseDay = startOfDay(checkTime);
-      const workingIntervals: { start: Date, end: Date }[] = [];
-      
-      if (!(baseDay.getDay() === 0 && !config.workOnSunday)) {
-        config.shifts.forEach(shift => {
-          const s = timeToDate(shift.start, baseDay);
-          let e = timeToDate(shift.end, baseDay);
-          if (isBefore(e, s)) e = addDays(e, 1);
-          
-          let intervals = [{ start: s, end: e }];
-          config.breaks.forEach(brk => {
-            const bs = timeToDate(brk.start, baseDay);
-            const be = timeToDate(brk.end, baseDay);
-            const newIntervals: typeof intervals = [];
-            intervals.forEach(inv => {
-              if (isAfter(be, inv.start) && isBefore(bs, inv.end)) {
-                if (isAfter(bs, inv.start)) newIntervals.push({ start: inv.start, end: bs });
-                if (isBefore(be, inv.end)) newIntervals.push({ start: be, end: inv.end });
-              } else {
-                newIntervals.push(inv);
-              }
-            });
-            intervals = newIntervals;
-          });
-          workingIntervals.push(...intervals);
-        });
-        workingIntervals.sort((a, b) => a.start.getTime() - b.start.getTime());
+    const rawIntervals: { start: number; end: number }[] = [];
 
-        for (const inv of workingIntervals) {
-          if (isBefore(checkTime, inv.end)) {
-            if (isBefore(checkTime, inv.start)) return inv.start.getTime();
-            else return checkTime.getTime();
+    // 1. Shifts starting on baseDay (including overnight part clipped to dayEnd)
+    config.shifts.forEach(shift => {
+      if (!shift.start || !shift.end) return;
+      const s = parseTimeOnDate(shift.start, baseDay);
+      let e = parseTimeOnDate(shift.end, baseDay);
+      if (e <= s) e = parseTimeOnDate(shift.end, nextDay);
+      const clippedStart = Math.max(s, dayStart);
+      const clippedEnd = Math.min(e, dayEnd);
+      if (clippedEnd > clippedStart) {
+        rawIntervals.push({ start: clippedStart, end: clippedEnd });
+      }
+    });
+
+    // 2. Overnight tail on baseDay from prevDay shifts (if prevDay is a working day)
+    if (!(prevDay.getDay() === 0 && !config.workOnSunday)) {
+      config.shifts.forEach(shift => {
+        if (!shift.start || !shift.end) return;
+        const sPrev = parseTimeOnDate(shift.start, prevDay);
+        const eSameAsBase = parseTimeOnDate(shift.end, prevDay);
+        if (eSameAsBase <= sPrev) {
+          const tailEnd = parseTimeOnDate(shift.end, baseDay);
+          const clippedEnd = Math.min(tailEnd, dayEnd);
+          if (clippedEnd > dayStart) {
+            rawIntervals.push({ start: dayStart, end: clippedEnd });
           }
         }
+      });
+    }
+
+    if (rawIntervals.length === 0) return [];
+
+    // 3. Collect breaks intersecting [dayStart, dayEnd)
+    const breakIntervals: { start: number; end: number }[] = [];
+    (config.breaks || []).forEach(brk => {
+      if (!brk.start || !brk.end) return;
+      const bs = parseTimeOnDate(brk.start, baseDay);
+      let be = parseTimeOnDate(brk.end, baseDay);
+      if (be <= bs) be = parseTimeOnDate(brk.end, nextDay);
+      const cs = Math.max(bs, dayStart);
+      const ce = Math.min(be, dayEnd);
+      if (ce > cs) breakIntervals.push({ start: cs, end: ce });
+
+      // Overnight break tail from prevDay
+      const bsPrev = parseTimeOnDate(brk.start, prevDay);
+      const bePrev = parseTimeOnDate(brk.end, prevDay);
+      if (bePrev <= bsPrev) {
+        const tailEnd = Math.min(parseTimeOnDate(brk.end, baseDay), dayEnd);
+        if (tailEnd > dayStart) breakIntervals.push({ start: dayStart, end: tailEnd });
       }
-      checkTime = startOfDay(addDays(baseDay, 1));
+    });
+
+    // 4. Subtract breaks from raw shift intervals
+    let remaining = rawIntervals;
+    breakIntervals.forEach(brk => {
+      const nextList: { start: number; end: number }[] = [];
+      remaining.forEach(inv => {
+        if (brk.end > inv.start && brk.start < inv.end) {
+          if (brk.start > inv.start) nextList.push({ start: inv.start, end: brk.start });
+          if (brk.end < inv.end) nextList.push({ start: brk.end, end: inv.end });
+        } else {
+          nextList.push(inv);
+        }
+      });
+      remaining = nextList;
+    });
+
+    if (remaining.length === 0) return [];
+
+    // 5. Sort and merge adjacent/overlapping intervals
+    remaining.sort((a, b) => a.start - b.start);
+    const merged: { start: number; end: number }[] = [remaining[0]];
+    for (let i = 1; i < remaining.length; i++) {
+      const last = merged[merged.length - 1];
+      const cur = remaining[i];
+      if (cur.start <= last.end) {
+        last.end = Math.max(last.end, cur.end);
+      } else {
+        merged.push({ ...cur });
+      }
+    }
+    return merged;
+  },
+
+  getNextWorkingTime(timestamp: number, stageId: StageId, shiftConfigs: ShiftConfig[]): number {
+    const config = shiftConfigs.find(c => c.stageId === stageId);
+    if (!config || !config.shifts || config.shifts.length === 0) return timestamp;
+
+    let currentDay = startOfDay(new Date(timestamp));
+    let cursor = timestamp;
+
+    for (let day = 0; day < 365; day++) {
+      const workingIntervals = this.getDayWorkingIntervals(currentDay, config);
+      for (const inv of workingIntervals) {
+        if (cursor < inv.end) {
+          return cursor < inv.start ? inv.start : cursor;
+        }
+      }
+      currentDay = addDays(currentDay, 1);
+      cursor = currentDay.getTime();
     }
     return timestamp;
   },
 
   getPreviousWorkingTime(timestamp: number, stageId: StageId, shiftConfigs: ShiftConfig[]): number {
     const config = shiftConfigs.find(c => c.stageId === stageId);
-    if (!config) return timestamp;
+    if (!config || !config.shifts || config.shifts.length === 0) return timestamp;
 
-    const timeToDate = (timeStr: string, baseDate: Date) => {
-      const [h, m] = timeStr.split(':').map(Number);
-      return setSeconds(setMinutes(setHours(baseDate, h), m), 0);
-    };
+    let currentDay = startOfDay(new Date(timestamp));
+    let cursor = timestamp;
 
-    let checkTime = new Date(timestamp);
-    for (let day = 0; day < 100; day++) { // Increase day limit
-      const baseDay = startOfDay(checkTime);
-      const workingIntervals: { start: Date, end: Date }[] = [];
-      
-      if (!(baseDay.getDay() === 0 && !config.workOnSunday)) {
-        config.shifts.forEach(shift => {
-          const s = timeToDate(shift.start, baseDay);
-          let e = timeToDate(shift.end, baseDay);
-          if (isBefore(e, s)) e = addDays(e, 1);
-          
-          let intervals = [{ start: s, end: e }];
-          config.breaks.forEach(brk => {
-            const bs = timeToDate(brk.start, baseDay);
-            const be = timeToDate(brk.end, baseDay);
-            const newIntervals: typeof intervals = [];
-            intervals.forEach(inv => {
-              if (isAfter(be, inv.start) && isBefore(bs, inv.end)) {
-                if (isAfter(bs, inv.start)) newIntervals.push({ start: inv.start, end: bs });
-                if (isBefore(be, inv.end)) newIntervals.push({ start: be, end: inv.end });
-              } else {
-                newIntervals.push(inv);
-              }
-            });
-            intervals = newIntervals;
-          });
-          workingIntervals.push(...intervals);
-        });
-        // Sort intervals descending to easily find previous time
-        workingIntervals.sort((a, b) => b.start.getTime() - a.start.getTime());
-
-        for (const inv of workingIntervals) {
-          if (isAfter(checkTime, inv.start)) {
-            if (isAfter(checkTime, inv.end)) return inv.end.getTime();
-            else return checkTime.getTime();
-          }
+    for (let day = 0; day < 365; day++) {
+      const workingIntervals = this.getDayWorkingIntervals(currentDay, config);
+      for (let i = workingIntervals.length - 1; i >= 0; i--) {
+        const inv = workingIntervals[i];
+        if (cursor > inv.start) {
+          return cursor > inv.end ? inv.end : cursor;
         }
       }
-      checkTime = new Date(baseDay.getTime() - 1); // 23:59:59.999 of previous day
+      cursor = currentDay.getTime();
+      currentDay = addDays(currentDay, -1);
     }
     return timestamp;
   },
 
   calculateStartTime(endTime: number, durationMs: number, stageId: StageId, shiftConfigs: ShiftConfig[]): number {
     if (durationMs <= 0) return endTime;
-    let remaining = durationMs;
-    let currentTime = this.getPreviousWorkingTime(endTime, stageId, shiftConfigs);
     const config = shiftConfigs.find(c => c.stageId === stageId);
-    if (!config) return endTime - durationMs;
+    if (!config || !config.shifts || config.shifts.length === 0) return endTime - durationMs;
 
-    const timeToDate = (timeStr: string, baseDate: Date) => {
-      const [h, m] = timeStr.split(':').map(Number);
-      return setSeconds(setMinutes(setHours(baseDate, h), m), 0);
-    };
+    let remaining = durationMs;
+    let cursor = this.getPreviousWorkingTime(endTime, stageId, shiftConfigs);
+    let currentDay = startOfDay(new Date(cursor));
 
-    while (remaining > 0) {
-      const baseDay = startOfDay(new Date(currentTime));
-      const workingIntervals: { start: Date, end: Date }[] = [];
-      
-      if (!(baseDay.getDay() === 0 && !config.workOnSunday)) {
-        config.shifts.forEach(shift => {
-          const s = timeToDate(shift.start, baseDay);
-          let e = timeToDate(shift.end, baseDay);
-          if (isBefore(e, s)) e = addDays(e, 1);
-          let intervals = [{ start: s, end: e }];
-          config.breaks.forEach(brk => {
-            const bs = timeToDate(brk.start, baseDay);
-            const be = timeToDate(brk.end, baseDay);
-            const newIntervals: typeof intervals = [];
-            intervals.forEach(inv => {
-              if (isAfter(be, inv.start) && isBefore(bs, inv.end)) {
-                if (isAfter(bs, inv.start)) newIntervals.push({ start: inv.start, end: bs });
-                if (isBefore(be, inv.end)) newIntervals.push({ start: be, end: inv.end });
-              } else {
-                newIntervals.push(inv);
-              }
-            });
-            intervals = newIntervals;
-          });
-          workingIntervals.push(...intervals);
-        });
-        // Sort descending for backward search
-        workingIntervals.sort((a, b) => b.end.getTime() - a.end.getTime());
-      }
-
-      let moved = false;
-      for (const inv of workingIntervals) {
-        if (isAfter(currentTime, inv.start)) {
-          const endInInv = isBefore(currentTime, inv.end) ? currentTime : inv.end.getTime();
-          const available = endInInv - inv.start.getTime();
-          const consume = Math.min(remaining, available);
-          remaining -= consume;
-          currentTime = endInInv - consume;
-          if (remaining <= 0) return currentTime;
-          moved = true;
+    for (let day = 0; day < 365 && remaining > 0; day++) {
+      const workingIntervals = this.getDayWorkingIntervals(currentDay, config);
+      for (let i = workingIntervals.length - 1; i >= 0; i--) {
+        const inv = workingIntervals[i];
+        if (cursor <= inv.start) continue;
+        const endInInv = Math.min(cursor, inv.end);
+        const available = endInInv - inv.start;
+        if (available >= remaining) {
+          return endInInv - remaining;
         }
+        remaining -= available;
+        cursor = inv.start;
       }
-      if (!moved || remaining > 0) {
-        currentTime = this.getPreviousWorkingTime(currentTime, stageId, shiftConfigs);
-      }
+      cursor = currentDay.getTime();
+      currentDay = addDays(currentDay, -1);
     }
-    return currentTime;
+    return cursor - remaining;
   },
 
   calculateEndTime(startTime: number, durationMs: number, stageId: StageId, shiftConfigs: ShiftConfig[]): number {
     if (durationMs <= 0) return startTime;
-    let remaining = durationMs;
-    let currentTime = this.getNextWorkingTime(startTime, stageId, shiftConfigs);
     const config = shiftConfigs.find(c => c.stageId === stageId);
-    if (!config) return startTime + durationMs;
+    if (!config || !config.shifts || config.shifts.length === 0) return startTime + durationMs;
 
-    const timeToDate = (timeStr: string, baseDate: Date) => {
-      const [h, m] = timeStr.split(':').map(Number);
-      return setSeconds(setMinutes(setHours(baseDate, h), m), 0);
-    };
+    let remaining = durationMs;
+    let cursor = this.getNextWorkingTime(startTime, stageId, shiftConfigs);
+    let currentDay = startOfDay(new Date(cursor));
 
-    while (remaining > 0) {
-      const baseDay = startOfDay(new Date(currentTime));
-      const workingIntervals: { start: Date, end: Date }[] = [];
-      
-      if (!(baseDay.getDay() === 0 && !config.workOnSunday)) {
-        config.shifts.forEach(shift => {
-          const s = timeToDate(shift.start, baseDay);
-          let e = timeToDate(shift.end, baseDay);
-          if (isBefore(e, s)) e = addDays(e, 1);
-          let intervals = [{ start: s, end: e }];
-          config.breaks.forEach(brk => {
-            const bs = timeToDate(brk.start, baseDay);
-            const be = timeToDate(brk.end, baseDay);
-            const newIntervals: typeof intervals = [];
-            intervals.forEach(inv => {
-              if (isAfter(be, inv.start) && isBefore(bs, inv.end)) {
-                if (isAfter(bs, inv.start)) newIntervals.push({ start: inv.start, end: bs });
-                if (isBefore(be, inv.end)) newIntervals.push({ start: be, end: inv.end });
-              } else {
-                newIntervals.push(inv);
-              }
-            });
-            intervals = newIntervals;
-          });
-          workingIntervals.push(...intervals);
-        });
-        workingIntervals.sort((a, b) => a.start.getTime() - b.start.getTime());
-      }
-
-      let moved = false;
+    for (let day = 0; day < 365 && remaining > 0; day++) {
+      const workingIntervals = this.getDayWorkingIntervals(currentDay, config);
       for (const inv of workingIntervals) {
-        if (isBefore(currentTime, inv.end)) {
-          const startInInv = isAfter(currentTime, inv.start) ? currentTime : inv.start.getTime();
-          const available = inv.end.getTime() - startInInv;
-          const consume = Math.min(remaining, available);
-          remaining -= consume;
-          currentTime = startInInv + consume;
-          if (remaining <= 0) return currentTime;
-          moved = true;
+        if (cursor >= inv.end) continue;
+        const startInInv = Math.max(cursor, inv.start);
+        const available = inv.end - startInInv;
+        if (available >= remaining) {
+          return startInInv + remaining;
         }
+        remaining -= available;
+        cursor = inv.end;
       }
-      if (!moved || remaining > 0) {
-        currentTime = this.getNextWorkingTime(currentTime, stageId, shiftConfigs);
-      }
+      currentDay = addDays(currentDay, 1);
+      cursor = currentDay.getTime();
     }
-    return currentTime;
+    return cursor + remaining;
   },
 
   forceCompleteMasterPO(masterPoId: string) {
@@ -4525,9 +4557,21 @@ export const storageService = {
     return newMasterPOs;
   },
 
+  previewMasterPOSchedule(modelId: string, quantity: number, targetCompletionTime?: number, customLeadTime?: number): {
+    plannedStartTime: number;
+    expectedCompletionTime: number;
+    isLate: boolean;
+  } {
+    const { masterPo, isLate } = this.calculateMasterPOSchedule(modelId, quantity, targetCompletionTime, customLeadTime, "PO");
+    return {
+      plannedStartTime: masterPo.plannedStartTime || Date.now(),
+      expectedCompletionTime: masterPo.expectedCompletionTime || Date.now(),
+      isLate: Boolean(isLate),
+    };
+  },
+
   previewMasterPOStart(modelId: string, quantity: number, targetCompletionTime?: number, customLeadTime?: number): number {
-    const { masterPo } = this.calculateMasterPOSchedule(modelId, quantity, targetCompletionTime, customLeadTime, "PO");
-    return masterPo.plannedStartTime || Date.now();
+    return this.previewMasterPOSchedule(modelId, quantity, targetCompletionTime, customLeadTime).plannedStartTime;
   },
 
   calculateMasterPOSchedule(
@@ -4595,33 +4639,41 @@ export const storageService = {
         .replace(/[^a-z0-9]/g, '');
     };
 
-    const findNormByPart = (partId: string, stageId: StageId): ProductivityNorm | undefined => {
+    const findNormStepsByPart = (partId: string, stageId: StageId): ProductivityNorm[] => {
+      const sortSteps = (list: ProductivityNorm[]) =>
+        [...list].sort((a, b) => (a.stepOrder ?? 0) - (b.stepOrder ?? 0));
+
       // 1. Khớp chính xác partId
-      let match = norms.find(n => n.stageId === stageId && n.partId === partId);
-      if (match) return match;
+      let matches = norms.filter(n => n.stageId === stageId && n.partId === partId);
+      if (matches.length > 0) return sortSteps(matches);
 
       // 2. Khớp không phân biệt hoa thường
       const upperId = partId.trim().toUpperCase();
-      match = norms.find(n => n.stageId === stageId && n.partId.trim().toUpperCase() === upperId);
-      if (match) return match;
+      matches = norms.filter(n => n.stageId === stageId && n.partId.trim().toUpperCase() === upperId);
+      if (matches.length > 0) return sortSteps(matches);
 
       // 3. Khớp theo Tên linh kiện (nếu partId trong định mức lưu là tên linh kiện hoặc ngược lại)
       const partObj = findPart(partId);
       const partName = partObj?.name;
       if (partName) {
-        match = norms.find(n => n.stageId === stageId && (
-          n.partId.trim().toLowerCase() === partName.trim().toLowerCase() ||
-          normalizeKey(n.partId) === normalizeKey(partName)
+        const lowerPartName = partName.trim().toLowerCase();
+        const cleanPartName = normalizeKey(partName);
+        matches = norms.filter(n => n.stageId === stageId && (
+          n.partId.trim().toLowerCase() === lowerPartName ||
+          normalizeKey(n.partId) === cleanPartName ||
+          (n.partName && normalizeKey(n.partName) === cleanPartName)
         ));
-        if (match) return match;
+        if (matches.length > 0) return sortSteps(matches);
       }
 
       // 4. Khớp theo normalizeKey của partId
       const cleanId = normalizeKey(partId);
-      match = norms.find(n => n.stageId === stageId && normalizeKey(n.partId) === cleanId);
-      if (match) return match;
+      matches = norms.filter(n => n.stageId === stageId && normalizeKey(n.partId) === cleanId);
+      return sortSteps(matches);
+    };
 
-      return undefined;
+    const findNormByPart = (partId: string, stageId: StageId): ProductivityNorm | undefined => {
+      return findNormStepsByPart(partId, stageId)[0];
     };
 
     const modelBom = context?.modelBom || this.getModelBOM();
@@ -4800,7 +4852,9 @@ export const storageService = {
 
     const runForwardPass = (globalStart: number) => {
       const outChildPOs: ProductionOrder[] = [];
-      const partStageFinishTime = new Map<string, Map<StageId, number>>(); 
+      const partStageFinishTime = new Map<string, Map<StageId, number>>();
+      const machineFreeTime = new Map<string, number>();
+
       const recordFinish = (po: ProductionOrder, time: number) => {
         let stages = partStageFinishTime.get(po.partId);
         if (!stages) {
@@ -4813,15 +4867,30 @@ export const storageService = {
         return partStageFinishTime.get(partId)?.get(stageId) || globalStart;
       };
 
-      // 1. LASER
-      let fFreeLaser = globalStart;
-      const laserConfig = shiftConfigs.find(c => c.stageId === 'LASER');
-      
+      const scheduleOnMachines = (
+        readyTime: number,
+        durationMs: number,
+        stageId: StageId,
+        machineKeys: string[]
+      ): { start: number; end: number } => {
+        const keys = machineKeys.length > 0 ? machineKeys : ['__default__'];
+        const machineReady = Math.max(
+          ...keys.map(k => machineFreeTime.get(`${stageId}::${k}`) ?? globalStart)
+        );
+        const start = this.getNextWorkingTime(Math.max(readyTime, machineReady), stageId, shiftConfigs);
+        const end = durationMs > 0
+          ? this.calculateEndTime(start, durationMs, stageId, shiftConfigs)
+          : start;
+        keys.forEach(k => machineFreeTime.set(`${stageId}::${k}`, end));
+        return { start, end };
+      };
+
+      // 1. LASER (theo tấm Nesting hoặc theo thời gian từng linh kiện, không chia cho số người/ngoại lệ)
       if (laserNesting.length > 0) {
         const nestedGroupMap = new Map<string, ProductionOrder[]>();
         const individualLaserPOs: ProductionOrder[] = [];
         laserPOs.forEach(po => {
-          const p = {...po};
+          const p = { ...po };
           const nest = findLaserNestingItem(po.partId);
           if (nest) {
             const group = nestedGroupMap.get(nest.nestingId) || [];
@@ -4832,112 +4901,94 @@ export const storageService = {
           }
         });
         individualLaserPOs.forEach(p => {
-          const start = this.getNextWorkingTime(fFreeLaser, 'LASER', shiftConfigs);
+          const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
+          const steps = findNormStepsByPart(p.partId, 'LASER');
+          let durationMs = 0;
+          let machineKeys: string[] = ['__laser__'];
+          if (steps.length > 0) {
+            const calc = calculateStageStepDuration(steps, qtyNeeded);
+            durationMs = calc.durationSec * 1000;
+            if (calc.machineKeys.length > 0) machineKeys = calc.machineKeys;
+          } else {
+            const secsPerUnit = getIndividualLaserSecs(p.partId);
+            durationMs = qtyNeeded * secsPerUnit * 1000;
+          }
+          const { start, end } = scheduleOnMachines(globalStart, durationMs, 'LASER', machineKeys);
           p.plannedStartTime = start;
-          const secsPerUnit = getIndividualLaserSecs(p.partId);
-          
-          const partName = partsList.find(pl => pl.id === p.partId)?.name;
-          const override = laserConfig?.workerOverrides?.find(o => o.modelId === p.partId || o.modelId === partName || o.modelId === modelId);
-          const currentLaserWorkers = override ? override.workerCount : (laserConfig?.workerCount || 1);
-
-          const duration = (p.targetQuantity * secsPerUnit * 1000) / currentLaserWorkers;
-          const end = this.calculateEndTime(start, duration, 'LASER', shiftConfigs);
           p.expectedCompletionTime = end;
-          fFreeLaser = end;
           recordFinish(p, end);
           outChildPOs.push(p);
         });
         nestedGroupMap.forEach((groupPOs, nestingId) => {
           let maxPlates = 0;
           let secondsPerSheet = 0;
-          
-          let groupMaxWorkers = laserConfig?.workerCount || 1;
-          const batchModelOverride = laserConfig?.workerOverrides?.find(o => o.modelId === modelId);
-          if (batchModelOverride) groupMaxWorkers = batchModelOverride.workerCount;
 
           groupPOs.forEach(p => {
+            const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
             const nest = findLaserNestingItem(p.partId, nestingId);
             if (nest && nest.qtyPerSheet > 0) {
-              const plates = Math.ceil(p.targetQuantity / nest.qtyPerSheet);
+              const plates = Math.ceil(qtyNeeded / nest.qtyPerSheet);
               if (plates > maxPlates) maxPlates = plates;
               if (nest.secondsPerSheet) secondsPerSheet = nest.secondsPerSheet;
             }
-
-            const partName = partsList.find(pl => pl.id === p.partId)?.name;
-            const pOverride = laserConfig?.workerOverrides?.find(o => o.modelId === p.partId || o.modelId === partName);
-            if (pOverride && pOverride.workerCount > groupMaxWorkers) {
-              groupMaxWorkers = pOverride.workerCount;
-            }
           });
-          
+
           if (secondsPerSheet === 0) secondsPerSheet = 120;
           if (maxPlates === 0) {
-            const totalQty = groupPOs.reduce((acc, item) => acc + item.targetQuantity, 0);
+            const totalQty = groupPOs.reduce((acc, item) => acc + Math.max(0, item.targetQuantity - (item.producedQuantity || 0)), 0);
             maxPlates = Math.ceil(totalQty / 10) || 1;
           }
 
           const totalDur = maxPlates * secondsPerSheet * 1000;
-          const adjustedDur = totalDur / groupMaxWorkers;
-          const start = this.getNextWorkingTime(fFreeLaser, 'LASER', shiftConfigs);
-          const end = this.calculateEndTime(start, adjustedDur, 'LASER', shiftConfigs);
+          const { start, end } = scheduleOnMachines(globalStart, totalDur, 'LASER', ['__laser__']);
           groupPOs.forEach(p => {
             p.plannedStartTime = start;
             p.expectedCompletionTime = end;
             recordFinish(p, end);
             outChildPOs.push(p);
           });
-          fFreeLaser = end;
         });
       } else {
         laserPOs.forEach(po => {
-          const p = {...po};
-          const start = this.getNextWorkingTime(fFreeLaser, 'LASER', shiftConfigs);
+          const p = { ...po };
+          const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
+          const steps = findNormStepsByPart(p.partId, 'LASER');
+          let durationMs = 0;
+          let machineKeys: string[] = ['__laser__'];
+          if (steps.length > 0) {
+            const calc = calculateStageStepDuration(steps, qtyNeeded);
+            durationMs = calc.durationSec * 1000;
+            if (calc.machineKeys.length > 0) machineKeys = calc.machineKeys;
+          } else {
+            const secsPerUnit = getIndividualLaserSecs(p.partId);
+            durationMs = qtyNeeded * secsPerUnit * 1000;
+          }
+          const { start, end } = scheduleOnMachines(globalStart, durationMs, 'LASER', machineKeys);
           p.plannedStartTime = start;
-          const secsPerUnit = getIndividualLaserSecs(p.partId);
-
-          const partName = partsList.find(pl => pl.id === p.partId)?.name;
-          const override = laserConfig?.workerOverrides?.find(o => o.modelId === p.partId || o.modelId === partName || o.modelId === modelId);
-          const currentLaserWorkers = override ? override.workerCount : (laserConfig?.workerCount || 1);
-
-          const duration = (p.targetQuantity * secsPerUnit * 1000) / currentLaserWorkers;
-          const end = this.calculateEndTime(start, duration, 'LASER', shiftConfigs);
           p.expectedCompletionTime = end;
-          fFreeLaser = end;
           recordFinish(p, end);
           outChildPOs.push(p);
         });
       }
 
-      // 2. BENDING
-      let fFreeBending = globalStart;
-      const bendConfig = shiftConfigs.find(c => c.stageId === 'BENDING');
+      // 2. BENDING (Chấn/Dập - tính theo bước & máy, xếp hàng chờ theo từng máy)
       bendingPOs.forEach(po => {
-        const p = {...po};
-        const partName = partsList.find(pl => pl.id === p.partId)?.name;
-        const override = bendConfig?.workerOverrides?.find(o => o.modelId === p.partId || o.modelId === partName || o.modelId === modelId);
-        const bendWorkers = override ? override.workerCount : (bendConfig?.workerCount || 1);
-
+        const p = { ...po };
+        const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
         const laserEnd = getFinishTime(p.partId, 'LASER');
-        const start = this.getNextWorkingTime(Math.max(fFreeBending, laserEnd), 'BENDING', shiftConfigs);
+        const steps = findNormStepsByPart(p.partId, 'BENDING');
+        const { durationSec, machineKeys } = calculateStageStepDuration(steps, qtyNeeded);
+        const { start, end } = scheduleOnMachines(laserEnd, durationSec * 1000, 'BENDING', machineKeys);
         p.plannedStartTime = start;
-        const norm = findNormByPart(p.partId, 'BENDING');
-        const duration = norm ? (p.targetQuantity * norm.secondsPerUnit * 1000) / bendWorkers : 0;
-        const end = this.calculateEndTime(start, duration, 'BENDING', shiftConfigs);
         p.expectedCompletionTime = end;
-        fFreeBending = end;
         recordFinish(p, end);
         outChildPOs.push(p);
       });
 
-      // 3. WELDING
-      let fFreeWelding = globalStart;
-      const weldConfig = shiftConfigs.find(c => c.stageId === 'WELDING');
+      // 3. WELDING (Hàn - tính theo bước & máy, xếp hàng chờ theo từng máy)
       weldingPOs.forEach(po => {
-        const p = {...po};
-        const partName = partsList.find(pl => pl.id === p.partId)?.name;
-        const override = weldConfig?.workerOverrides?.find(o => o.modelId === p.partId || o.modelId === partName || o.modelId === modelId);
-        const weldWorkers = override ? override.workerCount : (weldConfig?.workerCount || 1);
-
+        const p = { ...po };
+        const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
         const children = level1Children.get(p.partId) || [];
         const componentsReadyTime = children.length === 0 ? globalStart : Math.max(...children.map(cid => {
           const wEnd = partStageFinishTime.get(cid)?.get('WELDING');
@@ -4946,51 +4997,42 @@ export const storageService = {
           if (bEnd !== undefined) return bEnd;
           return getFinishTime(cid, 'LASER');
         }));
-        
-        let myBendingEnd = partStageFinishTime.get(p.partId)?.get('BENDING');
-        let myLaserEnd = partStageFinishTime.get(p.partId)?.get('LASER');
-        let myReadyTime = myBendingEnd !== undefined ? myBendingEnd : (myLaserEnd !== undefined ? myLaserEnd : globalStart);
-        
-        const start = this.getNextWorkingTime(Math.max(fFreeWelding, componentsReadyTime, myReadyTime), 'WELDING', shiftConfigs);
+
+        const myBendingEnd = partStageFinishTime.get(p.partId)?.get('BENDING');
+        const myLaserEnd = partStageFinishTime.get(p.partId)?.get('LASER');
+        const myReadyTime = myBendingEnd !== undefined ? myBendingEnd : (myLaserEnd !== undefined ? myLaserEnd : globalStart);
+
+        const steps = findNormStepsByPart(p.partId, 'WELDING');
+        const { durationSec, machineKeys } = calculateStageStepDuration(steps, qtyNeeded);
+        const { start, end } = scheduleOnMachines(Math.max(componentsReadyTime, myReadyTime), durationSec * 1000, 'WELDING', machineKeys);
         p.plannedStartTime = start;
-        const norm = findNormByPart(p.partId, 'WELDING');
-        const duration = norm ? (p.targetQuantity * norm.secondsPerUnit * 1000) / weldWorkers : 0;
-        const end = this.calculateEndTime(start, duration, 'WELDING', shiftConfigs);
         p.expectedCompletionTime = end;
-        fFreeWelding = end;
         recordFinish(p, end);
         outChildPOs.push(p);
       });
 
-      // 4. PAINTING
-      let fFreePainting = globalStart;
-      const paintConfig = shiftConfigs.find(c => c.stageId === 'PAINTING');
+      // 4. PAINTING (Sơn - tính theo bước & máy, xếp hàng chờ theo từng máy)
       paintingPOs.forEach(po => {
-        const p = {...po};
-        const partName = partsList.find(pl => pl.id === p.partId)?.name;
-        const override = paintConfig?.workerOverrides?.find(o => o.modelId === p.partId || o.modelId === partName || o.modelId === modelId);
-        const paintWorkers = override ? override.workerCount : (paintConfig?.workerCount || 1);
+        const p = { ...po };
+        const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
+        const weldEnd = partStageFinishTime.get(p.partId)?.get('WELDING');
+        const bendEnd = partStageFinishTime.get(p.partId)?.get('BENDING');
+        const laserEnd = partStageFinishTime.get(p.partId)?.get('LASER');
+        const readyTime = weldEnd !== undefined ? weldEnd : (bendEnd !== undefined ? bendEnd : (laserEnd !== undefined ? laserEnd : globalStart));
 
-        let weldEnd = partStageFinishTime.get(p.partId)?.get('WELDING');
-        let bendEnd = partStageFinishTime.get(p.partId)?.get('BENDING');
-        let laserEnd = partStageFinishTime.get(p.partId)?.get('LASER');
-        let readyTime = weldEnd !== undefined ? weldEnd : (bendEnd !== undefined ? bendEnd : (laserEnd !== undefined ? laserEnd : globalStart));
-
-        const start = this.getNextWorkingTime(Math.max(fFreePainting, readyTime), 'PAINTING', shiftConfigs);
+        const steps = findNormStepsByPart(p.partId, 'PAINTING');
+        const { durationSec, machineKeys } = calculateStageStepDuration(steps, qtyNeeded);
+        const { start, end } = scheduleOnMachines(readyTime, durationSec * 1000, 'PAINTING', machineKeys);
         p.plannedStartTime = start;
-        const norm = findNormByPart(p.partId, 'PAINTING');
-        const duration = norm ? (p.targetQuantity * norm.secondsPerUnit * 1000) / paintWorkers : 0;
-        const end = this.calculateEndTime(start, duration, 'PAINTING', shiftConfigs);
         p.expectedCompletionTime = end;
-        fFreePainting = end;
         recordFinish(p, end);
         outChildPOs.push(p);
       });
 
-      const maxEnd = outChildPOs.length > 0 
+      const maxEnd = outChildPOs.length > 0
         ? Math.max(...outChildPOs.filter(p => p.expectedCompletionTime).map(p => p.expectedCompletionTime!))
         : globalStart;
-        
+
       const actualMinStart = outChildPOs.length > 0
         ? Math.min(...outChildPOs.filter(p => p.plannedStartTime).map(p => p.plannedStartTime!))
         : globalStart;
@@ -4998,38 +5040,32 @@ export const storageService = {
       return { outChildPOs, maxEnd, minStart: actualMinStart };
     };
 
-    // Backward scheduling logic: find the latest globalStart that meets the target date
-    // while respecting the machine queuing (maxExisting...End)
-    let low = targetCompletionTime ? targetCompletionTime - 60 * 24 * 60 * 60 * 1000 : timestamp;
-    let high = targetCompletionTime ? targetCompletionTime : timestamp;
-    let bestChildPOs: ProductionOrder[] = [];
-    let bestStart = low;
-    let bestEnd = low;
+    // Backward scheduling constrained >= timestamp (never schedule into the past!)
+    const forwardNow = runForwardPass(timestamp);
+    let bestChildPOs: ProductionOrder[] = forwardNow.outChildPOs;
+    let bestStart = forwardNow.minStart;
+    let bestEnd = forwardNow.maxEnd;
 
-    if (targetCompletionTime) {
-        // Binary search for the latest start time that finishes by the deadline
-        for (let i = 0; i < 20; i++) {
-            if (high - low < 60000) break;
-            const mid = low + Math.floor((high - low) / 2);
-            const { outChildPOs, maxEnd, minStart } = runForwardPass(mid);
-            if (maxEnd <= targetCompletionTime) {
-                bestChildPOs = outChildPOs;
-                bestStart = minStart;
-                bestEnd = maxEnd;
-                low = mid + 1; // Try starting later
-            } else {
-                high = mid - 1; // Too late, must start earlier
-            }
+    if (targetCompletionTime && targetCompletionTime > timestamp && forwardNow.maxEnd <= targetCompletionTime) {
+      let low = timestamp;
+      let high = targetCompletionTime;
+
+      for (let i = 0; i < 28; i++) {
+        if (high - low < 15000) break;
+        const mid = low + Math.floor((high - low) / 2);
+        const { outChildPOs, maxEnd, minStart } = runForwardPass(mid);
+        if (maxEnd <= targetCompletionTime) {
+          bestChildPOs = outChildPOs;
+          bestStart = minStart;
+          bestEnd = maxEnd;
+          low = mid + 1;
+        } else {
+          high = mid - 1;
         }
+      }
     }
 
-    // Fallback or if no target date: Use Forward Scheduling starting from now (queuing)
-    if (bestChildPOs.length === 0) {
-        const { outChildPOs, maxEnd, minStart } = runForwardPass(timestamp);
-        bestChildPOs = outChildPOs;
-        bestStart = minStart;
-        bestEnd = maxEnd;
-    }
+    const isLate = Boolean(targetCompletionTime && bestEnd > targetCompletionTime);
 
     const masterPo: ProductionOrder = {
       id: masterPoId,
@@ -5047,7 +5083,7 @@ export const storageService = {
       note: customNote || (isOddPO ? `PO Dư Lẻ (${selectedLaserPartIds!.length} LK Cắt Laser)` : (isRMAOrder ? 'Kế hoạch RMA' : undefined)),
       excelRequiredDate: excelRequiredDate
     };
-    return { masterPo, allChildPOs: bestChildPOs };
+    return { masterPo, allChildPOs: bestChildPOs, isLate, targetCompletionTime };
   },
 
   getModelLaserComponents(modelId: string, quantity: number = 1) {
@@ -5972,8 +6008,8 @@ export const storageService = {
                 localStorage.setItem(key, JSON.stringify(Array.from(map.values())));
               } else if (key === STORAGE_KEYS.NORMS) {
                 const map = new Map<string, any>();
-                existingVal.forEach(item => item && map.set(`${item.stageId}_${item.partId}`, item));
-                incomingParsed.forEach(item => item && map.set(`${item.stageId}_${item.partId}`, item));
+                existingVal.forEach(item => item && map.set(`${item.stageId}_${item.partId}_${item.stepOrder || 1}_${item.operationName || ''}_${item.machineName || ''}`, item));
+                incomingParsed.forEach(item => item && map.set(`${item.stageId}_${item.partId}_${item.stepOrder || 1}_${item.operationName || ''}_${item.machineName || ''}`, item));
                 localStorage.setItem(key, JSON.stringify(Array.from(map.values())));
               } else {
                 const combined = [...existingVal, ...incomingParsed];

@@ -103,7 +103,11 @@ export interface ProductionOrder {
 
 export interface ProductivityNorm {
   partId: string;
+  partName?: string;
   stageId: StageId;
+  stepOrder?: number;
+  operationName?: string;
+  machineName?: string;
   secondsPerUnit: number; // Time in seconds to process 1 unit
 }
 
@@ -128,7 +132,7 @@ export interface WorkerOverride {
 
 export interface ShiftConfig {
   stageId: StageId;
-  workerCount: number; // Number of people or parallel resources
+  workerCount?: number; // Legacy field kept optional for compatibility; not used for scheduling
   workerOverrides?: WorkerOverride[];
   workOnSunday?: boolean; // Toggles working on Sunday
   shifts: {
