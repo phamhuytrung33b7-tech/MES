@@ -4052,10 +4052,15 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                         </tr>
                       );
                     })()}
-                    {isExpanded && subOrders.sort((a, b) => {
+                    {isExpanded && [...subOrders].sort((a, b) => {
                       const orderA = STAGES.findIndex(s => s.id === a.stageId);
                       const orderB = STAGES.findIndex(s => s.id === b.stageId);
-                      return orderB - orderA; // order from latest stage (Painting) down to earliest (Mechanics like Laser)
+                      if (orderB !== orderA) return orderB - orderA; // order from latest stage (Painting) down to earliest (Laser)
+                      const startDiff = (a.plannedStartTime || 0) - (b.plannedStartTime || 0);
+                      if (startDiff !== 0) return startDiff;
+                      const endDiff = (a.expectedCompletionTime || 0) - (b.expectedCompletionTime || 0);
+                      if (endDiff !== 0) return endDiff;
+                      return a.id.localeCompare(b.id);
                     }).map((sub, subIdx) => {
                       const progress = sub.status === 'COMPLETED' ? 100 : (sub.producedQuantity / sub.targetQuantity) * 100;
                       const isSubSelected = selectedSubPoIds.has(sub.id);

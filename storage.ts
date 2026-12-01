@@ -5267,7 +5267,7 @@ export const storageService = {
       idPrefix = "PO-RMA";
     }
     const pos = existingIdSet ? [] : this.getProductionOrders(); // Still needed for unique ID check if no existingIdSet provided
-    const timestamp = Date.now();
+    const timestamp = Math.floor(Date.now() / 1000) * 1000;
     const shiftConfigs = context?.shiftConfigs || this.getShiftConfigs();
     const baseEndTime = targetCompletionTime || timestamp;
     const dateStr = format(baseEndTime, 'ddMM');
@@ -5344,7 +5344,10 @@ export const storageService = {
 
     const requiredParts = new Map<string, { qty: number; minLevel: number; }>();
     const level1Children = new Map<string, string[]>();
+    const directChildrenMap = new Map<string, string[]>();
     const parentsMap = new Map<string, string[]>();
+    const normUpper = (s?: string) => (s || '').trim().toUpperCase();
+    const modelIdUpper = normUpper(modelId);
 
     const traverseBOM = (currentId: string, currentQty: number, level: number, parentId: string | null) => {
       if (level > 20) return; // infinite loop guard
@@ -5366,17 +5369,48 @@ export const storageService = {
         if (!parents.includes(parentId)) parents.push(parentId);
         parentsMap.set(currentId, parents);
       }
-      const v1Idx = modelBom.filter(b => b.modelId === currentId);
+      const curUpper = normUpper(currentId);
+      const v1Idx = modelBom.filter(b => normUpper(b.modelId) === curUpper);
       for (const ing of v1Idx) {
+        if (level >= 1) {
+          const dArr = directChildrenMap.get(currentId) || [];
+          if (!dArr.includes(ing.partId)) dArr.push(ing.partId);
+          directChildrenMap.set(currentId, dArr);
+        }
         traverseBOM(ing.partId, currentQty * ing.quantity, level + 1, (level === 0) ? null : (level === 1 ? currentId : parentId));
       }
-      const v2Idx = bomV2.filter(b => b.resultPartId === currentId && (!b.applicableModel || b.applicableModel === modelId));
+      const v2Idx = bomV2.filter(b => normUpper(b.resultPartId) === curUpper && (!b.applicableModel || normUpper(b.applicableModel) === modelIdUpper));
       for (const ing of v2Idx) {
+        if (level >= 1) {
+          const dArr = directChildrenMap.get(currentId) || [];
+          if (!dArr.includes(ing.ingredientPartId)) dArr.push(ing.ingredientPartId);
+          directChildrenMap.set(currentId, dArr);
+        }
         const nextParentId = (level === 1) ? currentId : (level >= 2 ? parentId : null);
         traverseBOM(ing.ingredientPartId, currentQty * ing.quantity, level + 1, nextParentId);
       }
     };
     traverseBOM(modelId, quantity, 0, null);
+
+    const getAllDescendants = (rootPartId: string): string[] => {
+      const result: string[] = [];
+      const visited = new Set<string>([rootPartId]);
+      const queue: string[] = [
+        ...(directChildrenMap.get(rootPartId) || []),
+        ...(level1Children.get(rootPartId) || [])
+      ];
+      while (queue.length > 0) {
+        const cid = queue.shift()!;
+        if (visited.has(cid)) continue;
+        visited.add(cid);
+        result.push(cid);
+        const nextKids = directChildrenMap.get(cid) || [];
+        for (const k of nextKids) {
+          if (!visited.has(k)) queue.push(k);
+        }
+      }
+      return result;
+    };
 
     const laserPOs: ProductionOrder[] = [];
     const bendingPOs: ProductionOrder[] = [];
@@ -5425,7 +5459,8 @@ export const storageService = {
       }
 
       const { minLevel: level } = info;
-      const hasIngredients = bomV2.some(b => b.resultPartId === partId && (!b.applicableModel || b.applicableModel === modelId));
+      const partIdUpper = normUpper(partId);
+      const hasIngredients = bomV2.some(b => normUpper(b.resultPartId) === partIdUpper && (!b.applicableModel || normUpper(b.applicableModel) === modelIdUpper));
       if (!hasIngredients) {
         addPoToList(partId, info, 'LASER', laserPOs);
         addPoToList(partId, info, 'BENDING', bendingPOs);
@@ -5530,15 +5565,19 @@ export const storageService = {
       });
 
       const recordFinish = (po: ProductionOrder, time: number) => {
-        let stages = partStageFinishTime.get(po.partId);
+        const key = normUpper(po.partId);
+        let stages = partStageFinishTime.get(key);
         if (!stages) {
           stages = new Map<StageId, number>();
-          partStageFinishTime.set(po.partId, stages);
+          partStageFinishTime.set(key, stages);
         }
         stages.set(po.stageId as StageId, time);
       };
+      const getStageTime = (partId: string, stageId: StageId): number | undefined => {
+        return partStageFinishTime.get(normUpper(partId))?.get(stageId);
+      };
       const getFinishTime = (partId: string, stageId: StageId) => {
-        return partStageFinishTime.get(partId)?.get(stageId) || globalStart;
+        return getStageTime(partId, stageId) || globalStart;
       };
 
       const scheduleOnMachines = (
@@ -5632,15 +5671,18 @@ export const storageService = {
         outChildPOs.push(p);
       });
 
-      // 2. BENDING (Chấn/Dập - tính theo bước & máy, xếp hàng chờ theo từng máy)
-      bendingPOs.forEach(po => {
+      // 2. BENDING (Chấn/Dập - sắp xếp theo thời gian sẵn sàng từ Laser tăng dần để xếp hàng chờ liền mạch)
+      const bendingQueue = bendingPOs
+        .map(po => ({ po, readyTime: getFinishTime(po.partId, 'LASER') }))
+        .sort((a, b) => a.readyTime - b.readyTime || a.po.partId.localeCompare(b.po.partId));
+
+      bendingQueue.forEach(({ po, readyTime }) => {
         const p = { ...po };
         const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
-        const laserEnd = getFinishTime(p.partId, 'LASER');
         const steps = findNormStepsByPart(p.partId, 'BENDING');
         const calc = calculateStageStepDuration(steps, qtyNeeded, 'BENDING', machineStatuses);
         const { start, end, overflowDates } = scheduleOnMachines(
-          laserEnd,
+          readyTime,
           calc.durationSec * 1000,
           'BENDING',
           calc.machineKeys,
@@ -5653,48 +5695,104 @@ export const storageService = {
         outChildPOs.push(p);
       });
 
-      // 3. WELDING (Hàn - tính theo bước & máy, xếp hàng chờ theo từng máy)
-      weldingPOs.forEach(po => {
+      // 3. WELDING (Hàn - ưu tiên bán thành phẩm con xong trước, trong cùng cấp xếp theo readyTime tăng dần)
+      const remainingWelding = [...weldingPOs];
+      const scheduledWeldingIds = new Set<string>();
+      while (remainingWelding.length > 0) {
+        const readyBatch: { po: ProductionOrder; readyTime: number }[] = [];
+        const stillWaiting: ProductionOrder[] = [];
+
+        for (const po of remainingWelding) {
+          const deps = getAllDescendants(po.partId);
+          const hasPendingWeldDep = deps.some(cid =>
+            remainingWelding.some(other => normUpper(other.partId) === normUpper(cid) && !scheduledWeldingIds.has(other.id))
+          );
+          if (hasPendingWeldDep) {
+            stillWaiting.push(po);
+          } else {
+            const componentsReadyTime = deps.length === 0 ? globalStart : Math.max(...deps.map(cid => {
+              const wEnd = getStageTime(cid, 'WELDING');
+              if (wEnd !== undefined) return wEnd;
+              const bEnd = getStageTime(cid, 'BENDING');
+              if (bEnd !== undefined) return bEnd;
+              return getFinishTime(cid, 'LASER');
+            }));
+            const myBendingEnd = getStageTime(po.partId, 'BENDING');
+            const myLaserEnd = getStageTime(po.partId, 'LASER');
+            const myReadyTime = myBendingEnd !== undefined ? myBendingEnd : (myLaserEnd !== undefined ? myLaserEnd : globalStart);
+            readyBatch.push({ po, readyTime: Math.max(componentsReadyTime, myReadyTime) });
+          }
+        }
+
+        if (readyBatch.length === 0) {
+          for (const po of stillWaiting) {
+            const myBendingEnd = getStageTime(po.partId, 'BENDING');
+            const myLaserEnd = getStageTime(po.partId, 'LASER');
+            readyBatch.push({ po, readyTime: myBendingEnd !== undefined ? myBendingEnd : (myLaserEnd !== undefined ? myLaserEnd : globalStart) });
+          }
+          stillWaiting.length = 0;
+        }
+
+        readyBatch.sort((a, b) => a.readyTime - b.readyTime || a.po.partId.localeCompare(b.po.partId));
+        for (const { po, readyTime } of readyBatch) {
+          const p = { ...po };
+          const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
+          const steps = findNormStepsByPart(p.partId, 'WELDING');
+          const calc = calculateStageStepDuration(steps, qtyNeeded, 'WELDING', machineStatuses);
+          const { start, end, overflowDates } = scheduleOnMachines(
+            readyTime,
+            calc.durationSec * 1000,
+            'WELDING',
+            calc.machineKeys,
+            calc.unresolvedBrokenMachines.length > 0
+          );
+          p.plannedStartTime = start;
+          p.expectedCompletionTime = end;
+          applyMachineMeta(p, calc, overflowDates);
+          recordFinish(p, end);
+          outChildPOs.push(p);
+          scheduledWeldingIds.add(po.id);
+        }
+
+        remainingWelding.length = 0;
+        remainingWelding.push(...stillWaiting);
+      }
+
+      // 4. PAINTING (Sơn - phải chờ xong toàn bộ công đoạn trước của chính linh kiện VÀ toàn bộ linh kiện thành phần BOM trước khi sơn)
+      const paintingQueue = paintingPOs
+        .map(po => {
+          const weldEnd = getStageTime(po.partId, 'WELDING');
+          const bendEnd = getStageTime(po.partId, 'BENDING');
+          const laserEnd = getStageTime(po.partId, 'LASER');
+          const ownReady = weldEnd !== undefined ? weldEnd : (bendEnd !== undefined ? bendEnd : (laserEnd !== undefined ? laserEnd : globalStart));
+          const deps = getAllDescendants(po.partId);
+          let depReady = deps.length === 0 ? globalStart : Math.max(globalStart, ...deps.map(cid => {
+            const cw = getStageTime(cid, 'WELDING');
+            if (cw !== undefined) return cw;
+            const cb = getStageTime(cid, 'BENDING');
+            if (cb !== undefined) return cb;
+            const cl = getStageTime(cid, 'LASER');
+            return cl !== undefined ? cl : globalStart;
+          }));
+          if (ownReady === globalStart && depReady === globalStart) {
+            partStageFinishTime.forEach((stagesMap, otherKey) => {
+              if (otherKey !== normUpper(po.partId) && isSamePartOrVariant(otherKey, po.partId, partsList)) {
+                const vw = stagesMap.get('WELDING');
+                const vb = stagesMap.get('BENDING');
+                const vl = stagesMap.get('LASER');
+                const vEnd = vw !== undefined ? vw : (vb !== undefined ? vb : vl);
+                if (vEnd !== undefined && vEnd > depReady) depReady = vEnd;
+              }
+            });
+          }
+          const readyTime = Math.max(ownReady, depReady);
+          return { po, readyTime };
+        })
+        .sort((a, b) => a.readyTime - b.readyTime || a.po.partId.localeCompare(b.po.partId));
+
+      paintingQueue.forEach(({ po, readyTime }) => {
         const p = { ...po };
         const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
-        const children = level1Children.get(p.partId) || [];
-        const componentsReadyTime = children.length === 0 ? globalStart : Math.max(...children.map(cid => {
-          const wEnd = partStageFinishTime.get(cid)?.get('WELDING');
-          if (wEnd !== undefined) return wEnd;
-          const bEnd = partStageFinishTime.get(cid)?.get('BENDING');
-          if (bEnd !== undefined) return bEnd;
-          return getFinishTime(cid, 'LASER');
-        }));
-
-        const myBendingEnd = partStageFinishTime.get(p.partId)?.get('BENDING');
-        const myLaserEnd = partStageFinishTime.get(p.partId)?.get('LASER');
-        const myReadyTime = myBendingEnd !== undefined ? myBendingEnd : (myLaserEnd !== undefined ? myLaserEnd : globalStart);
-
-        const steps = findNormStepsByPart(p.partId, 'WELDING');
-        const calc = calculateStageStepDuration(steps, qtyNeeded, 'WELDING', machineStatuses);
-        const { start, end, overflowDates } = scheduleOnMachines(
-          Math.max(componentsReadyTime, myReadyTime),
-          calc.durationSec * 1000,
-          'WELDING',
-          calc.machineKeys,
-          calc.unresolvedBrokenMachines.length > 0
-        );
-        p.plannedStartTime = start;
-        p.expectedCompletionTime = end;
-        applyMachineMeta(p, calc, overflowDates);
-        recordFinish(p, end);
-        outChildPOs.push(p);
-      });
-
-      // 4. PAINTING (Sơn - tính theo bước & máy, xếp hàng chờ theo từng máy)
-      paintingPOs.forEach(po => {
-        const p = { ...po };
-        const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
-        const weldEnd = partStageFinishTime.get(p.partId)?.get('WELDING');
-        const bendEnd = partStageFinishTime.get(p.partId)?.get('BENDING');
-        const laserEnd = partStageFinishTime.get(p.partId)?.get('LASER');
-        const readyTime = weldEnd !== undefined ? weldEnd : (bendEnd !== undefined ? bendEnd : (laserEnd !== undefined ? laserEnd : globalStart));
-
         const steps = findNormStepsByPart(p.partId, 'PAINTING');
         const calc = calculateStageStepDuration(steps, qtyNeeded, 'PAINTING', machineStatuses);
         const { start, end, overflowDates } = scheduleOnMachines(
@@ -5722,27 +5820,32 @@ export const storageService = {
       return { outChildPOs, maxEnd, minStart: actualMinStart };
     };
 
-    // Backward scheduling constrained >= timestamp (never schedule into the past!)
+    // Backward scheduling constrained >= timestamp (không lùi về quá khứ; nếu không kịp hạn mong muốn vẫn đẩy mốc bắt đầu sát nhất đạt được mốc hoàn thành sớm nhất thay vì nhảy về ngày đầu tiên)
     const forwardNow = runForwardPass(timestamp);
     let bestChildPOs: ProductionOrder[] = forwardNow.outChildPOs;
     let bestStart = forwardNow.minStart;
     let bestEnd = forwardNow.maxEnd;
 
-    if (targetCompletionTime && targetCompletionTime > timestamp && forwardNow.maxEnd <= targetCompletionTime) {
-      let low = timestamp;
-      let high = targetCompletionTime;
+    if (targetCompletionTime) {
+      const effectiveTarget = targetCompletionTime >= forwardNow.maxEnd
+        ? targetCompletionTime
+        : forwardNow.maxEnd + 5000;
+      if (effectiveTarget > timestamp) {
+        let low = timestamp;
+        let high = effectiveTarget;
 
-      for (let i = 0; i < 28; i++) {
-        if (high - low < 15000) break;
-        const mid = low + Math.floor((high - low) / 2);
-        const { outChildPOs, maxEnd, minStart } = runForwardPass(mid);
-        if (maxEnd <= targetCompletionTime) {
-          bestChildPOs = outChildPOs;
-          bestStart = minStart;
-          bestEnd = maxEnd;
-          low = mid + 1;
-        } else {
-          high = mid - 1;
+        for (let i = 0; i < 28; i++) {
+          if (high - low < 15000) break;
+          const mid = low + Math.floor((high - low) / 2);
+          const { outChildPOs, maxEnd, minStart } = runForwardPass(mid);
+          if (maxEnd <= effectiveTarget) {
+            bestChildPOs = outChildPOs;
+            bestStart = minStart;
+            bestEnd = maxEnd;
+            low = mid + 1;
+          } else {
+            high = mid - 1;
+          }
         }
       }
     }
@@ -6070,6 +6173,9 @@ export const storageService = {
       const minFloorStart = Math.max(master.createdAt || now, now);
 
       const level1Children = new Map<string, string[]>();
+      const directChildrenMap = new Map<string, string[]>();
+      const normUpperRecalc = (s?: string) => (s || '').trim().toUpperCase();
+      const modelIdUpperRecalc = normUpperRecalc(modelId);
       const traverseDep = (currentId: string, level: number, parentId: string | null) => {
         if (level > 20) return;
         if (level >= 2 && parentId) {
@@ -6077,15 +6183,46 @@ export const storageService = {
           if (!arr.includes(currentId)) arr.push(currentId);
           level1Children.set(parentId, arr);
         }
-        modelBom.filter(b => b.modelId === currentId).forEach(ing => {
+        const curUpper = normUpperRecalc(currentId);
+        modelBom.filter(b => normUpperRecalc(b.modelId) === curUpper).forEach(ing => {
+          if (level >= 1) {
+            const dArr = directChildrenMap.get(currentId) || [];
+            if (!dArr.includes(ing.partId)) dArr.push(ing.partId);
+            directChildrenMap.set(currentId, dArr);
+          }
           traverseDep(ing.partId, level + 1, level === 0 ? null : (level === 1 ? currentId : parentId));
         });
-        bomV2.filter(b => b.resultPartId === currentId && (!b.applicableModel || b.applicableModel === modelId)).forEach(ing => {
+        bomV2.filter(b => normUpperRecalc(b.resultPartId) === curUpper && (!b.applicableModel || normUpperRecalc(b.applicableModel) === modelIdUpperRecalc)).forEach(ing => {
+          if (level >= 1) {
+            const dArr = directChildrenMap.get(currentId) || [];
+            if (!dArr.includes(ing.ingredientPartId)) dArr.push(ing.ingredientPartId);
+            directChildrenMap.set(currentId, dArr);
+          }
           const nextParent = level === 1 ? currentId : (level >= 2 ? parentId : null);
           traverseDep(ing.ingredientPartId, level + 1, nextParent);
         });
       };
       traverseDep(modelId, 0, null);
+
+      const getAllDescendantsRecalc = (rootPartId: string): string[] => {
+        const result: string[] = [];
+        const visited = new Set<string>([rootPartId]);
+        const queue: string[] = [
+          ...(directChildrenMap.get(rootPartId) || []),
+          ...(level1Children.get(rootPartId) || [])
+        ];
+        while (queue.length > 0) {
+          const cid = queue.shift()!;
+          if (visited.has(cid)) continue;
+          visited.add(cid);
+          result.push(cid);
+          const nextKids = directChildrenMap.get(cid) || [];
+          for (const k of nextKids) {
+            if (!visited.has(k)) queue.push(k);
+          }
+        }
+        return result;
+      };
 
       const laserChildren = children.filter(c => c.stageId === 'LASER');
       const bendingChildren = children.filter(c => c.stageId === 'BENDING');
@@ -6132,16 +6269,21 @@ export const storageService = {
         }>();
 
         const recordFinish = (partId: string, stageId: StageId, time: number) => {
-          let stages = partStageFinishTime.get(partId);
+          const key = normUpperRecalc(partId);
+          let stages = partStageFinishTime.get(key);
           if (!stages) {
             stages = new Map<StageId, number>();
-            partStageFinishTime.set(partId, stages);
+            partStageFinishTime.set(key, stages);
           }
           stages.set(stageId, time);
         };
 
+        const getStageTime = (partId: string, stageId: StageId): number | undefined => {
+          return partStageFinishTime.get(normUpperRecalc(partId))?.get(stageId);
+        };
+
         const getFinish = (partId: string, stageId: StageId) => {
-          return partStageFinishTime.get(partId)?.get(stageId) || globalStart;
+          return getStageTime(partId, stageId) || globalStart;
         };
 
         const scheduleExistingChild = (
@@ -6206,34 +6348,90 @@ export const storageService = {
         laserChildren.forEach(c => scheduleExistingChild(c, globalStart, 'LASER'));
 
         // 2. BENDING
-        bendingChildren.forEach(c => {
-          scheduleExistingChild(c, getFinish(c.partId, 'LASER'), 'BENDING');
-        });
+        [...bendingChildren]
+          .map(c => ({ c, readyTime: getFinish(c.partId, 'LASER') }))
+          .sort((a, b) => a.readyTime - b.readyTime || a.c.partId.localeCompare(b.c.partId))
+          .forEach(({ c, readyTime }) => {
+            scheduleExistingChild(c, readyTime, 'BENDING');
+          });
 
-        // 3. WELDING
-        weldingChildren.forEach(c => {
-          const deps = level1Children.get(c.partId) || [];
-          const compReady = deps.length === 0 ? globalStart : Math.max(...deps.map(cid => {
-            const wEnd = partStageFinishTime.get(cid)?.get('WELDING');
-            if (wEnd !== undefined) return wEnd;
-            const bEnd = partStageFinishTime.get(cid)?.get('BENDING');
-            if (bEnd !== undefined) return bEnd;
-            return getFinish(cid, 'LASER');
-          }));
-          const myBend = partStageFinishTime.get(c.partId)?.get('BENDING');
-          const myLaser = partStageFinishTime.get(c.partId)?.get('LASER');
-          const myReady = myBend !== undefined ? myBend : (myLaser !== undefined ? myLaser : globalStart);
-          scheduleExistingChild(c, Math.max(compReady, myReady), 'WELDING');
-        });
+        // 3. WELDING (ưu tiên bán thành phẩm xong trước, trong cùng nhóm xếp theo readyTime tăng dần)
+        const remWeld = [...weldingChildren];
+        const doneWeldIds = new Set<string>();
+        while (remWeld.length > 0) {
+          const batch: { c: ProductionOrder; readyTime: number }[] = [];
+          const waiting: ProductionOrder[] = [];
+          for (const c of remWeld) {
+            const deps = getAllDescendantsRecalc(c.partId);
+            const hasPending = deps.some(cid =>
+              remWeld.some(other => normUpperRecalc(other.partId) === normUpperRecalc(cid) && !doneWeldIds.has(other.id))
+            );
+            if (hasPending) {
+              waiting.push(c);
+            } else {
+              const compReady = deps.length === 0 ? globalStart : Math.max(...deps.map(cid => {
+                const wEnd = getStageTime(cid, 'WELDING');
+                if (wEnd !== undefined) return wEnd;
+                const bEnd = getStageTime(cid, 'BENDING');
+                if (bEnd !== undefined) return bEnd;
+                return getFinish(cid, 'LASER');
+              }));
+              const myBend = getStageTime(c.partId, 'BENDING');
+              const myLaser = getStageTime(c.partId, 'LASER');
+              const myReady = myBend !== undefined ? myBend : (myLaser !== undefined ? myLaser : globalStart);
+              batch.push({ c, readyTime: Math.max(compReady, myReady) });
+            }
+          }
+          if (batch.length === 0) {
+            for (const c of waiting) {
+              const myBend = getStageTime(c.partId, 'BENDING');
+              const myLaser = getStageTime(c.partId, 'LASER');
+              batch.push({ c, readyTime: myBend !== undefined ? myBend : (myLaser !== undefined ? myLaser : globalStart) });
+            }
+            waiting.length = 0;
+          }
+          batch.sort((a, b) => a.readyTime - b.readyTime || a.c.partId.localeCompare(b.c.partId));
+          batch.forEach(({ c, readyTime }) => {
+            scheduleExistingChild(c, readyTime, 'WELDING');
+            doneWeldIds.add(c.id);
+          });
+          remWeld.length = 0;
+          remWeld.push(...waiting);
+        }
 
-        // 4. PAINTING
-        paintingChildren.forEach(c => {
-          const w = partStageFinishTime.get(c.partId)?.get('WELDING');
-          const b = partStageFinishTime.get(c.partId)?.get('BENDING');
-          const l = partStageFinishTime.get(c.partId)?.get('LASER');
-          const ready = w !== undefined ? w : (b !== undefined ? b : (l !== undefined ? l : globalStart));
-          scheduleExistingChild(c, ready, 'PAINTING');
-        });
+        // 4. PAINTING (phải chờ xong công đoạn trước của chính linh kiện VÀ toàn bộ linh kiện thành phần BOM)
+        [...paintingChildren]
+          .map(c => {
+            const w = getStageTime(c.partId, 'WELDING');
+            const b = getStageTime(c.partId, 'BENDING');
+            const l = getStageTime(c.partId, 'LASER');
+            const ownReady = w !== undefined ? w : (b !== undefined ? b : (l !== undefined ? l : globalStart));
+            const deps = getAllDescendantsRecalc(c.partId);
+            let depReady = deps.length === 0 ? globalStart : Math.max(globalStart, ...deps.map(cid => {
+              const cw = getStageTime(cid, 'WELDING');
+              if (cw !== undefined) return cw;
+              const cb = getStageTime(cid, 'BENDING');
+              if (cb !== undefined) return cb;
+              const cl = getStageTime(cid, 'LASER');
+              return cl !== undefined ? cl : globalStart;
+            }));
+            if (ownReady === globalStart && depReady === globalStart) {
+              partStageFinishTime.forEach((stagesMap, otherKey) => {
+                if (otherKey !== normUpperRecalc(c.partId) && isSamePartOrVariant(otherKey, c.partId, partsList)) {
+                  const vw = stagesMap.get('WELDING');
+                  const vb = stagesMap.get('BENDING');
+                  const vl = stagesMap.get('LASER');
+                  const vEnd = vw !== undefined ? vw : (vb !== undefined ? vb : vl);
+                  if (vEnd !== undefined && vEnd > depReady) depReady = vEnd;
+                }
+              });
+            }
+            return { c, readyTime: Math.max(ownReady, depReady) };
+          })
+          .sort((a, b) => a.readyTime - b.readyTime || a.c.partId.localeCompare(b.c.partId))
+          .forEach(({ c, readyTime }) => {
+            scheduleExistingChild(c, readyTime, 'PAINTING');
+          });
 
         const activeEnds = Array.from(results.values()).map(r => r.expectedCompletionTime);
         const activeStarts = Array.from(results.values()).map(r => r.plannedStartTime);
@@ -6250,18 +6448,23 @@ export const storageService = {
       const fwd = runExistingForwardPass(minFloorStart);
       let best = fwd;
 
-      if (targetCompletionTime && targetCompletionTime > minFloorStart && fwd.maxEnd <= targetCompletionTime) {
-        let low = minFloorStart;
-        let high = targetCompletionTime;
-        for (let i = 0; i < 24; i++) {
-          if (high - low < 15000) break;
-          const mid = low + Math.floor((high - low) / 2);
-          const attempt = runExistingForwardPass(mid);
-          if (attempt.maxEnd <= targetCompletionTime) {
-            best = attempt;
-            low = mid + 1;
-          } else {
-            high = mid - 1;
+      if (targetCompletionTime) {
+        const effectiveTarget = targetCompletionTime >= fwd.maxEnd
+          ? targetCompletionTime
+          : fwd.maxEnd + 5000;
+        if (effectiveTarget > minFloorStart) {
+          let low = minFloorStart;
+          let high = effectiveTarget;
+          for (let i = 0; i < 24; i++) {
+            if (high - low < 15000) break;
+            const mid = low + Math.floor((high - low) / 2);
+            const attempt = runExistingForwardPass(mid);
+            if (attempt.maxEnd <= effectiveTarget) {
+              best = attempt;
+              low = mid + 1;
+            } else {
+              high = mid - 1;
+            }
           }
         }
       }
