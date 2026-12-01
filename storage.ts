@@ -5596,120 +5596,41 @@ export const storageService = {
         }
       };
 
-      // 1. LASER (theo tấm Nesting hoặc theo thời gian từng linh kiện, không chia cho số người/ngoại lệ)
-      if (laserNesting.length > 0) {
-        const nestedGroupMap = new Map<string, ProductionOrder[]>();
-        const individualLaserPOs: ProductionOrder[] = [];
-        laserPOs.forEach(po => {
-          const p = { ...po };
-          const nest = findLaserNestingItem(po.partId);
-          if (nest) {
-            const group = nestedGroupMap.get(nest.nestingId) || [];
-            group.push(p);
-            nestedGroupMap.set(nest.nestingId, group);
-          } else {
-            individualLaserPOs.push(p);
-          }
-        });
-        individualLaserPOs.forEach(p => {
-          const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
-          const steps = findNormStepsByPart(p.partId, 'LASER');
-          let durationMs = 0;
-          let machineKeys: string[] = ['__laser__'];
-          let calcMeta: {
-            assignedMachines: string[];
-            redirectedMachines: { from: string; to: string; reason?: string }[];
-            unresolvedBrokenMachines: { name: string; reason?: string }[];
-          } = { assignedMachines: [], redirectedMachines: [], unresolvedBrokenMachines: [] };
+      // 1. LASER (tính theo định mức thời gian & máy từng linh kiện ở tab Laser, Tổ hợp Laser chỉ để xem)
+      laserPOs.forEach(po => {
+        const p = { ...po };
+        const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
+        const steps = findNormStepsByPart(p.partId, 'LASER');
+        let durationMs = 0;
+        let machineKeys: string[] = ['__laser__'];
+        let calcMeta: {
+          assignedMachines: string[];
+          redirectedMachines: { from: string; to: string; reason?: string }[];
+          unresolvedBrokenMachines: { name: string; reason?: string }[];
+        } = { assignedMachines: [], redirectedMachines: [], unresolvedBrokenMachines: [] };
 
-          if (steps.length > 0) {
-            const calc = calculateStageStepDuration(steps, qtyNeeded, 'LASER', machineStatuses);
-            durationMs = calc.durationSec * 1000;
-            if (calc.machineKeys.length > 0) machineKeys = calc.machineKeys;
-            calcMeta = calc;
-          } else {
-            const secsPerUnit = getIndividualLaserSecs(p.partId);
-            durationMs = qtyNeeded * secsPerUnit * 1000;
-          }
-          const { start, end, overflowDates } = scheduleOnMachines(
-            globalStart,
-            durationMs,
-            'LASER',
-            machineKeys,
-            calcMeta.unresolvedBrokenMachines.length > 0
-          );
-          p.plannedStartTime = start;
-          p.expectedCompletionTime = end;
-          applyMachineMeta(p, calcMeta, overflowDates);
-          recordFinish(p, end);
-          outChildPOs.push(p);
-        });
-        nestedGroupMap.forEach((groupPOs, nestingId) => {
-          let maxPlates = 0;
-          let secondsPerSheet = 0;
-
-          groupPOs.forEach(p => {
-            const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
-            const nest = findLaserNestingItem(p.partId, nestingId);
-            if (nest && nest.qtyPerSheet > 0) {
-              const plates = Math.ceil(qtyNeeded / nest.qtyPerSheet);
-              if (plates > maxPlates) maxPlates = plates;
-              if (nest.secondsPerSheet) secondsPerSheet = nest.secondsPerSheet;
-            }
-          });
-
-          if (secondsPerSheet === 0) secondsPerSheet = 120;
-          if (maxPlates === 0) {
-            const totalQty = groupPOs.reduce((acc, item) => acc + Math.max(0, item.targetQuantity - (item.producedQuantity || 0)), 0);
-            maxPlates = Math.ceil(totalQty / 10) || 1;
-          }
-
-          const totalDur = maxPlates * secondsPerSheet * 1000;
-          const { start, end, overflowDates } = scheduleOnMachines(globalStart, totalDur, 'LASER', ['__laser__']);
-          groupPOs.forEach(p => {
-            p.plannedStartTime = start;
-            p.expectedCompletionTime = end;
-            if (overflowDates.length > 0) p.capacityOverflowDates = overflowDates;
-            recordFinish(p, end);
-            outChildPOs.push(p);
-          });
-        });
-      } else {
-        laserPOs.forEach(po => {
-          const p = { ...po };
-          const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
-          const steps = findNormStepsByPart(p.partId, 'LASER');
-          let durationMs = 0;
-          let machineKeys: string[] = ['__laser__'];
-          let calcMeta: {
-            assignedMachines: string[];
-            redirectedMachines: { from: string; to: string; reason?: string }[];
-            unresolvedBrokenMachines: { name: string; reason?: string }[];
-          } = { assignedMachines: [], redirectedMachines: [], unresolvedBrokenMachines: [] };
-
-          if (steps.length > 0) {
-            const calc = calculateStageStepDuration(steps, qtyNeeded, 'LASER', machineStatuses);
-            durationMs = calc.durationSec * 1000;
-            if (calc.machineKeys.length > 0) machineKeys = calc.machineKeys;
-            calcMeta = calc;
-          } else {
-            const secsPerUnit = getIndividualLaserSecs(p.partId);
-            durationMs = qtyNeeded * secsPerUnit * 1000;
-          }
-          const { start, end, overflowDates } = scheduleOnMachines(
-            globalStart,
-            durationMs,
-            'LASER',
-            machineKeys,
-            calcMeta.unresolvedBrokenMachines.length > 0
-          );
-          p.plannedStartTime = start;
-          p.expectedCompletionTime = end;
-          applyMachineMeta(p, calcMeta, overflowDates);
-          recordFinish(p, end);
-          outChildPOs.push(p);
-        });
-      }
+        if (steps.length > 0) {
+          const calc = calculateStageStepDuration(steps, qtyNeeded, 'LASER', machineStatuses);
+          durationMs = calc.durationSec * 1000;
+          if (calc.machineKeys.length > 0) machineKeys = calc.machineKeys;
+          calcMeta = calc;
+        } else {
+          const secsPerUnit = getIndividualLaserSecs(p.partId);
+          durationMs = qtyNeeded * secsPerUnit * 1000;
+        }
+        const { start, end, overflowDates } = scheduleOnMachines(
+          globalStart,
+          durationMs,
+          'LASER',
+          machineKeys,
+          calcMeta.unresolvedBrokenMachines.length > 0
+        );
+        p.plannedStartTime = start;
+        p.expectedCompletionTime = end;
+        applyMachineMeta(p, calcMeta, overflowDates);
+        recordFinish(p, end);
+        outChildPOs.push(p);
+      });
 
       // 2. BENDING (Chấn/Dập - tính theo bước & máy, xếp hàng chờ theo từng máy)
       bendingPOs.forEach(po => {
@@ -6281,64 +6202,8 @@ export const storageService = {
           recordFinish(c.partId, stageId, res.end);
         };
 
-        // 1. LASER
-        if (laserNesting.length > 0) {
-          const nestedGroupMap = new Map<string, ProductionOrder[]>();
-          const individualLasers: ProductionOrder[] = [];
-          laserChildren.forEach(c => {
-            if (c.status === 'COMPLETED' || c.status === 'REJECTED') {
-              recordFinish(c.partId, 'LASER', c.completedAt || c.expectedCompletionTime || globalStart);
-              return;
-            }
-            const nest = findLaserNestingItem(c.partId);
-            if (nest) {
-              const g = nestedGroupMap.get(nest.nestingId) || [];
-              g.push(c);
-              nestedGroupMap.set(nest.nestingId, g);
-            } else {
-              individualLasers.push(c);
-            }
-          });
-          individualLasers.forEach(c => scheduleExistingChild(c, globalStart, 'LASER'));
-          nestedGroupMap.forEach((groupPOs, nestingId) => {
-            let maxPlates = 0;
-            let secondsPerSheet = 0;
-            groupPOs.forEach(c => {
-              const qtyNeeded = Math.max(0, c.targetQuantity - (c.producedQuantity || 0));
-              const nest = findLaserNestingItem(c.partId, nestingId);
-              if (nest && nest.qtyPerSheet > 0) {
-                const plates = Math.ceil(qtyNeeded / nest.qtyPerSheet);
-                if (plates > maxPlates) maxPlates = plates;
-                if (nest.secondsPerSheet) secondsPerSheet = nest.secondsPerSheet;
-              }
-            });
-            if (secondsPerSheet === 0) secondsPerSheet = 120;
-            if (maxPlates === 0) {
-              const totalQty = groupPOs.reduce((acc, item) => acc + Math.max(0, item.targetQuantity - (item.producedQuantity || 0)), 0);
-              maxPlates = Math.ceil(totalQty / 10) || 1;
-            }
-            const totalDur = maxPlates * secondsPerSheet * 1000;
-            const res = this.scheduleTaskWithMachineQueue(globalStart, totalDur, 'LASER', ['__laser__'], shiftConfigs, passOccupied);
-            if (res.allocatedSegments.length > 0) {
-              const arr = passOccupied.get('LASER::__laser__') || [];
-              arr.push(...res.allocatedSegments);
-              passOccupied.set('LASER::__laser__', arr);
-            }
-            groupPOs.forEach(c => {
-              results.set(c.id, {
-                plannedStartTime: res.start,
-                expectedCompletionTime: res.end,
-                capacityOverflowDates: res.overflowDates.length > 0 ? res.overflowDates : undefined,
-                machineKeys: ['__laser__'],
-                allocatedSegments: res.allocatedSegments,
-                skipReserve: false
-              });
-              recordFinish(c.partId, 'LASER', res.end);
-            });
-          });
-        } else {
-          laserChildren.forEach(c => scheduleExistingChild(c, globalStart, 'LASER'));
-        }
+        // 1. LASER (tính theo định mức thời gian & máy từng linh kiện ở tab Laser, Tổ hợp Laser chỉ để xem)
+        laserChildren.forEach(c => scheduleExistingChild(c, globalStart, 'LASER'));
 
         // 2. BENDING
         bendingChildren.forEach(c => {

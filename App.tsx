@@ -18843,7 +18843,7 @@ function SettingsView({ parts, onPartsChange, labelSettings, onLabelSettingsChan
 }
 
 function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () => void }) {
-  const [activeTab, setActiveTab] = useState<StageId | 'NESTING' | 'BW_HSQD' | 'LASER_HSQD' | 'GLAZING_STAGE' | 'PAINTING_HSQD'>('NESTING');
+  const [activeTab, setActiveTab] = useState<StageId | 'NESTING' | 'BW_HSQD' | 'LASER_HSQD' | 'GLAZING_STAGE' | 'PAINTING_HSQD'>('LASER');
   const [bendingWeldingHSQD, setBendingWeldingHSQD] = useState<{partId: string, hsqd: number, partName?: string}[]>(() => storageService.getBendingWeldingHSQD());
   const [laserHSQD, setLaserHSQD] = useState<{partId: string, hsqd: number, partName?: string}[]>(() => storageService.getLaserHSQD());
   const [glazingStageHSQD, setGlazingStageHSQD] = useState<{partId: string, hsqd: number, partName?: string}[]>(() => storageService.getGlazingStageHSQD());
@@ -19186,6 +19186,7 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
             items: ProductivityNorm[];
             warnings: string[];
             missingMachineColumn?: boolean;
+            duplicateSkippedCount?: number;
           }
 
           const normCandidates: NormCandidate[] = [];
@@ -19198,7 +19199,9 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
             const sNameClean = cleanKey(sheetName);
             let sheetBaseScore = 0;
             const currentStageNameClean = cleanKey(STAGES.find(s => s.id === activeTab)?.name || '');
-            if (currentStageNameClean && sNameClean.includes(currentStageNameClean)) sheetBaseScore += 50;
+            if ((currentStageNameClean && sNameClean.includes(currentStageNameClean)) || (activeTab === 'LASER' && sNameClean.includes('laser'))) {
+              sheetBaseScore += 50;
+            }
 
             let headerRowIdx = -1;
             let idCol = -1, nameCol = -1, opCol = -1, normCol = -1, machineCol = -1;
@@ -19298,6 +19301,9 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
               let lastPartId = '';
               let lastPartName = '';
               const partStepCounter = new Map<string, number>();
+              const seenMachineStepKeys = new Set<string>();
+              let duplicateSkippedCount = 0;
+              const normTextKey = (s: string) => s.replace(/\u00A0/g, ' ').normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase();
 
               for (let r = headerRowIdx + 1; r < rawGrid.length; r++) {
                 const row = rawGrid[r];
@@ -19365,6 +19371,14 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
                   lastPartId = finalPartId;
                   lastPartName = resolvedName;
 
+                  // Nếu trùng Tên linh kiện + Mã linh kiện + Công đoạn + Máy sử dụng thì chỉ nhận dòng đầu tiên từ trên xuống
+                  const dedupKey = `${normTextKey(resolvedName)}||${normTextKey(finalPartId)}||${normTextKey(opRaw)}||${normalizeMachineKey(machineRaw)}`;
+                  if (seenMachineStepKeys.has(dedupKey)) {
+                    duplicateSkippedCount++;
+                    continue;
+                  }
+                  seenMachineStepKeys.add(dedupKey);
+
                   const partKey = finalPartId.trim().toUpperCase();
                   const nextStepOrder = (partStepCounter.get(partKey) || 0) + 1;
                   partStepCounter.set(partKey, nextStepOrder);
@@ -19408,7 +19422,8 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
                   score: totalScore,
                   items: sheetNorms,
                   warnings,
-                  missingMachineColumn: isMachineStageTab && machineCol === -1
+                  missingMachineColumn: isMachineStageTab && machineCol === -1,
+                  duplicateSkippedCount
                 });
               }
             }
@@ -19438,10 +19453,13 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
               const updated = [...preserved, ...imported];
               storageService.saveNorms(updated);
               const uniqueParts = importedPartKeys.size;
+              const dupText = bestCandidate.duplicateSkippedCount && bestCandidate.duplicateSkippedCount > 0
+                ? `\n\nℹ️ Đã bỏ qua ${bestCandidate.duplicateSkippedCount} dòng trùng (cùng Tên LK, Mã LK, Công đoạn, Máy sử dụng — chỉ giữ dòng đầu tiên từ trên xuống).`
+                : '';
               const warnText = bestCandidate.warnings.length > 0
                 ? `\n\n⚠️ Đã bỏ qua ${bestCandidate.warnings.length} dòng lỗi:\n${bestCandidate.warnings.slice(0, 5).join('\n')}${bestCandidate.warnings.length > 5 ? `\n... và ${bestCandidate.warnings.length - 5} dòng khác` : ''}`
                 : '';
-              alert(`Đã nhập thành công ${imported.length} bước định mức (${uniqueParts} linh kiện) cho ${STAGES.find(s => s.id === activeTab)?.name} từ sheet "${bestCandidate.sheetName}"!${warnText}`);
+              alert(`Đã nhập thành công ${imported.length} bước định mức (${uniqueParts} linh kiện) cho ${STAGES.find(s => s.id === activeTab)?.name} từ sheet "${bestCandidate.sheetName}"!${dupText}${warnText}`);
             } else {
               const updated = [...currentNorms];
               imported.forEach(newNorm => {
@@ -19473,6 +19491,15 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
       className="space-y-8"
     >
       <div className="flex bg-white p-2 rounded-2xl border border-gray-200 shadow-sm gap-2 overflow-x-auto">
+        <button
+          onClick={() => setActiveTab('LASER')}
+          className={cn(
+            "flex-1 py-4 px-6 rounded-xl font-bold uppercase tracking-widest transition-all whitespace-nowrap",
+            activeTab === 'LASER' ? "bg-blue-600 text-white shadow-lg" : "text-gray-400 hover:bg-gray-50"
+          )}
+        >
+          Laser
+        </button>
         <button
           onClick={() => setActiveTab('NESTING')}
           className={cn(
@@ -19554,7 +19581,7 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
             </h2>
             <p className="text-sm text-gray-500 mt-1">
               {activeTab === 'NESTING' 
-                ? 'Khai báo các linh kiện được cắt chung trên một bàn máy (tấm tôn) để tối ưu thời gian' 
+                ? 'Bảng tham khảo tổ hợp linh kiện cắt chung trên bàn máy (Chỉ để xem — lịch sản xuất Laser tự động lấy theo định mức từng linh kiện ở tab Laser)' 
                 : activeTab === 'LASER_HSQD'
                 ? 'Quản lý hệ số quy đổi sản phẩm/linh kiện cho công đoạn Cắt Laser'
                 : activeTab === 'BW_HSQD'
@@ -19571,6 +19598,11 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
+            {activeTab === 'NESTING' && (
+              <span className="px-4 py-2.5 rounded-xl bg-orange-50 border border-orange-200 text-orange-700 text-xs font-bold uppercase tracking-wider">
+                Chỉ xem (Tham khảo)
+              </span>
+            )}
             {/* Nút Xuất dữ liệu Excel chuẩn mẫu theo từng Tab */}
             <button
               type="button"
@@ -19582,76 +19614,75 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
               <span>Xuất Excel</span>
             </button>
 
-            {/* Nút Tải File Mẫu cho từng Tab */}
-            <button
-              type="button"
-              onClick={() => downloadNormTemplate(activeTab)}
-              className="flex items-center gap-2 px-5 py-3.5 bg-white border-2 border-emerald-600 text-emerald-700 hover:bg-emerald-50 rounded-xl text-xs font-bold uppercase tracking-wider transition-all shadow-sm cursor-pointer"
-              title="Tải file Excel mẫu chuẩn cho tab hiện tại"
-            >
-              <FileDown size={18} className="text-emerald-600" />
-              <span>Tải file mẫu Excel</span>
-            </button>
+            {activeTab !== 'NESTING' && (
+              <>
+                {/* Nút Tải File Mẫu cho từng Tab */}
+                <button
+                  type="button"
+                  onClick={() => downloadNormTemplate(activeTab)}
+                  className="flex items-center gap-2 px-5 py-3.5 bg-white border-2 border-emerald-600 text-emerald-700 hover:bg-emerald-50 rounded-xl text-xs font-bold uppercase tracking-wider transition-all shadow-sm cursor-pointer"
+                  title="Tải file Excel mẫu chuẩn cho tab hiện tại"
+                >
+                  <FileDown size={18} className="text-emerald-600" />
+                  <span>Tải file mẫu Excel</span>
+                </button>
 
-            {/* Nút Xóa Tất Cả cho từng tab */}
-            {((activeTab === 'NESTING' && nesting.length > 0) ||
-              (activeTab === 'LASER_HSQD' && laserHSQD.length > 0) ||
-              (activeTab === 'BW_HSQD' && bendingWeldingHSQD.length > 0) ||
-              (activeTab === 'PAINTING_HSQD' && paintingHSQD.length > 0) ||
-              (activeTab === 'GLAZING_STAGE' && glazingStageHSQD.length > 0) ||
-              (activeTab !== 'NESTING' && activeTab !== 'LASER_HSQD' && activeTab !== 'BW_HSQD' && activeTab !== 'GLAZING_STAGE' && activeTab !== 'PAINTING_HSQD' && norms.filter(n => n.stageId === activeTab).length > 0)) && (
-              <button 
-                onClick={() => {
-                  const tabName = activeTab === 'NESTING' ? 'định mức tổ hợp Laser'
-                    : activeTab === 'LASER_HSQD' ? 'toàn bộ HSQĐ Laser'
-                    : activeTab === 'BW_HSQD' ? 'toàn bộ HSQĐ Chấn/Hàn'
-                    : activeTab === 'PAINTING_HSQD' ? 'toàn bộ HSQĐ Sơn'
-                    : activeTab === 'GLAZING_STAGE' ? 'toàn bộ HSQĐ Dán Kính 2'
-                    : activeTab === 'GLAZING' ? 'toàn bộ HSQĐ Dán Kính (Xưởng Cơ Khí)'
-                    : activeTab === 'DCLR'
-                    ? `toàn bộ HSQĐ của ${STAGES.find(s => s.id === activeTab)?.name}`
-                    : `toàn bộ định mức của ${STAGES.find(s => s.id === activeTab)?.name}`;
-                  if (confirm(`Bạn có chắc chắn muốn xóa ${tabName}?`)) {
-                    if (activeTab === 'NESTING') {
-                      storageService.saveLaserNesting([]);
-                      onNormsChange();
-                    } else if (activeTab === 'LASER_HSQD') {
-                      storageService.saveLaserHSQD([]);
-                      setLaserHSQD([]);
-                      onNormsChange();
-                    } else if (activeTab === 'PAINTING_HSQD') {
-                      storageService.savePaintingHSQD([]);
-                      setPaintingHSQD([]);
-                      onNormsChange();
-                    } else if (activeTab === 'GLAZING_STAGE') {
-                      storageService.saveGlazingStageHSQD([]);
-                      setGlazingStageHSQD([]);
-                      onNormsChange();
-                    } else if (activeTab === 'BW_HSQD') {
-                      storageService.saveBendingWeldingHSQD([]);
-                      setBendingWeldingHSQD([]);
-                      onNormsChange();
-                    } else {
-                      const updated = norms.filter(n => n.stageId !== activeTab);
-                      storageService.saveNorms(updated);
-                      onNormsChange();
-                    }
-                  }
-                }}
-                className="px-5 py-3.5 border border-red-200 text-red-600 rounded-xl text-xs font-bold uppercase hover:bg-red-50 transition-all font-mono cursor-pointer"
-              >
-                Xóa tất cả
-              </button>
+                {/* Nút Xóa Tất Cả cho từng tab */}
+                {((activeTab === 'LASER_HSQD' && laserHSQD.length > 0) ||
+                  (activeTab === 'BW_HSQD' && bendingWeldingHSQD.length > 0) ||
+                  (activeTab === 'PAINTING_HSQD' && paintingHSQD.length > 0) ||
+                  (activeTab === 'GLAZING_STAGE' && glazingStageHSQD.length > 0) ||
+                  (activeTab !== 'LASER_HSQD' && activeTab !== 'BW_HSQD' && activeTab !== 'GLAZING_STAGE' && activeTab !== 'PAINTING_HSQD' && norms.filter(n => n.stageId === activeTab).length > 0)) && (
+                  <button 
+                    onClick={() => {
+                      const tabName = activeTab === 'LASER_HSQD' ? 'toàn bộ HSQĐ Laser'
+                        : activeTab === 'BW_HSQD' ? 'toàn bộ HSQĐ Chấn/Hàn'
+                        : activeTab === 'PAINTING_HSQD' ? 'toàn bộ HSQĐ Sơn'
+                        : activeTab === 'GLAZING_STAGE' ? 'toàn bộ HSQĐ Dán Kính 2'
+                        : activeTab === 'GLAZING' ? 'toàn bộ HSQĐ Dán Kính (Xưởng Cơ Khí)'
+                        : activeTab === 'DCLR'
+                        ? `toàn bộ HSQĐ của ${STAGES.find(s => s.id === activeTab)?.name}`
+                        : `toàn bộ định mức của ${STAGES.find(s => s.id === activeTab)?.name}`;
+                      if (confirm(`Bạn có chắc chắn muốn xóa ${tabName}?`)) {
+                        if (activeTab === 'LASER_HSQD') {
+                          storageService.saveLaserHSQD([]);
+                          setLaserHSQD([]);
+                          onNormsChange();
+                        } else if (activeTab === 'PAINTING_HSQD') {
+                          storageService.savePaintingHSQD([]);
+                          setPaintingHSQD([]);
+                          onNormsChange();
+                        } else if (activeTab === 'GLAZING_STAGE') {
+                          storageService.saveGlazingStageHSQD([]);
+                          setGlazingStageHSQD([]);
+                          onNormsChange();
+                        } else if (activeTab === 'BW_HSQD') {
+                          storageService.saveBendingWeldingHSQD([]);
+                          setBendingWeldingHSQD([]);
+                          onNormsChange();
+                        } else {
+                          const updated = norms.filter(n => n.stageId !== activeTab);
+                          storageService.saveNorms(updated);
+                          onNormsChange();
+                        }
+                      }
+                    }}
+                    className="px-5 py-3.5 border border-red-200 text-red-600 rounded-xl text-xs font-bold uppercase hover:bg-red-50 transition-all font-mono cursor-pointer"
+                  >
+                    Xóa tất cả
+                  </button>
+                )}
+
+                <label className={cn(
+                  "flex items-center gap-2.5 px-6 py-3.5 bg-[#141414] text-white rounded-xl text-xs font-bold uppercase tracking-wider cursor-pointer hover:bg-black transition-all shadow-md font-mono",
+                  isImporting && "opacity-50 cursor-not-allowed"
+                )}>
+                  <FileUp size={18} />
+                  {isImporting ? 'Đang nhập...' : `Nhập ${activeTab === 'LASER_HSQD' ? 'HSQĐ Laser' : activeTab === 'BW_HSQD' ? 'HSQĐ Chấn/Hàn' : activeTab === 'PAINTING_HSQD' ? 'HSQĐ Sơn' : activeTab === 'GLAZING_STAGE' ? 'HSQĐ Dán Kính 2' : (activeTab === 'DCLR' || activeTab === 'GLAZING') ? `HSQĐ ${activeTab === 'GLAZING' ? 'Dán Kính (Xưởng CK)' : STAGES.find(s => s.id === activeTab)?.name}` : `định mức ${activeTab}`}`}
+                  <input type="file" accept=".xlsx, .xls" className="hidden" onChange={handleImport} disabled={isImporting} />
+                </label>
+              </>
             )}
-
-            <label className={cn(
-              "flex items-center gap-2.5 px-6 py-3.5 bg-[#141414] text-white rounded-xl text-xs font-bold uppercase tracking-wider cursor-pointer hover:bg-black transition-all shadow-md font-mono",
-              isImporting && "opacity-50 cursor-not-allowed"
-            )}>
-              <FileUp size={18} />
-              {isImporting ? 'Đang nhập...' : `Nhập ${activeTab === 'NESTING' ? 'file Tổ hợp' : activeTab === 'LASER_HSQD' ? 'HSQĐ Laser' : activeTab === 'BW_HSQD' ? 'HSQĐ Chấn/Hàn' : activeTab === 'PAINTING_HSQD' ? 'HSQĐ Sơn' : activeTab === 'GLAZING_STAGE' ? 'HSQĐ Dán Kính 2' : (activeTab === 'DCLR' || activeTab === 'GLAZING') ? `HSQĐ ${activeTab === 'GLAZING' ? 'Dán Kính (Xưởng CK)' : STAGES.find(s => s.id === activeTab)?.name}` : `định mức ${activeTab}`}`}
-              <input type="file" accept=".xlsx, .xls" className="hidden" onChange={handleImport} disabled={isImporting} />
-            </label>
           </div>
         </div>
 
