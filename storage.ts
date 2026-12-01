@@ -3058,8 +3058,15 @@ export const storageService = {
     // Only store QR labels within the last 24 hours
     const cutoff = Date.now() - 24 * 60 * 60 * 1000;
     const filtered = labels.filter(l => l && l.timestamp && l.timestamp >= cutoff);
-    localStorage.setItem('wip_labels', JSON.stringify(filtered));
     cache['wip_labels'] = filtered;
+    try {
+      localStorage.setItem('wip_labels', JSON.stringify(filtered));
+    } catch (e) {
+      // Nếu đầy localStorage quota, giữ các nhãn mới nhất trong localStorage để không lỗi khi in
+      try {
+        localStorage.setItem('wip_labels', JSON.stringify(filtered.slice(0, 150)));
+      } catch {}
+    }
   },
 
   getLabels(): Transaction[] {
@@ -3071,7 +3078,9 @@ export const storageService = {
       const initialLength = parsed.length;
       parsed = parsed.filter((t: any) => t && t.timestamp && t.timestamp >= cutoff);
       if (parsed.length !== initialLength) {
-        localStorage.setItem('wip_labels', JSON.stringify(parsed));
+        try {
+          localStorage.setItem('wip_labels', JSON.stringify(parsed));
+        } catch {}
       }
       return parsed;
     });
@@ -3082,16 +3091,24 @@ export const storageService = {
     const cutoff = Date.now() - 24 * 60 * 60 * 1000;
     const existing = this.getLabels().filter(l => l && l.timestamp && l.timestamp >= cutoff && l.id !== label.id);
     const labels = [label, ...existing];
-    localStorage.setItem('wip_labels', JSON.stringify(labels));
     cache['wip_labels'] = labels;
+    try {
+      localStorage.setItem('wip_labels', JSON.stringify(labels));
+    } catch {
+      try {
+        localStorage.setItem('wip_labels', JSON.stringify(labels.slice(0, 150)));
+      } catch {}
+    }
     queueLabelInsert(label);
   },
 
   deleteLabel(id: string) {
     const cutoff = Date.now() - 24 * 60 * 60 * 1000;
     const labels = this.getLabels().filter(l => l.id !== id && l.timestamp >= cutoff);
-    localStorage.setItem('wip_labels', JSON.stringify(labels));
     cache['wip_labels'] = labels;
+    try {
+      localStorage.setItem('wip_labels', JSON.stringify(labels));
+    } catch {}
     deleteLabelFromSupabase(id);
   },
 
@@ -3903,7 +3920,7 @@ export const storageService = {
       this.saveLabels(labels);
     }
 
-    // 2. Update in transactions (wip_transactions)
+    // 2. Update in transactions (wip_transactions in memory cache only; localStorage does not store full transactions)
     const transactions: Transaction[] = this.getTransactions();
     const idx = transactions.findIndex(t => t.id === txId);
     if (idx !== -1) {
@@ -3913,8 +3930,11 @@ export const storageService = {
       }
       const cutoff = Date.now() - 35 * 24 * 60 * 60 * 1000;
       const filtered = transactions.filter((t: any) => t && t.timestamp && t.timestamp >= cutoff);
-      localStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify(filtered));
       cache[STORAGE_KEYS.TRANSACTIONS] = filtered;
+      try {
+        localStorage.removeItem(STORAGE_KEYS.TRANSACTIONS);
+        localStorage.removeItem('wip_transactions');
+      } catch {}
     }
 
     // 3. Fallback search if not indexed yet
@@ -6742,6 +6762,7 @@ export const storageService = {
       targetPo.plannedStartTime = newExpectedTime - (targetPo.leadTime ? targetPo.leadTime * 1000 : 0);
     }
     targetPo.expectedCompletionTime = newExpectedTime;
+    delete targetPo.capacityOverflowDates;
 
     this.saveProductionOrders(pos);
     await persistProductionOrdersToSupabase([targetPo]);
@@ -6764,6 +6785,7 @@ export const storageService = {
         targetPo.plannedStartTime = newExpectedTime - (targetPo.leadTime ? targetPo.leadTime * 1000 : 0);
       }
       targetPo.expectedCompletionTime = newExpectedTime;
+      delete targetPo.capacityOverflowDates;
       updatedList.push(targetPo);
     });
 

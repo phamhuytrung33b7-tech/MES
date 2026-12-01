@@ -860,8 +860,10 @@ function A7QRLabelCard({
   const targetStageName = STAGES.find(s => s.id === rawTargetStage)?.name || 
     (rawTargetStage === 'DCLR' ? 'Lắp ráp (DCLR)' : 'HOÀN THÀNH');
 
-  const po = storageService.getProductionOrders().find(p => p.id === label.poId);
+  const allPOsForLabel = useMemo(() => storageService.getProductionOrders(), [label.poId]);
+  const po = allPOsForLabel.find(p => p.id === label.poId);
   const masterId = po?.masterPoId || label.qrData?.split('|')?.[7];
+  const masterPoForLabel = masterId ? allPOsForLabel.find(p => p.id === masterId) : undefined;
 
   // Responsive font size and QR size scaling based on settings (or defaults for A7)
   const baseFontSize = Math.min(Math.max(labelSettings?.fontSize || 10, 7), 14);
@@ -1010,7 +1012,7 @@ function A7QRLabelCard({
             </div>
             <div className="flex justify-between items-center font-black text-black">
               <span className="font-black text-black">KH PO Tổng:</span>
-              <span className="font-black text-black">{label.qrData?.split('|')?.[9] || storageService.getProductionOrders().find(p => p.id === masterId)?.targetQuantity || 0} máy</span>
+              <span className="font-black text-black">{label.qrData?.split('|')?.[9] || masterPoForLabel?.targetQuantity || 0} máy</span>
             </div>
           </>
         )}
@@ -1213,18 +1215,14 @@ export default function App() {
 
     try {
       const tx = storageService.recordStageOut(selectedPart, selectedStage, quantity, sourceLocation, targetStageId, poId);
-      
-      // Update inventory state immediately
-      const updatedInventory = storageService.getInventory();
-      setInventory(updatedInventory);
-      
+
       setLastTransaction(tx);
       const part = parts.find(p => p.id === selectedPart);
       const partName = getProcessValue(part?.name, part, selectedStage, 'OUT');
       const locationName = sourceLocation === 'IN' ? 'KHO_IN' : 'KHO_OUT';
       setSuccess(`Đã xuất từ ${locationName} ${quantity} ${partName} tại ${STAGES.find(s => s.id === selectedStage)?.name}`);
       setQuantity(0);
-      
+
       refreshData();
 
       // Ensure we don't automatically trigger print, just show preview
@@ -1273,27 +1271,51 @@ export default function App() {
   const handlePrint = (label: Transaction) => {
     if (!label) return;
     setLastTransaction(label);
-    if (label.id) {
-      storageService.setTransactionPrinted(label.id, true);
+    try {
+      if (label.id) {
+        storageService.setTransactionPrinted(label.id, true);
+      }
+    } catch (err) {
+      console.warn('setTransactionPrinted warning:', err);
     }
-    refreshData();
-    // Auto trigger print when handlePrint is called (except from produce view form submit)
-    handlePrintConfirm();
+    handlePrintConfirm(true);
   };
 
   const handlePreviewOnly = (label: Transaction) => {
     if (!label) return;
     setLastTransaction(label);
-    if (label.id) {
-      storageService.setTransactionPrinted(label.id, true);
-    }
+    try {
+      if (label.id) {
+        storageService.setTransactionPrinted(label.id, true);
+      }
+    } catch {}
     refreshData();
   };
 
-  const handlePrintConfirm = () => {
-    setTimeout(() => {
-      window.print();
-    }, 200);
+  const handlePrintConfirm = (shouldRefreshAfter: boolean = false) => {
+    let refreshed = false;
+    const finishAfterPrint = () => {
+      if (refreshed) return;
+      refreshed = true;
+      window.removeEventListener('afterprint', finishAfterPrint);
+      if (shouldRefreshAfter) {
+        refreshData();
+      }
+    };
+
+    if (shouldRefreshAfter) {
+      window.addEventListener('afterprint', finishAfterPrint, { once: true });
+    }
+
+    // Chờ React render xong #print-area trong 2 frame trước khi gọi window.print() (tránh lag do refresh toàn app trước khi in)
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        window.print();
+        if (shouldRefreshAfter) {
+          setTimeout(finishAfterPrint, 1200);
+        }
+      });
+    });
   };
 
   const copyToClipboard = (text: string) => {
@@ -1311,7 +1333,7 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-screen bg-[#F8F9FA] text-gray-900 font-sans overflow-hidden print:bg-white">
+    <div className="flex h-screen bg-[#F8F9FA] text-gray-900 font-sans overflow-hidden print:bg-white print:block print:h-auto print:overflow-visible print:m-0 print:p-0">
       <GlobalDialogs />
       <style>
         {`
@@ -1320,11 +1342,16 @@ export default function App() {
               size: ${labelSettings.width}mm ${labelSettings.height}mm;
               margin: 0;
             }
-            body * {
-              visibility: hidden;
+            html, body {
+              margin: 0 !important;
+              padding: 0 !important;
+              width: ${labelSettings.width}mm !important;
+              height: auto !important;
+              overflow: visible !important;
+              background: #ffffff !important;
             }
             #print-area, #print-area * {
-              visibility: visible;
+              visibility: visible !important;
               color: #000000 !important;
               border-color: #000000 !important;
               opacity: 1 !important;
@@ -1333,19 +1360,19 @@ export default function App() {
               print-color-adjust: exact !important;
             }
             #print-area {
-              position: absolute;
-              left: 0;
-              top: 0;
-              width: ${labelSettings.width}mm;
-              height: ${labelSettings.height}mm;
-              padding: 0;
-              margin: 0;
-              display: flex;
-              flex-direction: column;
-              align-items: center;
-              justify-content: center;
+              position: static !important;
+              width: ${labelSettings.width}mm !important;
+              height: ${labelSettings.height}mm !important;
+              padding: 0 !important;
+              margin: 0 !important;
+              display: flex !important;
+              flex-direction: column !important;
+              align-items: center !important;
+              justify-content: center !important;
               background: #ffffff !important;
-              overflow: hidden;
+              overflow: hidden !important;
+              page-break-after: avoid !important;
+              break-inside: avoid !important;
             }
             .no-print {
               display: none !important;
@@ -1355,7 +1382,7 @@ export default function App() {
       </style>
 
       {/* Hidden Print Area */}
-      <div id="print-area" className="hidden print:block">
+      <div id="print-area" className="hidden print:flex">
         {lastTransaction && (
           <A7QRLabelCard label={lastTransaction} parts={parts} labelSettings={labelSettings} isPrintArea={true} />
         )}
@@ -1365,13 +1392,13 @@ export default function App() {
       {isSidebarOpen && (
         <div 
           onClick={() => setIsSidebarOpen(false)} 
-          className="fixed inset-0 bg-black/60 backdrop-blur-xs z-40 md:hidden animate-in fade-in duration-200" 
+          className="fixed inset-0 bg-black/60 backdrop-blur-xs z-40 md:hidden animate-in fade-in duration-200 print:hidden" 
         />
       )}
 
       {/* Sidebar */}
       <aside className={cn(
-        "bg-white border-r border-gray-200 transition-all duration-300 flex flex-col z-50 fixed inset-y-0 left-0 md:static md:z-auto shadow-2xl md:shadow-none",
+        "bg-white border-r border-gray-200 transition-all duration-300 flex flex-col z-50 fixed inset-y-0 left-0 md:static md:z-auto shadow-2xl md:shadow-none print:hidden",
         isSidebarOpen 
           ? "w-64 translate-x-0" 
           : "-translate-x-full md:translate-x-0 md:w-20"
@@ -1608,7 +1635,7 @@ export default function App() {
       </aside>
 
       {/* Main Content Area */}
-      <div className="flex-1 flex flex-col overflow-hidden min-w-0">
+      <div className="flex-1 flex flex-col overflow-hidden min-w-0 print:hidden">
         {/* Top Header */}
         <header className="bg-white border-b border-gray-200 py-2.5 px-3 sm:px-6 flex justify-between items-center shadow-xs z-40 gap-2">
           <div className="flex items-center gap-2 sm:gap-4 min-w-0">
@@ -2049,7 +2076,7 @@ export default function App() {
             initial={{ opacity: 0, x: 100 }}
             animate={{ opacity: 1, x: 0 }}
             exit={{ opacity: 0, x: 100 }}
-            className="fixed top-20 right-8 z-50 w-80"
+            className="fixed top-20 right-8 z-50 w-80 print:hidden"
           >
             <div className={cn(
               "p-4 rounded-lg shadow-2xl border flex items-start justify-between",
@@ -20130,7 +20157,18 @@ function WorkingHoursView({ onUpdate }: { onUpdate?: () => void }) {
     });
   };
 
-  const handleSave = async () => {
+  const handleSave = () => {
+    storageService.saveShiftConfigs(configs);
+    storageService.saveMachineStatuses(machineStatuses);
+    onUpdate?.();
+
+    setSaveFeedback({
+      message: 'Đã lưu cấu hình ca, giờ nghỉ & trạng thái máy. Thay đổi mới chỉ áp dụng từ các Lệnh sản xuất tạo mới (PO cũ giữ nguyên để sửa tay).',
+      type: 'success'
+    });
+  };
+
+  const handleRecalculateBrokenPOs = async () => {
     if (isRecalculating) return;
     setIsRecalculating(true);
     try {
@@ -20140,8 +20178,7 @@ function WorkingHoursView({ onUpdate }: { onUpdate?: () => void }) {
       onUpdate?.();
 
       const partsMsg: string[] = [
-        `Đã lưu cấu hình ca, giờ nghỉ & trạng thái máy`,
-        `cập nhật lại lịch cho ${summary.updatedMasters} PO tổng (${summary.updatedSubPOs} PO con)`
+        `Đã tính lại lịch cho ${summary.updatedMasters} PO tổng (${summary.updatedSubPOs} PO con)`
       ];
       if (summary.redirectedSubPOs > 0) partsMsg.push(`chuyển máy thay thế ${summary.redirectedSubPOs} PO con`);
       if (summary.overflowSubPOs > 0) partsMsg.push(`dời ngày quá tải ${summary.overflowSubPOs} PO con`);
@@ -20232,7 +20269,7 @@ function WorkingHoursView({ onUpdate }: { onUpdate?: () => void }) {
         <div>
           <h2 className="text-2xl font-bold tracking-tight">Cấu hình thời gian làm việc & Quản lý máy</h2>
           <p className="text-sm text-gray-500 mt-1">
-            Cài đặt ca làm việc, giờ nghỉ ngơi, lịch Chủ Nhật và trạng thái máy hoạt động / máy hư để hệ thống tự động tính quỹ giờ máy và lập lịch PO chính xác.
+            Cài đặt ca làm việc, giờ nghỉ ngơi, lịch Chủ Nhật và trạng thái máy để áp dụng cho các Lệnh sản xuất tạo mới (PO cũ giữ nguyên để sửa tay).
           </p>
         </div>
         <div className="flex gap-4">
@@ -20245,11 +20282,10 @@ function WorkingHoursView({ onUpdate }: { onUpdate?: () => void }) {
           </button>
           <button 
             onClick={handleSave}
-            disabled={isRecalculating}
-            className="flex items-center gap-2 px-8 py-4 bg-blue-600 text-white rounded-xl font-bold uppercase tracking-widest hover:bg-blue-700 transition-all shadow-lg disabled:opacity-60 cursor-pointer"
+            className="flex items-center gap-2 px-8 py-4 bg-blue-600 text-white rounded-xl font-bold uppercase tracking-widest hover:bg-blue-700 transition-all shadow-lg cursor-pointer"
           >
-            {isRecalculating ? <Loader2 size={20} className="animate-spin" /> : <Save size={20} />}
-            {isRecalculating ? 'Đang tính lại lịch...' : 'Lưu cài đặt'}
+            <Save size={20} />
+            Lưu cài đặt
           </button>
         </div>
       </div>
@@ -20451,12 +20487,23 @@ function WorkingHoursView({ onUpdate }: { onUpdate?: () => void }) {
             <button
               type="button"
               onClick={handleSave}
-              disabled={isRecalculating}
-              className="inline-flex items-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold uppercase tracking-wider shadow-md transition-all disabled:opacity-60 cursor-pointer"
+              className="inline-flex items-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold uppercase tracking-wider shadow-md transition-all cursor-pointer"
             >
-              {isRecalculating ? <Loader2 size={15} className="animate-spin" /> : <RefreshCw size={15} />}
-              <span>{isRecalculating ? 'Đang tính lại...' : 'Lưu & Tính lại lịch PO'}</span>
+              <Save size={15} />
+              <span>Lưu trạng thái máy</span>
             </button>
+            {machineStats.broken > 0 && (
+              <button
+                type="button"
+                onClick={handleRecalculateBrokenPOs}
+                disabled={isRecalculating}
+                title="Chỉ bấm nếu muốn dời hàng chờ của các PO đang chạy trên máy hư sang máy thay thế"
+                className="inline-flex items-center gap-2 px-4 py-2.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 rounded-xl text-xs font-bold transition-all disabled:opacity-60 cursor-pointer"
+              >
+                {isRecalculating ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+                <span>{isRecalculating ? 'Đang tính lại...' : 'Chuyển lịch PO máy hư'}</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -20688,9 +20735,11 @@ function DefectModal({ data, onClose, onDefectRecorded, inventory, setLastTransa
   const handlePrint = () => {
     if (recordedTx) {
       setLastTransaction(recordedTx);
-      setTimeout(() => {
-        window.print();
-      }, 200);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          window.print();
+        });
+      });
     }
   };
 
@@ -20878,9 +20927,11 @@ function DisposalModal({ data, onClose, onDisposed, setLastTransaction }: { data
   const handlePrint = () => {
     if (recordedTx) {
       setLastTransaction(recordedTx);
-      setTimeout(() => {
-        window.print();
-      }, 200);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          window.print();
+        });
+      });
     }
   };
 
