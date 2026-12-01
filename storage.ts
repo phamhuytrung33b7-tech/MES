@@ -1082,7 +1082,7 @@ export const DEFAULT_SYSTEM_USERS: UserAccount[] = [
     canViewOwnStageExportedLabels: true,
     canViewAllStageLabels: true,
     canAddInventory: false,
-    canEditPOTime: false,
+    canEditPOTime: true,
     canInstantInboundQR: false,
     isActive: true,
     createdAt: 1700000000006
@@ -1181,10 +1181,16 @@ export function ensureDefaultSystemUsers(existing?: UserAccount[] | null): { use
   }
 
   const normalized = list.map(u => {
+    const uname = (u.username || '').trim().toLowerCase();
     if (u.role === 'ADMIN') {
-      if (!u.canApproveOddPO || !u.canViewOwnStageExportedLabels || !u.canViewAllStageLabels) {
+      if (!u.canApproveOddPO || !u.canViewOwnStageExportedLabels || !u.canViewAllStageLabels || !u.canEditPOTime) {
         changed = true;
-        return { ...u, canApproveOddPO: true, canViewOwnStageExportedLabels: true, canViewAllStageLabels: true };
+        return { ...u, canApproveOddPO: true, canViewOwnStageExportedLabels: true, canViewAllStageLabels: true, canEditPOTime: true };
+      }
+    } else if (uname === 'totruong') {
+      if (!u.canEditPOTime || !u.canViewAllStageLabels || !u.canViewOwnStageExportedLabels) {
+        changed = true;
+        return { ...u, canEditPOTime: true, canViewAllStageLabels: true, canViewOwnStageExportedLabels: true };
       }
     }
     return u;
@@ -5200,6 +5206,7 @@ export const storageService = {
   previewMasterPOSchedule(modelId: string, quantity: number, targetCompletionTime?: number, customLeadTime?: number): {
     plannedStartTime: number;
     expectedCompletionTime: number;
+    childMaxEnd: number;
     isLate: boolean;
     brokenWarnings: string[];
     redirectedMachines: { from: string; to: string; reason?: string }[];
@@ -5207,6 +5214,7 @@ export const storageService = {
   } {
     const {
       masterPo,
+      childMaxEnd,
       isLate,
       brokenWarnings,
       redirectedMachines,
@@ -5215,6 +5223,7 @@ export const storageService = {
     return {
       plannedStartTime: masterPo.plannedStartTime || Date.now(),
       expectedCompletionTime: masterPo.expectedCompletionTime || Date.now(),
+      childMaxEnd: childMaxEnd || masterPo.expectedCompletionTime || Date.now(),
       isLate: Boolean(isLate),
       brokenWarnings: brokenWarnings || [],
       redirectedMachines: redirectedMachines || [],
@@ -5845,7 +5854,8 @@ export const storageService = {
       createdAt: timestamp,
       plannedStartTime: bestStart,
       leadTime: customLeadTime,
-      expectedCompletionTime: bestEnd,
+      // Giữ nguyên ngày mong muốn hoàn thành do người dùng nhập cho PO tổng, không bị lùi theo PO con
+      expectedCompletionTime: targetCompletionTime || bestEnd,
       isOddPO: isOddPO || undefined,
       isRMA: isRMAOrder || undefined,
       note: customNote || (isOddPO ? `PO Dư Lẻ (${selectedLaserPartIds!.length} LK Cắt Laser)` : (isRMAOrder ? 'Kế hoạch RMA' : undefined)),
@@ -5858,6 +5868,7 @@ export const storageService = {
     return {
       masterPo,
       allChildPOs: bestChildPOs,
+      childMaxEnd: bestEnd,
       isLate,
       targetCompletionTime,
       brokenWarnings,
@@ -6442,7 +6453,7 @@ export const storageService = {
       });
 
       master.plannedStartTime = best.minStart;
-      master.expectedCompletionTime = best.maxEnd;
+      master.expectedCompletionTime = targetCompletionTime || best.maxEnd;
       master.assignedMachines = masterAssigned.size > 0 ? Array.from(masterAssigned) : undefined;
       master.redirectedMachines = masterRedirected.size > 0 ? Array.from(masterRedirected.values()) : undefined;
       master.capacityOverflowDates = masterOverflow.size > 0 ? Array.from(masterOverflow) : undefined;
@@ -6755,14 +6766,22 @@ export const storageService = {
     const targetPo = pos.find(p => p.id === id);
     if (!targetPo) return;
 
-    if (targetPo.expectedCompletionTime && targetPo.plannedStartTime) {
-      const timeDiff = newExpectedTime - targetPo.expectedCompletionTime;
-      targetPo.plannedStartTime += timeDiff;
-    } else if (!targetPo.plannedStartTime) {
-      targetPo.plannedStartTime = newExpectedTime - (targetPo.leadTime ? targetPo.leadTime * 1000 : 0);
+    const isMasterPo = !targetPo.masterPoId && !targetPo.stageId;
+    if (isMasterPo) {
+      targetPo.expectedCompletionTime = newExpectedTime;
+      const deadlines = this.getPOTargetDeadlines();
+      deadlines[targetPo.id] = newExpectedTime;
+      this.savePOTargetDeadlines(deadlines);
+    } else {
+      if (targetPo.expectedCompletionTime && targetPo.plannedStartTime) {
+        const timeDiff = newExpectedTime - targetPo.expectedCompletionTime;
+        targetPo.plannedStartTime += timeDiff;
+      } else if (!targetPo.plannedStartTime) {
+        targetPo.plannedStartTime = newExpectedTime - (targetPo.leadTime ? targetPo.leadTime * 1000 : 0);
+      }
+      targetPo.expectedCompletionTime = newExpectedTime;
+      delete targetPo.capacityOverflowDates;
     }
-    targetPo.expectedCompletionTime = newExpectedTime;
-    delete targetPo.capacityOverflowDates;
 
     this.saveProductionOrders(pos);
     await persistProductionOrdersToSupabase([targetPo]);

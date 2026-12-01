@@ -2857,6 +2857,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   const [estimatedSchedule, setEstimatedSchedule] = useState<{
     start: number;
     end: number;
+    childEnd: number;
     isLate: boolean;
     targetEnd: number;
     brokenWarnings: string[];
@@ -2865,7 +2866,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   } | null>(null);
   const [showDeleteModal, setShowDeleteModal] = useState<string | null>(null);
   const [showEditModal, setShowEditModal] = useState<{ id: string, qty: number } | null>(null);
-  const [showEditTimeModal, setShowEditTimeModal] = useState<{ id: string, timeStr: string } | null>(null);
+  const [showEditTimeModal, setShowEditTimeModal] = useState<{ id: string, timeStr: string, isMaster?: boolean } | null>(null);
   const [selectedSubPoIds, setSelectedSubPoIds] = useState<Set<string>>(new Set());
   const [showBatchEditTimeModal, setShowBatchEditTimeModal] = useState<{
     mode: 'DATE_ONLY' | 'DATETIME';
@@ -2995,9 +2996,15 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
         }));
 
         const createdMasters = await storageService.createBatchMasterPOs(batchItems);
+        const allAfterBatch = storageService.getProductionOrders();
         const lateMasters = createdMasters.filter((m, idx) => {
           const targetTs = batchItems[idx]?.expectedCompletionTime;
-          return Boolean(targetTs && m.expectedCompletionTime && m.expectedCompletionTime > targetTs);
+          if (!targetTs) return false;
+          const childEnds = allAfterBatch
+            .filter(p => p.masterPoId === m.id && p.expectedCompletionTime)
+            .map(p => p.expectedCompletionTime!);
+          const maxChildEnd = childEnds.length > 0 ? Math.max(...childEnds) : (m.expectedCompletionTime || 0);
+          return maxChildEnd > targetTs;
         });
         const brokenMastersCount = createdMasters.filter(m => Boolean(m.machineWarning)).length;
         const redirectedMastersCount = createdMasters.filter(m => (m.redirectedMachines || []).length > 0).length;
@@ -3044,6 +3051,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
       setEstimatedSchedule({
         start: preview.plannedStartTime,
         end: preview.expectedCompletionTime,
+        childEnd: preview.childMaxEnd || preview.expectedCompletionTime,
         isLate: preview.isLate,
         targetEnd: endTs,
         brokenWarnings: preview.brokenWarnings || [],
@@ -3081,13 +3089,22 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
 
   const handleUpdateSubPoTime = async () => {
     const activeUser = currentUser || storageService.getCurrentUser();
-    const canEditTime = activeUser?.role === 'ADMIN' || Boolean(activeUser?.canEditPOTime);
+    const canEditTime = activeUser?.role === 'ADMIN' || activeUser?.username?.toLowerCase() === 'totruong' || Boolean(activeUser?.canEditPOTime);
     if (canEditTime || storageService.verifyAdminPassword(password, activeUser)) {
       if (showEditTimeModal && showEditTimeModal.timeStr) {
-        await storageService.updateSubPoTime(showEditTimeModal.id, new Date(showEditTimeModal.timeStr).getTime());
+        const wasMaster = Boolean(showEditTimeModal.isMaster);
+        const editedId = showEditTimeModal.id;
+        await storageService.updateSubPoTime(editedId, new Date(showEditTimeModal.timeStr).getTime());
         onUpdate();
         setShowEditTimeModal(null);
         setPassword("");
+        setPoFeedback({
+          message: wasMaster
+            ? `✓ Đã cập nhật ngày dự kiến cho PO chính [${editedId}] và đồng bộ Supabase!`
+            : `✓ Đã cập nhật ngày dự kiến cho PO [${editedId}] và đồng bộ Supabase!`,
+          type: 'success'
+        });
+        setTimeout(() => setPoFeedback(null), 5000);
       }
     } else {
       alert('Mật khẩu quản trị không chính xác!');
@@ -3131,7 +3148,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   const handleBatchUpdateSubPoTime = async () => {
     if (!showBatchEditTimeModal || selectedSubPoIds.size === 0 || isSavingBatchTime) return;
     const activeUser = currentUser || storageService.getCurrentUser();
-    const canEditTime = activeUser?.role === 'ADMIN' || Boolean(activeUser?.canEditPOTime);
+    const canEditTime = activeUser?.role === 'ADMIN' || activeUser?.username?.toLowerCase() === 'totruong' || Boolean(activeUser?.canEditPOTime);
     if (!canEditTime && !storageService.verifyAdminPassword(password, activeUser)) {
       alert('Mật khẩu quản trị không chính xác!');
       return;
@@ -3239,9 +3256,13 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
         setActiveTab('RMA');
         setIsRMA(false);
       }
-      const isLateCreated = Boolean(createdMaster.expectedCompletionTime && endTs && createdMaster.expectedCompletionTime > endTs);
+      const childEndsCreated = storageService.getProductionOrders()
+        .filter(p => p.masterPoId === createdMaster.id && p.expectedCompletionTime)
+        .map(p => p.expectedCompletionTime!);
+      const maxChildEndCreated = childEndsCreated.length > 0 ? Math.max(...childEndsCreated) : (createdMaster.expectedCompletionTime || 0);
+      const isLateCreated = Boolean(maxChildEndCreated && endTs && maxChildEndCreated > endTs);
       const createNotices: string[] = [];
-      if (isLateCreated) createNotices.push(`vượt hạn mong muốn (dự kiến xong ${format(new Date(createdMaster.expectedCompletionTime!), 'HH:mm dd/MM/yyyy')})`);
+      if (isLateCreated) createNotices.push(`PO con dự kiến xong muộn hơn hạn mong muốn (${format(new Date(maxChildEndCreated), 'HH:mm dd/MM/yyyy')}), PO tổng vẫn giữ ngày dự kiến ${format(new Date(createdMaster.expectedCompletionTime || endTs), 'HH:mm dd/MM/yyyy')}`);
       if (createdMaster.machineWarning) createNotices.push(createdMaster.machineWarning);
       if (createdMaster.redirectedMachines && createdMaster.redirectedMachines.length > 0) {
         createNotices.push(`chuyển máy thay thế (${createdMaster.redirectedMachines.map(r => `${r.from} → ${r.to}`).join(', ')})`);
@@ -3550,13 +3571,18 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                 {estimatedSchedule && (
                   <div className="text-sm font-medium text-gray-500">
                     <div>
-                      Dự kiến xong:{' '}
-                      <span className={cn("font-bold", estimatedSchedule.isLate ? "text-amber-600" : "text-emerald-700")}>
+                      Dự kiến PO tổng:{' '}
+                      <span className="font-bold text-emerald-700">
                         {format(new Date(estimatedSchedule.end), 'HH:mm - dd/MM/yyyy')}
                       </span>
                     </div>
+                    {estimatedSchedule.isLate && (
+                      <div className="text-xs font-semibold text-amber-600">
+                        PO con dự kiến xong: {format(new Date(estimatedSchedule.childEnd), 'HH:mm - dd/MM/yyyy')}
+                      </div>
+                    )}
                     <div className="text-xs italic text-gray-400">
-                      * Tính tự động theo bước & máy, ca làm việc, giờ nghỉ
+                      * PO tổng giữ nguyên ngày mong muốn; PO con tính tự động theo máy, ca làm việc, giờ nghỉ
                     </div>
                   </div>
                 )}
@@ -3565,7 +3591,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                 <div className="flex items-center gap-2 text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 px-3 py-2 rounded-xl">
                   <AlertCircle size={15} className="text-amber-600 shrink-0" />
                   <span>
-                    Không đủ thời gian để lùi về hạn mong muốn ({format(new Date(estimatedSchedule.targetEnd), 'HH:mm dd/MM')}). Hệ thống đã tự động xếp xuôi từ thời điểm hiện tại và dự kiến sẽ trễ hơn hạn.
+                    Không đủ thời gian để lùi toàn bộ PO con về hạn mong muốn ({format(new Date(estimatedSchedule.targetEnd), 'HH:mm dd/MM')}). Các PO con đã tự xếp xuôi (dự kiến xong {format(new Date(estimatedSchedule.childEnd), 'HH:mm dd/MM')}), ngày dự kiến của PO tổng vẫn giữ nguyên theo hạn mong muốn.
                   </span>
                 </div>
               )}
@@ -3881,18 +3907,60 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                         )}
                       </td>
                       <td className="px-8 py-5">
-                        {master.expectedCompletionTime ? (
-                          <div className="flex flex-col">
-                            <span className="font-mono text-sm font-bold text-blue-600">
-                              {format(new Date(master.expectedCompletionTime), 'HH:mm')}
-                            </span>
-                            <span className="text-xs opacity-50">
-                              {format(new Date(master.expectedCompletionTime), 'dd/MM')}
-                            </span>
-                          </div>
-                        ) : (
-                          <span className="text-xs font-mono opacity-50 uppercase tracking-tighter">-</span>
-                        )}
+                        {(() => {
+                          const activeRowUser = currentUser || storageService.getCurrentUser();
+                          const canEditMasterTime = activeRowUser?.role === 'ADMIN' || activeRowUser?.username?.toLowerCase() === 'totruong' || Boolean(activeRowUser?.canEditPOTime);
+                          return master.expectedCompletionTime ? (
+                            <div className="inline-flex items-center gap-2">
+                              <div className="flex flex-col">
+                                <span className="font-mono text-sm font-bold text-blue-600">
+                                  {format(new Date(master.expectedCompletionTime), 'HH:mm')}
+                                </span>
+                                <span className="text-xs opacity-50">
+                                  {format(new Date(master.expectedCompletionTime), 'dd/MM')}
+                                </span>
+                              </div>
+                              {canEditMasterTime && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setShowEditTimeModal({
+                                      id: master.id,
+                                      timeStr: format(new Date(master.expectedCompletionTime!), "yyyy-MM-dd'T'HH:mm"),
+                                      isMaster: true
+                                    });
+                                  }}
+                                  className="p-1.5 bg-blue-50 hover:bg-blue-100 text-blue-600 rounded-lg transition-all cursor-pointer opacity-75 group-hover:opacity-100"
+                                  title="Chỉnh sửa ngày giờ dự kiến PO chính"
+                                >
+                                  <Edit2 size={13} />
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="inline-flex items-center gap-2">
+                              <span className="text-xs font-mono opacity-50 uppercase tracking-tighter">-</span>
+                              {canEditMasterTime && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setShowEditTimeModal({
+                                      id: master.id,
+                                      timeStr: format(new Date(master.plannedStartTime || Date.now()), "yyyy-MM-dd'T'HH:mm"),
+                                      isMaster: true
+                                    });
+                                  }}
+                                  className="p-1.5 bg-blue-50 hover:bg-blue-100 text-blue-600 rounded-lg transition-all cursor-pointer opacity-75 group-hover:opacity-100"
+                                  title="Chỉnh sửa ngày giờ dự kiến PO chính"
+                                >
+                                  <Edit2 size={13} />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td className="px-8 py-5">
                         <span className={cn(
@@ -4268,7 +4336,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
       <AnimatePresence>
         {showEditTimeModal && (() => {
           const activeUser = currentUser || storageService.getCurrentUser();
-          const canEditTime = activeUser?.role === 'ADMIN' || Boolean(activeUser?.canEditPOTime);
+          const canEditTime = activeUser?.role === 'ADMIN' || activeUser?.username?.toLowerCase() === 'totruong' || Boolean(activeUser?.canEditPOTime);
           return (
             <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
               <motion.div 
@@ -4279,7 +4347,16 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
               >
                 <div className="flex items-center gap-4 text-blue-600">
                   <Edit2 size={32} />
-                  <h3 className="text-xl font-bold">Sửa ngày giờ hoàn thành PO</h3>
+                  <div>
+                    <h3 className="text-xl font-bold">
+                      {showEditTimeModal.isMaster ? 'Sửa ngày dự kiến PO chính' : 'Sửa ngày giờ hoàn thành PO'}
+                    </h3>
+                    {showEditTimeModal.isMaster && (
+                      <p className="text-xs text-gray-500 mt-0.5">
+                        Chỉ cập nhật dự kiến của PO tổng [{showEditTimeModal.id}], không thay đổi các PO con.
+                      </p>
+                    )}
+                  </div>
                 </div>
                 <div className="space-y-4">
                   <div className="space-y-2">
@@ -4336,7 +4413,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
       <AnimatePresence>
         {showBatchEditTimeModal && (() => {
           const activeUser = currentUser || storageService.getCurrentUser();
-          const canEditTime = activeUser?.role === 'ADMIN' || Boolean(activeUser?.canEditPOTime);
+          const canEditTime = activeUser?.role === 'ADMIN' || activeUser?.username?.toLowerCase() === 'totruong' || Boolean(activeUser?.canEditPOTime);
           const isValidInput = showBatchEditTimeModal.mode === 'DATE_ONLY'
             ? Boolean(showBatchEditTimeModal.dateStr)
             : Boolean(showBatchEditTimeModal.dateTimeStr);
