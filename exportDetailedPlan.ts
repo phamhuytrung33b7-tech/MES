@@ -1627,12 +1627,22 @@ export const exportDetailedProductionPlan = (
                 }
               };
             } else if (meta?.isPartialCompleted) {
+              const partialBg = meta.isCapacityOverload
+                ? 'FECACA'
+                : meta.isCapacityRollover
+                  ? 'FFEDD5'
+                  : 'DBEAFE';
+              const partialFg = meta.isCapacityOverload
+                ? '991B1B'
+                : meta.isCapacityRollover
+                  ? '9A3412'
+                  : '1E3A8A';
               ws[cellAddress] = {
                 t: 's',
                 v: meta.displayVal,
                 s: {
-                  font: { bold: true, sz: 10, color: { rgb: 'FFFFFF' } },
-                  fill: { fgColor: { rgb: meta.isCapacityOverload ? 'DC2626' : '15803D' } },
+                  font: { bold: true, sz: 10, color: { rgb: partialFg } },
+                  fill: { fgColor: { rgb: partialBg } },
                   alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
                   border: borderStyle
                 }
