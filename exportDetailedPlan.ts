@@ -1133,7 +1133,7 @@ export const exportDetailedProductionPlan = (
 
       // 2. Năng lực sản xuất dây chuyền 8h thay đổi cách tính theo số người định biên của từng sheet:
       // - Sheet Cắt Laser: Lấy (số người định biên Laser) × 250
-      // - Sheet Chấn/Dập: Lấy 172,7 × (số người định biên Chấn/Dập)
+      // - Sheet Chấn/Dập: Lấy 132,7 × (số người định biên Chấn/Dập)
       // - Sheet Hàn: Lấy 77,2 × (số người định biên Hàn)
       // - Sheet Sơn: Lấy 127,5 × (số người định biên Sơn)
       // - Sheet Dán Kính: Lấy 242 × (số người định biên Dán Kính)
@@ -1141,7 +1141,7 @@ export const exportDetailedProductionPlan = (
       if (stageInfo.id === 'LASER') {
         capacity = Math.round(people * 250);
       } else if (stageInfo.id === 'BENDING') {
-        capacity = Math.round(172.7 * people);
+        capacity = Math.round(132.7 * people);
       } else if (stageInfo.id === 'WELDING') {
         capacity = Math.round(77.2 * people);
       } else if (stageInfo.id === 'PAINTING') {
