@@ -299,6 +299,7 @@ export async function pullLatestFromSupabase(client = supabase): Promise<{
 
     // Tải song song tất cả các bảng từ Supabase để tối đa hóa tốc độ đồng bộ
     const cutoff35d = Date.now() - 35 * 24 * 60 * 60 * 1000;
+    const cutoff3d = Date.now() - 3 * 24 * 60 * 60 * 1000;
 
     const fetchConfigs = client.from('system_configs').select('key, value');
 
@@ -336,20 +337,25 @@ export async function pullLatestFromSupabase(client = supabase): Promise<{
         allRows.push(...data);
         if (data.length < txPageSize) break;
         from += txPageSize;
-        if (from >= 10000) break;
+        if (from >= 25000) break;
       }
       return allRows;
     })();
     const fetchPlans = client.from('glazing_plans')
       .select('*')
       .order('created_at', { ascending: false });
+    const fetchQr = client.from('qr_labels')
+      .select('id, part_id, stage_id, quantity, timestamp, qr_data, metadata')
+      .gte('timestamp', cutoff3d)
+      .order('timestamp', { ascending: false });
 
-    const [cfgRes, poRows, invRes, txRows, gpRes] = await Promise.all([
+    const [cfgRes, poRows, invRes, txRows, gpRes, qrRes] = await Promise.all([
       fetchConfigs,
       fetchPOs,
       fetchInv,
       fetchTxs,
-      fetchPlans
+      fetchPlans,
+      fetchQr
     ]);
 
     if (cfgRes.error) throw cfgRes.error;
@@ -392,7 +398,6 @@ export async function pullLatestFromSupabase(client = supabase): Promise<{
       const mappedTxs = txRows.map(mapDbTxToTx);
       try {
         localStorage.removeItem('wip_transactions');
-        localStorage.removeItem('wip_transactions');
       } catch {}
       storageService.rebuild35DaySummary(mappedTxs);
     }
@@ -401,6 +406,30 @@ export async function pullLatestFromSupabase(client = supabase): Promise<{
     if (gpRes.data) {
       const mappedPlans = gpRes.data.map(mapDbPlanToPlan);
       localStorage.setItem('wip_glazing_plans', JSON.stringify(mappedPlans));
+    }
+
+    if (!qrRes.error && qrRes.data) {
+      const labels = qrRes.data.map((r: any) => {
+        if (r.metadata && typeof r.metadata === 'object' && r.metadata.id) {
+          return { ...r.metadata };
+        }
+        return {
+          id: r.id,
+          type: 'STAGE_OUT',
+          partId: r.part_id || '',
+          quantity: Number(r.quantity) || 0,
+          stageId: r.stage_id || 'LASER',
+          timestamp: Number(r.timestamp),
+          qrData: r.qr_data || undefined
+        };
+      });
+      try {
+        localStorage.setItem('wip_labels', JSON.stringify(labels));
+      } catch {
+        try {
+          localStorage.setItem('wip_labels', JSON.stringify(labels.slice(0, 300)));
+        } catch {}
+      }
     }
 
     clearCache();
@@ -417,7 +446,8 @@ export async function pullLatestFromSupabase(client = supabase): Promise<{
         productionOrders: poRows?.length || 0,
         inventory: invRes.data?.length || 0,
         transactions: txRows?.length || 0,
-        glazingPlans: gpRes.data?.length || 0
+        glazingPlans: gpRes.data?.length || 0,
+        qrLabels: qrRes.data?.length || 0
       }
     };
   } catch (err: any) {
@@ -563,9 +593,10 @@ export function useSupabaseSync(onDataReloaded?: () => void) {
         }));
       }
 
-      // BƯỚC 2: Quyết định có cần PULL toàn bộ bảng hay không
+      // BƯỚC 2: Luôn PULL dữ liệu mới nhất khi mở app / F5 nếu đang online (đảm bảo đồng bộ transactions & nhãn QR)
       const hasLocal = hasLocalCachedData();
-      const needPull = forcePull || resetResult.resetOccurred || !hasLocal;
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      const needPull = forcePull || resetResult.resetOccurred || !hasLocal || isOnline;
 
       if (needPull) {
         const pullResult = await pullLatestFromSupabase();

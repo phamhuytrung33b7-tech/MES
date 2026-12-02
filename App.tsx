@@ -1146,16 +1146,13 @@ export default function App() {
     // Initial immediate local render (0ms lag)
     refreshData();
 
-    // Async event-driven check on startup / F5:
-    // Kiểm tra đúng 1 dòng duy nhất 'data_reset_version'.
-    // Nếu version thay đổi hoặc LocalStorage trống -> PULL dữ liệu sạch.
-    // Nếu version khớp -> dùng trực tiếp LocalStorage (0 Egress / 0 Request ngầm).
+    // Async startup / F5 sync: luôn đồng bộ dữ liệu mới nhất từ Supabase khi mở app hoặc F5
     let isMounted = true;
     storageService.initGlobalSync();
 
     (async () => {
       try {
-        await storageService.init(false);
+        await storageService.init(true);
         if (isMounted) refreshData();
       } catch {}
     })();
@@ -1238,16 +1235,16 @@ export default function App() {
     }
   };
 
-  const onScanSuccess = (decodedText: string, targetLocation: 'IN' | 'OUT' = 'IN', overrideStageId?: StageId) => {
+  const onScanSuccess = async (decodedText: string, targetLocation: 'IN' | 'OUT' = 'IN', overrideStageId?: StageId) => {
     try {
-      storageService.recordStageIn(decodedText, overrideStageId || scanStage, targetLocation);
+      await storageService.recordStageIn(decodedText, overrideStageId || scanStage, targetLocation);
       setSuccess('Nhập kho thành công!');
       refreshData();
       // Don't switch view automatically, let user see the success detail
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Dữ liệu QR không hợp lệ';
       setError(msg);
-      throw err; // Re-throw to let ScanView know it failed
+      throw err; // Re-throw to let ScanView / MobileQRScannerModal know it failed
     }
   };
 
@@ -5178,6 +5175,7 @@ function LabelHistoryView({
 
     labels.forEach(l => {
       if (l.printed) printed.add(l.id);
+      if (l.scanned || l.scannedAt) scanned.add(l.id);
     });
     
     setScannedIds(scanned);
@@ -5234,7 +5232,7 @@ function LabelHistoryView({
     }
   };
 
-  const handleManualInbound = () => {
+  const handleManualInbound = async () => {
     const activeUser = currentUser || storageService.getCurrentUser();
     const canInstantInbound = activeUser?.role === 'ADMIN' || Boolean(activeUser?.canInstantInboundQR);
     if (canInstantInbound || storageService.verifyAdminPassword(password, activeUser)) {
@@ -5249,7 +5247,7 @@ function LabelHistoryView({
           }
           
           try {
-            onManualInboundQR(label.qrData || label.id, targetStageId);
+            await onManualInboundQR(label.qrData || label.id, targetStageId);
             // Update labels status locally
             setScannedIds(prev => {
               const next = new Set(prev);
@@ -5403,7 +5401,7 @@ function LabelHistoryView({
               <div className="flex items-center gap-1.5 mt-1">
                 <p className="text-xs text-gray-400">Tổng số: {labels.length} nhãn</p>
                 <span className="text-[10px] bg-amber-50 text-amber-700 px-2 py-0.5 rounded-full font-bold border border-amber-200">
-                  Lưu 24h
+                  Lưu 3 ngày
                 </span>
               </div>
             </div>
@@ -5639,14 +5637,14 @@ function LabelHistoryView({
           <div className="relative group">
             <input 
               type="date"
-              min={getPastDateStr(6)}
+              min={getPastDateStr(3)}
               max={getPastDateStr(0)}
               value={dateFilter}
               onChange={(e) => setDateFilter(e.target.value)}
               className="w-full pl-10 pr-4 py-2 rounded-lg border border-gray-200 focus:border-blue-600 outline-none text-sm font-mono cursor-pointer"
             />
             <div className="absolute -top-10 left-1/2 -translate-x-1/2 whitespace-nowrap bg-gray-800 text-white text-[10px] font-bold py-1 px-3 rounded-lg opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-10 block">
-              Chỉ xem lịch sử 7 ngày gần nhất
+              Chỉ xem lịch sử 3 ngày gần nhất
             </div>
             <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
             {dateFilter && (
@@ -16703,20 +16701,20 @@ function InboundView({ selectedStage, setSelectedStage, onScanSuccess, parts, se
     inputRef.current?.focus();
   }, []);
 
-  const handleScanSubmit = (e: React.FormEvent) => {
+  const handleScanSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (scanInput.trim()) {
       const input = scanInput.trim();
-      processQrCodeInput(input);
       setScanInput('');
+      await processQrCodeInput(input, false);
     }
   };
 
-  const processQrCodeInput = (input: string) => {
+  const processQrCodeInput = async (input: string, rethrowOnError: boolean = false) => {
     const qrParts = input.split('|');
     
     try {
-      onScanSuccess(input, targetLocation);
+      await onScanSuccess(input, targetLocation);
       
       if (qrParts.length >= 5) {
         const pId = qrParts[0];
@@ -16731,6 +16729,7 @@ function InboundView({ selectedStage, setSelectedStage, onScanSuccess, parts, se
         });
       }
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Lỗi không xác định';
       if (qrParts.length >= 5) {
         const pId = qrParts[0];
         const sId = qrParts[2];
@@ -16741,13 +16740,16 @@ function InboundView({ selectedStage, setSelectedStage, onScanSuccess, parts, se
           partName: parts.find((p: any) => p.id === pId)?.name || pId,
           sourceName: STAGES.find(s => s.id === sId)?.name || sId,
           status: 'error',
-          errorMsg: err instanceof Error ? err.message : 'Lỗi không xác định'
+          errorMsg: errMsg
         });
       } else {
         setLastScanned({
           status: 'error',
-          errorMsg: 'Định dạng mã QR không hợp lệ'
+          errorMsg: errMsg || 'Định dạng mã QR không hợp lệ'
         });
+      }
+      if (rethrowOnError) {
+        throw err;
       }
     }
   };
@@ -16846,8 +16848,8 @@ function InboundView({ selectedStage, setSelectedStage, onScanSuccess, parts, se
         <MobileQRScannerModal
           isOpen={isCameraOpen}
           onClose={() => setIsCameraOpen(false)}
-          onScan={(qr) => {
-            processQrCodeInput(qr);
+          onScan={async (qr) => {
+            await processQrCodeInput(qr, true);
           }}
           title={`Quét mã Nhập kho (${STAGES.find(s => s.id === selectedStage)?.name || selectedStage})`}
         />

@@ -5,7 +5,7 @@ import jsQR from 'jsqr';
 interface MobileQRScannerModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onScan: (qrData: string) => void;
+  onScan: (qrData: string) => void | Promise<void>;
   title?: string;
   defaultContinuous?: boolean;
 }
@@ -25,6 +25,7 @@ export function MobileQRScannerModal({
   const audioCtxRef = useRef<AudioContext | null>(null);
   const isScanningRef = useRef<boolean>(false);
   const isProcessingFrameRef = useRef<boolean>(false);
+  const isValidatingScanRef = useRef<boolean>(false);
   const barcodeDetectorRef = useRef<any>(null);
   const lastScanTimestampRef = useRef<number>(0);
   const frameCountRef = useRef<number>(0);
@@ -42,6 +43,8 @@ export function MobileQRScannerModal({
   const [zoomMax, setZoomMax] = useState<number>(5);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [lastScannedText, setLastScannedText] = useState<string | null>(null);
+  const [scanErrorText, setScanErrorText] = useState<string | null>(null);
+  const [isValidatingScan, setIsValidatingScan] = useState<boolean>(false);
   const [isNativeScanner, setIsNativeScanner] = useState(false);
   const [cameraInfo, setCameraInfo] = useState<string>('Camera sau HD');
   const [tapFocusAnim, setTapFocusAnim] = useState<{ x: number; y: number } | null>(null);
@@ -137,6 +140,44 @@ export function MobileQRScannerModal({
     try {
       if (typeof navigator !== 'undefined' && navigator.vibrate) {
         navigator.vibrate([45, 30, 45]);
+      }
+    } catch {
+      // Vibration not supported
+    }
+  }, []);
+
+  const notifyError = useCallback(() => {
+    try {
+      if (audioCtxRef.current) {
+        if (audioCtxRef.current.state === 'suspended') {
+          audioCtxRef.current.resume().catch(() => {});
+        }
+        const ctx = audioCtxRef.current;
+        const now = ctx.currentTime;
+
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(320, now);
+        osc.frequency.setValueAtTime(220, now + 0.11);
+
+        gain.gain.setValueAtTime(0.28, now);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.28);
+
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+
+        osc.start(now);
+        osc.stop(now + 0.28);
+      }
+    } catch {
+      // Audio fallback
+    }
+
+    try {
+      if (typeof navigator !== 'undefined' && navigator.vibrate) {
+        navigator.vibrate([140, 70, 140]);
       }
     } catch {
       // Vibration not supported
@@ -493,39 +534,60 @@ export function MobileQRScannerModal({
     }
   };
 
-  // 8. Handle successfully decoded QR code
-  const handleDecodedQR = (rawText: string) => {
+  // 8. Handle successfully decoded QR code (await async validation before success beep/close)
+  const handleDecodedQR = async (rawText: string) => {
     const text = rawText.trim();
     if (!text) return;
+    if (isValidatingScanRef.current) return;
+    // If single-scan mode is showing an error overlay, pause scanning until user dismisses or chooses retry
+    if (!continuousMode && scanErrorText) return;
 
     const now = Date.now();
-    // Debounce exact same code within 1.5 seconds to prevent multi-fire on same label
-    if (text === lastScannedCodeRef.current && (now - lastScannedTimeRef.current < 1500)) {
+    // Debounce exact same code within 2 seconds to prevent multi-fire on same label
+    if (text === lastScannedCodeRef.current && (now - lastScannedTimeRef.current < 2000)) {
       return;
     }
 
     lastScannedCodeRef.current = text;
     lastScannedTimeRef.current = now;
+    isValidatingScanRef.current = true;
+    setIsValidatingScan(true);
+    setScanErrorText(null);
 
-    // Trigger industrial feedback (audio + vibration + visual)
-    notifySuccess();
-    setLastScannedText(text);
-    setScanCount(c => c + 1);
-    setRecentScannedList(prev => [text, ...prev.slice(0, 4)]);
+    try {
+      await Promise.resolve(onScan(text));
 
-    // Call onScan callback
-    onScan(text);
+      // Trigger industrial success feedback ONLY after validation & DB update succeed
+      notifySuccess();
+      setScanErrorText(null);
+      setLastScannedText(text);
+      setScanCount(c => c + 1);
+      setRecentScannedList(prev => [text, ...prev.slice(0, 4)]);
 
-    // If single-scan mode: close modal after brief visual feedback
-    if (!continuousMode) {
-      setTimeout(() => {
-        onClose();
-      }, 500);
-    } else {
-      // In continuous mode: reset visual alert after 1.2s to be ready for next box
-      setTimeout(() => {
-        setLastScannedText(null);
-      }, 1200);
+      // If single-scan mode: close modal after brief visual feedback
+      if (!continuousMode) {
+        setTimeout(() => {
+          onClose();
+        }, 550);
+      } else {
+        // In continuous mode: reset visual alert after 1.2s to be ready for next box
+        setTimeout(() => {
+          setLastScannedText(null);
+        }, 1200);
+      }
+    } catch (err: any) {
+      const errMsg = err instanceof Error ? err.message : (err?.message || 'Mã QR không hợp lệ hoặc đã được nhập kho trước đó.');
+      notifyError();
+      setLastScannedText(null);
+      setScanErrorText(errMsg);
+      if (continuousMode) {
+        setTimeout(() => {
+          setScanErrorText(null);
+        }, 2500);
+      }
+    } finally {
+      isValidatingScanRef.current = false;
+      setIsValidatingScan(false);
     }
   };
 
@@ -595,6 +657,11 @@ export function MobileQRScannerModal({
   useEffect(() => {
     if (isOpen) {
       setLastScannedText(null);
+      setScanErrorText(null);
+      setIsValidatingScan(false);
+      isValidatingScanRef.current = false;
+      lastScannedCodeRef.current = null;
+      lastScannedTimeRef.current = 0;
       setScanCount(0);
       setRecentScannedList([]);
       startCamera();
@@ -716,8 +783,62 @@ export function MobileQRScannerModal({
                   <div className="h-4 w-0.5 bg-white" />
                 </div>
 
+                {/* Validating Overlay */}
+                {isValidatingScan && !lastScannedText && !scanErrorText && (
+                  <div className="absolute inset-0 bg-blue-950/80 backdrop-blur-xs flex flex-col items-center justify-center text-center p-3 pointer-events-auto">
+                    <RefreshCw size={28} className="animate-spin text-blue-300 mb-2" />
+                    <span className="text-xs font-bold text-blue-200 uppercase tracking-wider">Đang kiểm tra trạng thái mã QR...</span>
+                  </div>
+                )}
+
+                {/* Error Flash / Duplicate Scan Notification */}
+                {scanErrorText && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute inset-0 bg-red-950/95 backdrop-blur-xs flex flex-col items-center justify-center text-center p-4 animate-in zoom-in-95 pointer-events-auto z-20"
+                  >
+                    <div className="w-12 h-12 rounded-full bg-red-500 text-white flex items-center justify-center mb-2 shadow-xl">
+                      <AlertCircle size={28} />
+                    </div>
+                    <span className="text-sm font-extrabold text-red-200 uppercase tracking-wide">Không thể nhập kho!</span>
+                    <p className="text-[11px] text-red-100 font-medium mt-1.5 leading-snug max-w-[235px] bg-black/45 px-2.5 py-1.5 rounded-lg border border-red-400/30">
+                      {scanErrorText}
+                    </p>
+                    {!continuousMode ? (
+                      <div className="mt-3 flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setScanErrorText(null);
+                            lastScannedCodeRef.current = null;
+                            lastScannedTimeRef.current = 0;
+                          }}
+                          className="px-3 py-1.5 bg-white text-red-900 font-bold text-xs rounded-lg shadow cursor-pointer active:scale-95"
+                        >
+                          Quét mã khác
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onClose();
+                          }}
+                          className="px-3 py-1.5 bg-red-800/80 text-white font-bold text-xs rounded-lg border border-red-400/40 cursor-pointer active:scale-95"
+                        >
+                          Đóng
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="mt-2 text-[10px] text-red-300/90 uppercase tracking-widest font-bold">
+                        Đưa mã khác vào khung...
+                      </span>
+                    )}
+                  </div>
+                )}
+
                 {/* Success Flash Notification */}
-                {lastScannedText && (
+                {lastScannedText && !scanErrorText && (
                   <div className="absolute inset-0 bg-emerald-950/92 backdrop-blur-xs flex flex-col items-center justify-center text-center p-3 animate-in zoom-in-95 pointer-events-auto">
                     <div className="w-12 h-12 rounded-full bg-emerald-500 text-white flex items-center justify-center mb-2 shadow-xl animate-bounce">
                       <Check size={28} />

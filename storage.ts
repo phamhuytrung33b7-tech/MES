@@ -855,7 +855,7 @@ async function flushPendingLabels() {
 async function persistLabelsToSupabase(labels: Transaction[]) {
   if (!isSupabaseConfigured || !isRemoteHydrated || !labels || labels.length === 0) return;
   try {
-    const cutoff = Math.round(Date.now() - 24 * 60 * 60 * 1000);
+    const cutoff = Math.round(Date.now() - LABEL_RETENTION_MS);
     const recent = labels.filter(l => l && l.timestamp && Math.round(Number(l.timestamp)) >= cutoff);
     const dbRows = recent.map(l => ({
       id: l.id,
@@ -907,7 +907,9 @@ export function clearCache(key?: string) {
 }
 
 let lastRemoteInitTime = 0;
-const REMOTE_INIT_COOLDOWN_MS = 60000; // 60s cooldown between full Supabase table queries
+let hasInitialRemoteSync = false;
+const REMOTE_INIT_COOLDOWN_MS = 60000; // 60s cooldown between background table queries
+const LABEL_RETENTION_MS = 3 * 24 * 60 * 60 * 1000; // Keep QR labels for 3 days
 
 export const HOURLY_DAY_SLOTS = ['6h-8h', '8h-10h', '10h-12h', '13h-15h', '15h-17h', '17h-19h'];
 export const HOURLY_NIGHT_SLOTS = ['19h-21h', '21h-23h', '23h-0h', '1h-3h', '3h-5h', '5h-6h'];
@@ -3061,8 +3063,8 @@ export const storageService = {
   },
 
   saveLabels(labels: Transaction[]) {
-    // Only store QR labels within the last 24 hours
-    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    // Store QR labels within the last 3 days
+    const cutoff = Date.now() - LABEL_RETENTION_MS;
     const filtered = labels.filter(l => l && l.timestamp && l.timestamp >= cutoff);
     cache['wip_labels'] = filtered;
     try {
@@ -3070,7 +3072,7 @@ export const storageService = {
     } catch (e) {
       // Nếu đầy localStorage quota, giữ các nhãn mới nhất trong localStorage để không lỗi khi in
       try {
-        localStorage.setItem('wip_labels', JSON.stringify(filtered.slice(0, 150)));
+        localStorage.setItem('wip_labels', JSON.stringify(filtered.slice(0, 300)));
       } catch {}
     }
   },
@@ -3079,8 +3081,8 @@ export const storageService = {
     const data = getCached('wip_labels', () => {
       const data = localStorage.getItem('wip_labels');
       let parsed = data ? JSON.parse(data) : [];
-      // Only keep QR labels created within the last 24 hours (24h cutoff)
-      const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+      // Keep QR labels created within the last 3 days
+      const cutoff = Date.now() - LABEL_RETENTION_MS;
       const initialLength = parsed.length;
       parsed = parsed.filter((t: any) => t && t.timestamp && t.timestamp >= cutoff);
       if (parsed.length !== initialLength) {
@@ -3094,7 +3096,7 @@ export const storageService = {
   },
 
   saveLabel(label: Transaction) {
-    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    const cutoff = Date.now() - LABEL_RETENTION_MS;
     const existing = this.getLabels().filter(l => l && l.timestamp && l.timestamp >= cutoff && l.id !== label.id);
     const labels = [label, ...existing];
     cache['wip_labels'] = labels;
@@ -3102,14 +3104,14 @@ export const storageService = {
       localStorage.setItem('wip_labels', JSON.stringify(labels));
     } catch {
       try {
-        localStorage.setItem('wip_labels', JSON.stringify(labels.slice(0, 150)));
+        localStorage.setItem('wip_labels', JSON.stringify(labels.slice(0, 300)));
       } catch {}
     }
     queueLabelInsert(label);
   },
 
   deleteLabel(id: string) {
-    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    const cutoff = Date.now() - LABEL_RETENTION_MS;
     const labels = this.getLabels().filter(l => l.id !== id && l.timestamp >= cutoff);
     cache['wip_labels'] = labels;
     try {
@@ -3980,11 +3982,12 @@ export const storageService = {
     return targetLabel;
   },
 
-  recordStageIn(qrData: string, currentStageId: StageId, targetLocation: 'IN' | 'OUT' = 'IN') {
+  async recordStageIn(qrData: string, currentStageId: StageId, targetLocation: 'IN' | 'OUT' = 'IN') {
     if (!qrData || typeof qrData !== 'string') {
       throw new Error('Mã QR không hợp lệ');
     }
-    const parts = qrData.split('|');
+    const cleanQrData = qrData.trim();
+    const parts = cleanQrData.split('|');
     if (parts.length < 5) {
       throw new Error('Định dạng mã QR không hợp lệ hoặc không phải mã xuất kho OUT.');
     }
@@ -4011,9 +4014,10 @@ export const storageService = {
       explicitPartId = rawEffectiveId.startsWith('GLZ-OUT-') ? rawEffectiveId.trim() : rawEffectiveId.split(' - ')[0].trim();
     }
 
-    // 2. Try looking up the source transaction by sourceTxId (field 4) in transaction history
+    // 2. Try looking up the source transaction/label by sourceTxId (field 4) in history & labels
     const allTxs = this.getTransactions();
-    const sourceTx = sourceTxId ? allTxs.find(t => t.id === sourceTxId) : undefined;
+    const allLabels = this.getLabels();
+    const sourceTx = sourceTxId ? (allTxs.find(t => t.id === sourceTxId) || allLabels.find(l => l.id === sourceTxId)) : undefined;
     if (sourceTx && sourceTx.partId && !sourceTx.partId.startsWith('PO-') && !sourceTx.partId.startsWith('REPAIR-')) {
       explicitPartId = sourceTx.partId.startsWith('GLZ-OUT-') ? sourceTx.partId.trim() : sourceTx.partId.split(' - ')[0].trim();
       if (!linkedPoId && sourceTx.poId) {
@@ -4059,18 +4063,115 @@ export const storageService = {
 
     let partId = explicitPartId;
 
-    // 1. Check if this QR (Transaction ID) has already been scanned
+    // 1. Check if this QR (Transaction ID) has already been scanned or marked as Defect (Local Cache)
     const transactions = this.getTransactions();
-    
-    // Interlock: Check if this label was marked as Defect (if we ever support that)
-    const isDefect = transactions.some(tx => tx.id === sourceTxId && tx.type === 'DEFECT');
-    if (isDefect) {
+
+    const isDefectLocal = transactions.some(tx => tx.id === sourceTxId && tx.type === 'DEFECT');
+    if (isDefectLocal) {
       throw new Error('CẢNH BÁO: Nhãn này đã bị đánh dấu là HÀNG LỖI (DEFECT). Không thể nhập kho công đoạn tiếp theo!');
     }
 
-    const alreadyScanned = transactions.some(tx => tx.type === 'STAGE_IN' && tx.qrData?.includes(sourceTxId));
-    if (alreadyScanned) {
-      throw new Error('Lỗi: Mã QR này đã được sử dụng để nhập kho trước đó. Không thể nhập lại.');
+    const matchesSourceTx = (txQr?: string) => {
+      if (!txQr) return false;
+      if (txQr === cleanQrData) return true;
+      const txParts = txQr.split('|');
+      if (sourceTxId && txParts.length >= 5 && txParts[4] === sourceTxId) return true;
+      return Boolean(sourceTxId && txQr.includes(`|${sourceTxId}|`));
+    };
+
+    const existingLocalScan = transactions.find(tx => tx.type === 'STAGE_IN' && matchesSourceTx(tx.qrData));
+    if (existingLocalScan) {
+      const scannedTimeStr = existingLocalScan.timestamp ? format(existingLocalScan.timestamp, 'dd/MM HH:mm') : '';
+      throw new Error(`Lỗi: Mã QR này đã được quét nhập kho trước đó${scannedTimeStr ? ` (lúc ${scannedTimeStr})` : ''}. Không thể nhập lại.`);
+    }
+
+    const existingLabelScanned = sourceTxId ? allLabels.find(l => l.id === sourceTxId && (l.scanned || l.scannedAt)) : undefined;
+    if (existingLabelScanned) {
+      const scannedTimeStr = existingLabelScanned.scannedAt ? format(existingLabelScanned.scannedAt, 'dd/MM HH:mm') : '';
+      throw new Error(`Lỗi: Mã QR này đã được nhập kho trước đó${scannedTimeStr ? ` (lúc ${scannedTimeStr})` : ''}. Không thể nhập lại.`);
+    }
+
+    // 1b. Live Cloud Duplicate & Defect Check (catches scans from other devices or stale sessions)
+    if (isSupabaseConfigured && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      let cloudDefectFound = false;
+      let cloudDuplicateMsg: string | null = null;
+
+      try {
+        const cleanSourceId = (sourceTxId || '').trim();
+        const [txInRes, defectRes, labelRes] = await Promise.all([
+          cleanSourceId
+            ? supabase
+                .from('wip_transactions')
+                .select('id, type, part_id, stage_id, location, timestamp, qr_data, source_stage_id, po_id')
+                .eq('type', 'STAGE_IN')
+                .ilike('qr_data', `%${cleanSourceId}%`)
+                .limit(10)
+            : Promise.resolve({ data: [], error: null } as any),
+          cleanSourceId
+            ? supabase
+                .from('wip_transactions')
+                .select('id, type')
+                .eq('id', cleanSourceId)
+                .eq('type', 'DEFECT')
+                .limit(1)
+            : Promise.resolve({ data: [], error: null } as any),
+          cleanSourceId
+            ? supabase
+                .from('qr_labels')
+                .select('id, metadata')
+                .eq('id', cleanSourceId)
+                .limit(1)
+            : Promise.resolve({ data: [], error: null } as any)
+        ]);
+
+        if (!defectRes?.error && Array.isArray(defectRes?.data) && defectRes.data.length > 0) {
+          cloudDefectFound = true;
+        }
+
+        if (!cloudDefectFound && !txInRes?.error && Array.isArray(txInRes?.data)) {
+          const matchedRemoteTx = txInRes.data.find((r: any) => matchesSourceTx(r.qr_data));
+          if (matchedRemoteTx) {
+            // Hydrate into local transactions cache immediately so UI reflects it too
+            if (!transactions.some(t => t.id === matchedRemoteTx.id)) {
+              const hydratedTx: Transaction = {
+                id: matchedRemoteTx.id,
+                type: 'STAGE_IN',
+                partId: matchedRemoteTx.part_id || partId,
+                quantity: quantity || 0,
+                stageId: matchedRemoteTx.stage_id || currentStageId,
+                location: matchedRemoteTx.location || 'IN',
+                timestamp: Number(matchedRemoteTx.timestamp) || Date.now(),
+                qrData: matchedRemoteTx.qr_data || cleanQrData,
+                sourceStageId: matchedRemoteTx.source_stage_id || (sourceStageId as StageId),
+                poId: matchedRemoteTx.po_id || linkedPoId
+              };
+              transactions.unshift(hydratedTx);
+              cache[STORAGE_KEYS.TRANSACTIONS] = transactions;
+            }
+            const tStr = matchedRemoteTx.timestamp ? format(Number(matchedRemoteTx.timestamp), 'dd/MM HH:mm') : '';
+            const stName = matchedRemoteTx.stage_id ? (STAGES.find(s => s.id === matchedRemoteTx.stage_id)?.name || matchedRemoteTx.stage_id) : '';
+            cloudDuplicateMsg = `Lỗi: Mã QR này đã được quét nhập kho trước đó${tStr ? ` (lúc ${tStr}` : ''}${stName ? `${tStr ? ', ' : ' ('}tại ${stName})` : (tStr ? ')' : '')}. Không thể nhập lại.`;
+          }
+        }
+
+        if (!cloudDefectFound && !cloudDuplicateMsg && !labelRes?.error && Array.isArray(labelRes?.data) && labelRes.data.length > 0) {
+          const meta = labelRes.data[0]?.metadata;
+          if (meta && (meta.scanned === true || Boolean(meta.scannedAt) || meta.status === 'TRANSFERRED')) {
+            const tsVal = meta.scannedAt ? Number(meta.scannedAt) : undefined;
+            const tStr = tsVal ? format(tsVal, 'dd/MM HH:mm') : '';
+            cloudDuplicateMsg = `Lỗi: Mã QR này đã được nhập kho trước đó${tStr ? ` (lúc ${tStr})` : ''}. Không thể nhập lại.`;
+          }
+        }
+      } catch (cloudCheckErr) {
+        quietWarn('recordStageInCloudCheck', 'Không thể kiểm tra trùng mã QR trên máy chủ (fallback local):', cloudCheckErr);
+      }
+
+      if (cloudDefectFound) {
+        throw new Error('CẢNH BÁO: Nhãn này đã bị đánh dấu là HÀNG LỖI (DEFECT). Không thể nhập kho công đoạn tiếp theo!');
+      }
+      if (cloudDuplicateMsg) {
+        throw new Error(cloudDuplicateMsg);
+      }
     }
 
     // 2. Prevent scanning into the same stage it was exported from
@@ -4111,8 +4212,8 @@ export const storageService = {
       }
 
       if (targetPo) {
-        const transactions = this.getTransactions();
-        const alreadyInbound = transactions
+        const latestTransactions = this.getTransactions();
+        const alreadyInbound = latestTransactions
           .filter(tx => tx.type === 'STAGE_IN' && tx.stageId === currentStageId && (tx.poId === targetPo.id || (targetPo.masterPoId && tx.poId && pos.find(p => p.id === tx.poId)?.masterPoId === targetPo.masterPoId && (tx.partId.toUpperCase() === finalPartId.toUpperCase() || tx.partId.toUpperCase() === partId.toUpperCase()))))
           .reduce((sum, tx) => sum + tx.quantity, 0);
 
@@ -4134,6 +4235,7 @@ export const storageService = {
     this.updateInventory(finalPartId, currentStageId, finalTargetLocation, quantity, originalPartId);
 
     // 4. Record transaction
+    const nowTs = Date.now();
     const newTransaction: Transaction = {
       id: Math.random().toString(36).substring(2, 12).toUpperCase(),
       type: 'STAGE_IN',
@@ -4143,16 +4245,74 @@ export const storageService = {
       stageId: currentStageId,
       location: finalTargetLocation,
       sourceStageId: sourceStageId as StageId,
-      timestamp: Date.now(),
-      qrData,
+      timestamp: nowTs,
+      qrData: cleanQrData,
       poId: linkedPoId
     };
     transactions.unshift(newTransaction);
     this.saveTransactions(transactions);
 
-    // 5. Update inventory for Level 2 parts if needed (BOM logic for Laser stage)
-    // Actually, recordManualInbound has this logic, but recordStageIn should probably have it too if we scan a label.
-    // Let's keep it consistent.
+    // 5. Mark source QR label as scanned locally & immediately flush transaction + label status to Supabase
+    let updatedSourceLabel: Transaction | undefined;
+    if (sourceTxId) {
+      const currentLabels = this.getLabels();
+      const lblIdx = currentLabels.findIndex(l => l.id === sourceTxId);
+      if (lblIdx !== -1) {
+        updatedSourceLabel = {
+          ...currentLabels[lblIdx],
+          scanned: true,
+          scannedAt: nowTs,
+          scannedByStage: currentStageId,
+          scannedTxId: newTransaction.id
+        };
+        currentLabels[lblIdx] = updatedSourceLabel;
+        this.saveLabels(currentLabels);
+      }
+    }
+
+    if (isSupabaseConfigured && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      const syncTasks: Promise<any>[] = [persistTransactionsToSupabase([newTransaction])];
+      if (sourceTxId) {
+        if (updatedSourceLabel) {
+          syncTasks.push(
+            Promise.resolve(
+              supabase.from('qr_labels').upsert({
+                id: updatedSourceLabel.id,
+                part_id: updatedSourceLabel.partId || null,
+                stage_id: updatedSourceLabel.stageId || null,
+                quantity: toBigIntOrDefault(updatedSourceLabel.quantity, 0),
+                timestamp: toBigIntOrDefault(updatedSourceLabel.timestamp, nowTs),
+                qr_data: updatedSourceLabel.qrData || cleanQrData,
+                metadata: updatedSourceLabel
+              }, { onConflict: 'id' })
+            )
+          );
+        } else {
+          syncTasks.push(
+            (async () => {
+              const { data: lblRows } = await supabase
+                .from('qr_labels')
+                .select('id, part_id, stage_id, quantity, timestamp, qr_data, metadata')
+                .eq('id', sourceTxId)
+                .limit(1);
+              if (Array.isArray(lblRows) && lblRows.length > 0) {
+                const existingMeta = (lblRows[0].metadata && typeof lblRows[0].metadata === 'object') ? lblRows[0].metadata : {};
+                await supabase.from('qr_labels').update({
+                  metadata: {
+                    ...existingMeta,
+                    scanned: true,
+                    scannedAt: nowTs,
+                    scannedByStage: currentStageId,
+                    scannedTxId: newTransaction.id
+                  }
+                }).eq('id', sourceTxId);
+              }
+            })()
+          );
+        }
+      }
+      await Promise.allSettled(syncTasks);
+    }
     
     return newTransaction;
   },
@@ -7599,14 +7759,14 @@ export const storageService = {
 
   async autoCleanupOldData(): Promise<{ labelsRemoved: number; posRemoved: number; txsRemoved: number }> {
     const now = Date.now();
-    const labelCutoff = now - 24 * 60 * 60 * 1000; // 24 hours
+    const labelCutoff = now - LABEL_RETENTION_MS; // 3 days
     const thirtyFiveDaysCutoff = now - 35 * 24 * 60 * 60 * 1000; // 35 days
 
     let labelsRemoved = 0;
     let posRemoved = 0;
     let txsRemoved = 0;
 
-    // 1. Cleanup labels (keep only within 24h)
+    // 1. Cleanup labels (keep only within 3 days)
     try {
       const rawLabels = localStorage.getItem('wip_labels');
       if (rawLabels) {
@@ -7650,20 +7810,17 @@ export const storageService = {
       }
     } catch {}
 
-    // 4. Directly cleanup old data on Supabase database (Free tier storage & egress optimization)
+    // 4. Directly cleanup old data on Supabase database using 3-day label retention & 35-day transaction retention
     if (isSupabaseConfigured) {
       try {
-        // Try calling stored procedure if user ran schema
-        const { error: rpcError } = await supabase.rpc('cleanup_old_wip_data');
-        if (rpcError) {
-          // Fallback to direct DELETE operations with DB-side filtering
-          await supabase.from('wip_transactions').delete().lt('timestamp', thirtyFiveDaysCutoff);
-          await supabase.from('qr_labels').delete().lt('timestamp', labelCutoff);
-          await supabase.from('production_orders')
+        await Promise.allSettled([
+          supabase.from('wip_transactions').delete().lt('timestamp', thirtyFiveDaysCutoff),
+          supabase.from('qr_labels').delete().lt('timestamp', labelCutoff),
+          supabase.from('production_orders')
             .delete()
             .eq('status', 'COMPLETED')
-            .lt('completed_at', thirtyFiveDaysCutoff);
-        }
+            .lt('completed_at', thirtyFiveDaysCutoff)
+        ]);
       } catch (err: any) {
         console.warn('[Supabase] DB cleanup error:', err?.message || err);
       }
@@ -7725,7 +7882,7 @@ export const storageService = {
   async init(force: boolean = false): Promise<boolean> {
     if (!isSupabaseConfigured) return false;
     const now = Date.now();
-    if (!force && now - lastRemoteInitTime < REMOTE_INIT_COOLDOWN_MS) {
+    if (!force && hasInitialRemoteSync && now - lastRemoteInitTime < REMOTE_INIT_COOLDOWN_MS) {
       return true;
     }
     lastRemoteInitTime = now;
@@ -7798,13 +7955,12 @@ export const storageService = {
         }
       }
 
-      // KIỂM TRA ĐIỀU KIỆN PULL BẢNG:
-      // Chỉ PULL khi: Người dùng bấm Làm mới (force = true) HOẶC vừa bị Reset phiên bản HOẶC máy trạm chưa có dữ liệu Local
+      // LUÔN PULL DỮ LIỆU MỚI NHẤT KHI MỞ ỨNG DỤNG / F5 (!hasInitialRemoteSync) HOẶC force = true HOẶC RESET / CHƯA CÓ DATA
+      // (Bắt buộc pull lại wip_transactions & qr_labels vì transactions chỉ lưu trên RAM, mất sau mỗi lần F5)
       const hasData = this.hasLocalData();
-      const shouldPull = force || resetOccurred || !hasData;
+      const shouldPull = force || resetOccurred || !hasData || !hasInitialRemoteSync;
 
       if (!shouldPull) {
-        console.log('[Supabase Sync] data_reset_version khớp và LocalStorage đã có dữ liệu. Không fetch lại Cloud (0 Egress / 0 Request ngầm).');
         isRemoteHydrated = true;
         lastSyncTime = Date.now();
         isSyncing = false;
@@ -7813,9 +7969,9 @@ export const storageService = {
         return true;
       }
 
-      // Tải song song tất cả các bảng dữ liệu để tối đa hóa tốc độ đồng bộ (< 600ms)
+      // Tải song song tất cả các bảng dữ liệu để tối đa hóa tốc độ đồng bộ
       const cutoff35d = Date.now() - 35 * 24 * 60 * 60 * 1000;
-      const cutoff24h = Date.now() - 24 * 60 * 60 * 1000;
+      const cutoff3d = Date.now() - LABEL_RETENTION_MS;
 
       // 1. Fetch system_configs
       const fetchConfigs = supabase
@@ -7881,7 +8037,7 @@ export const storageService = {
             rows.push(...data);
             if (data.length < txPageSize) break;
             from += txPageSize;
-            if (from >= 10000) break;
+            if (from >= 25000) break;
           }
           return rows;
         } catch (e) {
@@ -7896,11 +8052,11 @@ export const storageService = {
         .select('id, model_id, target_quantity, target_completion_time, planned_start_time, expected_completion_time, created_at, status, produced_quantities, note, excel_required_date')
         .order('created_at', { ascending: false });
 
-      // 6. Fetch qr_labels (24 giờ gần nhất)
+      // 6. Fetch qr_labels (3 ngày gần nhất)
       const fetchQr = supabase
         .from('qr_labels')
         .select('id, part_id, stage_id, quantity, timestamp, qr_data, metadata')
-        .gte('timestamp', cutoff24h)
+        .gte('timestamp', cutoff3d)
         .order('timestamp', { ascending: false });
 
       const [configRes, poRows, invRows, txRows, gpRes, qrRes] = await Promise.all([
@@ -8087,15 +8243,26 @@ export const storageService = {
           if (r.metadata?.printed === true || printedIds.has(item.id)) {
             item.printed = true;
           }
+          if (r.metadata?.scanned === true || Boolean(r.metadata?.scannedAt)) {
+            item.scanned = true;
+            if (r.metadata?.scannedAt) item.scannedAt = Number(r.metadata.scannedAt);
+            if (r.metadata?.scannedByStage) item.scannedByStage = r.metadata.scannedByStage;
+            if (r.metadata?.scannedTxId) item.scannedTxId = r.metadata.scannedTxId;
+          }
           return item;
         });
         cache['wip_labels'] = labels;
         try {
           localStorage.setItem('wip_labels', JSON.stringify(labels));
-        } catch {}
+        } catch {
+          try {
+            localStorage.setItem('wip_labels', JSON.stringify(labels.slice(0, 300)));
+          } catch {}
+        }
       }
 
       // Cập nhật trạng thái hoàn thành PULL (Cloud là nguồn chân lý duy nhất)
+      hasInitialRemoteSync = true;
       isRemoteHydrated = true;
       lastSyncTime = Date.now();
       isSyncing = false;

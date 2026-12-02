@@ -54,6 +54,10 @@ export interface Transaction {
   defectReason?: string;
   defectCategory?: string;
   kpiRecorded?: boolean;
+  scanned?: boolean;
+  scannedAt?: number;
+  scannedByStage?: StageId;
+  scannedTxId?: string;
 }
 
 export interface BOMDefinition {

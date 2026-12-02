@@ -221,23 +221,23 @@ END $$;
 GRANT ALL ON ALL TABLES IN SCHEMA public TO anon, authenticated;
 GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated;
 
--- Function: Auto cleanup old data (>35 days and QR labels >24 hours)
+-- Function: Auto cleanup old data (>35 days and QR labels >3 days)
 CREATE OR REPLACE FUNCTION public.cleanup_old_wip_data()
 RETURNS json AS $$
 DECLARE
     cutoff_35d BIGINT;
-    cutoff_24h BIGINT;
+    cutoff_3d BIGINT;
     deleted_txs INT;
     deleted_labels INT;
     deleted_pos INT;
 BEGIN
     cutoff_35d := (EXTRACT(EPOCH FROM (NOW() - INTERVAL '35 days')) * 1000)::BIGINT;
-    cutoff_24h := (EXTRACT(EPOCH FROM (NOW() - INTERVAL '24 hours')) * 1000)::BIGINT;
+    cutoff_3d := (EXTRACT(EPOCH FROM (NOW() - INTERVAL '3 days')) * 1000)::BIGINT;
 
     DELETE FROM public.wip_transactions WHERE timestamp < cutoff_35d;
     GET DIAGNOSTICS deleted_txs = ROW_COUNT;
 
-    DELETE FROM public.qr_labels WHERE timestamp < cutoff_24h;
+    DELETE FROM public.qr_labels WHERE timestamp < cutoff_3d;
     GET DIAGNOSTICS deleted_labels = ROW_COUNT;
 
     DELETE FROM public.production_orders 

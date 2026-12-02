@@ -220,26 +220,26 @@ CREATE TRIGGER tr_glazing_plans_updated_at BEFORE UPDATE ON public.glazing_plans
 
 -- ==============================================================================
 -- Function: Auto cleanup old data directly on Supabase database
--- Deletes transactions older than 35 days, labels older than 24 hours, and expired completed POs
+-- Deletes transactions older than 35 days, labels older than 3 days, and expired completed POs
 -- ==============================================================================
 CREATE OR REPLACE FUNCTION public.cleanup_old_wip_data()
 RETURNS json AS $$
 DECLARE
     cutoff_35d BIGINT;
-    cutoff_24h BIGINT;
+    cutoff_3d BIGINT;
     deleted_txs INT;
     deleted_labels INT;
     deleted_pos INT;
 BEGIN
     cutoff_35d := (EXTRACT(EPOCH FROM (NOW() - INTERVAL '35 days')) * 1000)::BIGINT;
-    cutoff_24h := (EXTRACT(EPOCH FROM (NOW() - INTERVAL '24 hours')) * 1000)::BIGINT;
+    cutoff_3d := (EXTRACT(EPOCH FROM (NOW() - INTERVAL '3 days')) * 1000)::BIGINT;
 
     -- 1. Delete transactions older than 35 days
     DELETE FROM public.wip_transactions WHERE timestamp < cutoff_35d;
     GET DIAGNOSTICS deleted_txs = ROW_COUNT;
 
-    -- 2. Delete QR labels older than 24 hours
-    DELETE FROM public.qr_labels WHERE timestamp < cutoff_24h;
+    -- 2. Delete QR labels older than 3 days
+    DELETE FROM public.qr_labels WHERE timestamp < cutoff_3d;
     GET DIAGNOSTICS deleted_labels = ROW_COUNT;
 
     -- 3. Delete completed POs older than 35 days without active child POs
