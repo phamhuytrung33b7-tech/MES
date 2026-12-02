@@ -17,6 +17,8 @@ interface ModelStagePart {
 }
 
 interface CellPlanMeta {
+  isCompletedDone?: boolean;
+  isPartialCompleted?: boolean;
   isCoveredFull?: boolean;
   isPartialDeducted?: boolean;
   isCapacityRollover?: boolean;
@@ -26,6 +28,7 @@ interface CellPlanMeta {
   originalQty?: number;
   usedInv?: number;
   remainingNeeded?: number;
+  completedQty?: number;
   isPastDate?: boolean;
   isTodayDate?: boolean;
 }
@@ -156,7 +159,7 @@ export const exportDetailedProductionPlan = (
   };
 
   const getPoDateStr = (po: ProductionOrder): string => {
-    const ts = po.expectedCompletionTime || po.plannedStartTime || po.createdAt;
+    const ts = po.expectedCompletionTime || po.plannedStartTime || po.completedAt || po.createdAt;
     return format(new Date(ts), 'yyyy-MM-dd');
   };
 
@@ -508,6 +511,7 @@ export const exportDetailedProductionPlan = (
       glazingDateStr?: string;
       glazingComponents?: { partId: string; partName: string; norm: number }[];
       glazingProducedQuantities?: Record<string, number>;
+      isGlazingCompleted?: boolean;
     }
 
     const stagePlanUnits: StagePlanUnit[] = [];
@@ -535,7 +539,7 @@ export const exportDetailedProductionPlan = (
     });
 
     if (stageInfo.id === 'GLAZING') {
-      // 1. Lấy toàn bộ các kế hoạch dán kính (GlazingPlans) chưa hoàn thành trong hệ thống
+      // 1. Lấy toàn bộ các kế hoạch dán kính (bao gồm cả kế hoạch đã hoàn thành trong khung thời gian để tính đủ tải máy & hiển thị ô xanh)
       const allGlzPlans = (options.glazingPlans && options.glazingPlans.length > 0) 
         ? options.glazingPlans 
         : storageService.getGlazingPlans();
@@ -544,9 +548,6 @@ export const exportDetailedProductionPlan = (
         : storageService.getGlazingPlanNorms();
 
       allGlzPlans.forEach(glz => {
-        // Bỏ qua các kế hoạch dán kính đã hoàn thành (XONG)
-        if (glz.status === 'COMPLETED') return;
-
         // Hạn của kế hoạch dán kính (ưu tiên expectedCompletionTime do người dùng sửa)
         let dueTs = 0;
         const rawTime = glz.expectedCompletionTime || glz.targetCompletionTime;
@@ -590,15 +591,7 @@ export const exportDetailedProductionPlan = (
             }
           }
 
-          // Kiểm tra xem kế hoạch này còn linh kiện nào cần in/làm tiếp không
           const producedMap = glz.producedQuantities || {};
-          const hasRemainingWork = components.some(c => {
-            const targetQty = Math.round((c.norm || 1) * planQty);
-            const doneQty = producedMap[c.partId] || 0;
-            return targetQty > doneQty;
-          });
-
-          if (!hasRemainingWork) return; // Đã in đủ 100% tất cả linh kiện -> Bỏ qua
 
           stagePlanUnits.push({
             planId: glz.id,
@@ -610,29 +603,25 @@ export const exportDetailedProductionPlan = (
             subPOs: [],
             glazingDateStr: dueDateStr,
             glazingComponents: components,
-            glazingProducedQuantities: producedMap
+            glazingProducedQuantities: producedMap,
+            isGlazingCompleted: glz.status === 'COMPLETED'
           });
         }
       });
     } else {
-      // 2. Master POs có công đoạn này (chỉ lấy kế hoạch chưa hoàn thành)
-      const masterPOs = orders.filter(o => !o.masterPoId && !o.id.startsWith('REPAIR') && o.status !== 'COMPLETED');
+      // 2. Master POs có công đoạn này (bao gồm cả PO/linh kiện đã hoàn thành trong khung thời gian để giữ nguyên tải máy)
+      const masterPOs = orders.filter(o => !o.masterPoId && !o.id.startsWith('REPAIR'));
       masterPOs.forEach(master => {
-        const subOrders = orders.filter(so => so.masterPoId === master.id && so.stageId === stageInfo.id && so.status !== 'COMPLETED');
-        const masterTs = master.expectedCompletionTime || master.plannedStartTime || master.createdAt;
+        const subOrders = orders.filter(so => so.masterPoId === master.id && so.stageId === stageInfo.id);
+        const masterTs = master.expectedCompletionTime || master.plannedStartTime || master.completedAt || master.createdAt;
         
         const hasSubInWindow = subOrders.some(so => {
-          const ts = so.expectedCompletionTime || so.plannedStartTime || so.createdAt;
-          const rem = Math.max(0, so.targetQuantity - (so.producedQuantity || 0));
-          return rem > 0 && ts >= startMs && ts <= endMs;
+          const ts = so.expectedCompletionTime || so.plannedStartTime || so.completedAt || so.createdAt;
+          return ts >= startMs && ts <= endMs;
         });
         const isMasterInWindow = masterTs >= startMs && masterTs <= endMs;
 
         if (hasSubInWindow || (subOrders.length > 0 && isMasterInWindow)) {
-          // Kiểm tra nếu tất cả sub-orders đều đã làm xong 100% thì bỏ qua
-          const hasUnfinishedSub = subOrders.some(so => Math.max(0, so.targetQuantity - (so.producedQuantity || 0)) > 0);
-          if (!hasUnfinishedSub) return;
-
           const modelName = findPart(master.partId)?.name || master.partId;
           const planQty = master.targetQuantity;
           const modelDisplayLabel = `${modelName} (${planQty})`;
@@ -649,12 +638,11 @@ export const exportDetailedProductionPlan = (
         }
       });
 
-      // 3. Standalone POs tạo trực tiếp cho công đoạn này (chưa hoàn thành)
-      const standalonePOs = orders.filter(o => !o.masterPoId && o.stageId === stageInfo.id && o.status !== 'COMPLETED');
+      // 3. Standalone POs tạo trực tiếp cho công đoạn này (bao gồm cả PO đã hoàn thành trong khung thời gian)
+      const standalonePOs = orders.filter(o => !o.masterPoId && o.stageId === stageInfo.id);
       standalonePOs.forEach(po => {
-        const ts = po.expectedCompletionTime || po.plannedStartTime || po.createdAt;
-        const rem = Math.max(0, po.targetQuantity - (po.producedQuantity || 0));
-        if (rem > 0 && ts >= startMs && ts <= endMs) {
+        const ts = po.expectedCompletionTime || po.plannedStartTime || po.completedAt || po.createdAt;
+        if (ts >= startMs && ts <= endMs) {
           if (!stagePlanUnits.some(u => u.planId === po.id)) {
             const modelName = findPart(po.partId)?.name || po.partId;
             const planQty = po.targetQuantity;
@@ -691,6 +679,29 @@ export const exportDetailedProductionPlan = (
     const colSumUnconverted = new Array(dayDates.length).fill(0);
     const colSumConverted = new Array(dayDates.length).fill(0);
 
+    interface PreparedPartContext {
+      part: { partId: string; partName: string; norm: number };
+      pIdx: number;
+      hsqdVal: number;
+      totalLineInv: number;
+      rawNeedPerDay: number[];
+      invCoveredPerDay: number[];
+      netToProducePerDay: number[];
+      completedQtyPerDay: number[];
+      machineDemandBlocks: { machineKey: string; machineDisplay: string; timeSec: number }[];
+      stepCalc: ReturnType<typeof calculateStageStepDuration>;
+    }
+
+    interface PreparedUnitContext {
+      planUnit: StagePlanUnit;
+      stagePartsCount: number;
+      preparedParts: PreparedPartContext[];
+    }
+
+    const preparedUnits: PreparedUnitContext[] = [];
+
+    // PASS 1: Thu thập nhu cầu, số lượng đã hoàn thành, trừ tồn line cho phần còn lại,
+    // và ghi nhận trước tải máy + sản lượng của các linh kiện ĐÃ HOÀN THÀNH vào machineDailyUsedSec
     stagePlanUnits.forEach(planUnit => {
       let stageParts: { partId: string; partName: string; norm: number }[] = [];
       
@@ -721,38 +732,51 @@ export const exportDetailedProductionPlan = (
         }
       }
 
-      const groupRows: PlanRowItem[] = [];
+      const preparedParts: PreparedPartContext[] = [];
 
       stageParts.forEach((p, pIdx) => {
-        const rowData: any[] = [];
-        rowData.push(pIdx === 0 ? planUnit.modelDisplayLabel : '');
-        rowData.push(p.partName);
-        rowData.push(p.norm);
-
-        // Lấy Hệ số quy đổi (HSQĐ) của linh kiện này
         const hsqdVal = getStageHSQD(p.partId, p.partName, stageInfo.id, planUnit.modelId);
-        rowData.push(hsqdVal > 0 ? hsqdVal : 1);
-
-        // Initial line inventory at this stage for this part
         const totalLineInv = findInventoryForPart(p.partId, p.partName);
-        rowData.push(totalLineInv > 0 ? totalLineInv : '');
 
-        const metaList: { colIdx: number; meta: CellPlanMeta }[] = [];
-
-        // Bước 1: Tính nhu cầu thô & trừ Tồn line theo thứ tự ngày
         const rawNeedPerDay = new Array<number>(dayDates.length).fill(0);
         const invCoveredPerDay = new Array<number>(dayDates.length).fill(0);
         const netToProducePerDay = new Array<number>(dayDates.length).fill(0);
+        const completedQtyPerDay = new Array<number>(dayDates.length).fill(0);
+
+        const normSteps = findNormStepsForExport(p.partId, p.partName, stageInfo.id);
+        const stepCalc = calculateStageStepDuration(normSteps, 1, stageInfo.id, allMachineStatuses);
+
+        const machineDemandMap = new Map<string, { machineKey: string; machineDisplay: string; timeSec: number }>();
+        stepCalc.blocks.forEach(b => {
+          if (!b.machineKey) return;
+          const prev = machineDemandMap.get(b.machineKey);
+          if (prev) {
+            prev.timeSec += b.timeSec;
+          } else {
+            machineDemandMap.set(b.machineKey, {
+              machineKey: b.machineKey,
+              machineDisplay: b.machineDisplay || normalizeMachineDisplay(b.machineKey),
+              timeSec: b.timeSec
+            });
+          }
+        });
+        const machineDemandBlocks = Array.from(machineDemandMap.values());
 
         dayDates.forEach((d, dIdx) => {
           const dStr = format(d, 'yyyy-MM-dd');
           let dayKhsxQty = 0;
+          let dayCompletedQty = 0;
 
           if (planUnit.glazingDateStr) {
             if (planUnit.glazingDateStr === dStr) {
               const totalTarget = Math.round(p.norm * planUnit.planQty);
               const doneQty = planUnit.glazingProducedQuantities?.[p.partId] || 0;
-              dayKhsxQty = Math.max(0, totalTarget - doneQty);
+              if (planUnit.isGlazingCompleted || doneQty >= totalTarget) {
+                dayCompletedQty = doneQty > 0 ? doneQty : totalTarget;
+                dayKhsxQty = 0;
+              } else {
+                dayKhsxQty = Math.max(0, totalTarget - doneQty);
+              }
             }
           } else {
             const cleanPId = p.partId.trim().toUpperCase();
@@ -765,14 +789,29 @@ export const exportDetailedProductionPlan = (
             });
 
             if (matchingSubPOs.length > 0) {
-              dayKhsxQty = matchingSubPOs.reduce((sum, sub) => {
-                if (sub.status === 'COMPLETED') return sum;
-                const remQty = Math.max(0, sub.targetQuantity - (sub.producedQuantity || 0));
-                return sum + remQty;
-              }, 0);
+              matchingSubPOs.forEach(sub => {
+                const produced = sub.producedQuantity || 0;
+                const isDone = sub.status === 'COMPLETED' || produced >= sub.targetQuantity;
+                if (isDone) {
+                  dayCompletedQty += produced > 0 ? produced : sub.targetQuantity;
+                } else {
+                  const remQty = Math.max(0, sub.targetQuantity - produced);
+                  dayKhsxQty += remQty;
+                }
+              });
             } else if (planUnit.subPOs.length === 0 && format(new Date(planUnit.orderDate), 'yyyy-MM-dd') === dStr) {
               dayKhsxQty = Math.max(0, Math.round(p.norm * planUnit.planQty));
             }
+          }
+
+          completedQtyPerDay[dIdx] = dayCompletedQty;
+          if (dayCompletedQty > 0) {
+            // Cộng sản lượng & tải máy của phần ĐÃ HOÀN THÀNH vào đúng ngày đó trước khi xếp lịch phần còn lại
+            colSumUnconverted[dIdx] += dayCompletedQty;
+            colSumConverted[dIdx] += dayCompletedQty * (hsqdVal > 0 ? hsqdVal : 1);
+            machineDemandBlocks.forEach(b => {
+              addMachineUsedSec(b.machineKey, b.machineDisplay, d, dayCompletedQty * b.timeSec);
+            });
           }
 
           rawNeedPerDay[dIdx] = dayKhsxQty;
@@ -794,31 +833,58 @@ export const exportDetailedProductionPlan = (
           }
         });
 
+        preparedParts.push({
+          part: p,
+          pIdx,
+          hsqdVal,
+          totalLineInv,
+          rawNeedPerDay,
+          invCoveredPerDay,
+          netToProducePerDay,
+          completedQtyPerDay,
+          machineDemandBlocks,
+          stepCalc
+        });
+      });
+
+      preparedUnits.push({
+        planUnit,
+        stagePartsCount: stageParts.length,
+        preparedParts
+      });
+    });
+
+    // PASS 2: Phân bổ phần sản lượng chưa hoàn thành theo năng lực máy còn trống & dựng dữ liệu từng dòng
+    preparedUnits.forEach(({ planUnit, stagePartsCount, preparedParts }) => {
+      const groupRows: PlanRowItem[] = [];
+
+      preparedParts.forEach(ctx => {
+        const {
+          part: p,
+          pIdx,
+          hsqdVal,
+          totalLineInv,
+          invCoveredPerDay,
+          netToProducePerDay,
+          completedQtyPerDay,
+          machineDemandBlocks,
+          stepCalc
+        } = ctx;
+
+        const rowData: any[] = [];
+        rowData.push(pIdx === 0 ? planUnit.modelDisplayLabel : '');
+        rowData.push(p.partName);
+        rowData.push(p.norm);
+        rowData.push(hsqdVal > 0 ? hsqdVal : 1);
+        rowData.push(totalLineInv > 0 ? totalLineInv : '');
+
+        const metaList: { colIdx: number; meta: CellPlanMeta }[] = [];
+
         // Bước 2: Phân bổ sản xuất thực tế theo năng lực khả dụng của máy từng ngày & đẩy phần vượt sang ngày làm việc kế tiếp
         const allocatedProdPerDay = new Array<number>(dayDates.length).fill(0);
         const isRolloverCell = new Array<boolean>(dayDates.length).fill(false);
         const isOverloadCell = new Array<boolean>(dayDates.length).fill(false);
         const isBrokenCell = new Array<boolean>(dayDates.length).fill(false);
-
-        const normSteps = findNormStepsForExport(p.partId, p.partName, stageInfo.id);
-        const stepCalc = calculateStageStepDuration(normSteps, 1, stageInfo.id, allMachineStatuses);
-
-        // Gom tổng thời gian trên từng máy (phòng trường hợp cùng 1 máy xuất hiện ở các bước không liền kề)
-        const machineDemandMap = new Map<string, { machineKey: string; machineDisplay: string; timeSec: number }>();
-        stepCalc.blocks.forEach(b => {
-          if (!b.machineKey) return;
-          const prev = machineDemandMap.get(b.machineKey);
-          if (prev) {
-            prev.timeSec += b.timeSec;
-          } else {
-            machineDemandMap.set(b.machineKey, {
-              machineKey: b.machineKey,
-              machineDisplay: b.machineDisplay || normalizeMachineDisplay(b.machineKey),
-              timeSec: b.timeSec
-            });
-          }
-        });
-        const machineDemandBlocks = Array.from(machineDemandMap.values());
 
         if (stepCalc.redirectedMachines.length > 0 && netToProducePerDay.some(q => q > 0)) {
           stepCalc.redirectedMachines.forEach(r => {
@@ -1013,22 +1079,55 @@ export const exportDetailedProductionPlan = (
           }
         });
 
-        // Bước 3: Ghi giá trị hiển thị & cộng dồn tổng ngày
+        // Bước 3: Ghi giá trị hiển thị & cộng dồn tổng ngày cho phần chưa hoàn thành
         dayDates.forEach((d, dIdx) => {
           const colIdx = 5 + dIdx;
           const isPastDate = d < startOfDay(baseDate);
           const isTodayDate = isSameDay(d, baseDate);
 
+          const completedQty = completedQtyPerDay[dIdx] || 0;
           const invUsed = invCoveredPerDay[dIdx];
           const prodQty = allocatedProdPerDay[dIdx];
-          const totalDayDisplayQty = invUsed + prodQty;
+          const pendingDisplayQty = invUsed + prodQty;
 
-          if (totalDayDisplayQty > 0) {
-            colSumUnconverted[dIdx] += totalDayDisplayQty;
-            colSumConverted[dIdx] += (totalDayDisplayQty * (hsqdVal > 0 ? hsqdVal : 1));
+          if (pendingDisplayQty > 0) {
+            colSumUnconverted[dIdx] += pendingDisplayQty;
+            colSumConverted[dIdx] += (pendingDisplayQty * (hsqdVal > 0 ? hsqdVal : 1));
           }
 
-          if (totalDayDisplayQty === 0) {
+          if (completedQty > 0 && pendingDisplayQty === 0) {
+            // Linh kiện ĐÃ HOÀN THÀNH: Hiện số lượng đã làm, tô ô màu xanh lá cây & chữ màu trắng
+            rowData.push(completedQty);
+            metaList.push({
+              colIdx,
+              meta: {
+                isCompletedDone: true,
+                completedQty,
+                isPastDate,
+                isTodayDate
+              }
+            });
+          } else if (completedQty > 0 && pendingDisplayQty > 0) {
+            const totalQty = completedQty + pendingDisplayQty;
+            const displayStr = invUsed > 0
+              ? `${totalQty} (Xong ${completedQty}, Tồn ${invUsed}, Còn ${prodQty})`
+              : `${totalQty} (Xong ${completedQty}, Còn ${prodQty})`;
+            rowData.push(displayStr);
+            metaList.push({
+              colIdx,
+              meta: {
+                isPartialCompleted: true,
+                isCapacityRollover: isRolloverCell[dIdx],
+                isCapacityOverload: isOverloadCell[dIdx],
+                isBrokenMachine: isBrokenCell[dIdx],
+                displayVal: displayStr,
+                completedQty,
+                originalQty: totalQty,
+                isPastDate,
+                isTodayDate
+              }
+            });
+          } else if (pendingDisplayQty === 0) {
             rowData.push('');
             metaList.push({ colIdx, meta: { isPastDate, isTodayDate } });
           } else if (invUsed > 0 && prodQty === 0) {
@@ -1045,7 +1144,7 @@ export const exportDetailedProductionPlan = (
               }
             });
           } else if (invUsed > 0 && prodQty > 0) {
-            const displayFormulaText = `${totalDayDisplayQty} - ${invUsed} = ${prodQty}`;
+            const displayFormulaText = `${pendingDisplayQty} - ${invUsed} = ${prodQty}`;
             rowData.push(displayFormulaText);
             metaList.push({
               colIdx,
@@ -1055,7 +1154,7 @@ export const exportDetailedProductionPlan = (
                 isCapacityOverload: isOverloadCell[dIdx],
                 isBrokenMachine: isBrokenCell[dIdx],
                 displayVal: displayFormulaText,
-                originalQty: totalDayDisplayQty,
+                originalQty: pendingDisplayQty,
                 usedInv: invUsed,
                 remainingNeeded: prodQty,
                 isPastDate,
@@ -1082,7 +1181,7 @@ export const exportDetailedProductionPlan = (
 
       planUnitGroups.push({
         modelDisplayLabel: planUnit.modelDisplayLabel,
-        partCount: stageParts.length,
+        partCount: stagePartsCount,
         rows: groupRows
       });
     });
@@ -1510,7 +1609,29 @@ export const exportDetailedProductionPlan = (
             const cellKey = `${R}_${C}`;
             const meta = cellMetaMatrix[cellKey];
 
-            if (meta?.isBrokenMachine) {
+            if (meta?.isCompletedDone) {
+              ws[cellAddress] = {
+                t: 'n',
+                v: meta.completedQty ?? ws[cellAddress].v,
+                s: {
+                  font: { bold: true, sz: 10, color: { rgb: 'FFFFFF' } },
+                  fill: { fgColor: { rgb: '16A34A' } },
+                  alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+                  border: borderStyle
+                }
+              };
+            } else if (meta?.isPartialCompleted) {
+              ws[cellAddress] = {
+                t: 's',
+                v: meta.displayVal,
+                s: {
+                  font: { bold: true, sz: 10, color: { rgb: 'FFFFFF' } },
+                  fill: { fgColor: { rgb: meta.isCapacityOverload ? 'DC2626' : '15803D' } },
+                  alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+                  border: borderStyle
+                }
+              };
+            } else if (meta?.isBrokenMachine) {
               ws[cellAddress].s = {
                 font: { bold: true, sz: 10, color: { rgb: '991B1B' } },
                 fill: { fgColor: { rgb: 'FEE2E2' } },
