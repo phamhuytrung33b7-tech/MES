@@ -770,11 +770,14 @@ export const exportDetailedProductionPlan = (
           if (planUnit.glazingDateStr) {
             if (planUnit.glazingDateStr === dStr) {
               const totalTarget = Math.round(p.norm * planUnit.planQty);
-              const doneQty = planUnit.glazingProducedQuantities?.[p.partId] || 0;
+              const doneQty = Math.max(0, planUnit.glazingProducedQuantities?.[p.partId] || 0);
               if (planUnit.isGlazingCompleted || doneQty >= totalTarget) {
                 dayCompletedQty = doneQty > 0 ? doneQty : totalTarget;
                 dayKhsxQty = 0;
               } else {
+                if (doneQty > 0) {
+                  dayCompletedQty = doneQty;
+                }
                 dayKhsxQty = Math.max(0, totalTarget - doneQty);
               }
             }
@@ -790,11 +793,14 @@ export const exportDetailedProductionPlan = (
 
             if (matchingSubPOs.length > 0) {
               matchingSubPOs.forEach(sub => {
-                const produced = sub.producedQuantity || 0;
+                const produced = Math.max(0, sub.producedQuantity || 0);
                 const isDone = sub.status === 'COMPLETED' || produced >= sub.targetQuantity;
                 if (isDone) {
                   dayCompletedQty += produced > 0 ? produced : sub.targetQuantity;
                 } else {
+                  if (produced > 0) {
+                    dayCompletedQty += produced;
+                  }
                   const remQty = Math.max(0, sub.targetQuantity - produced);
                   dayKhsxQty += remQty;
                 }
@@ -1464,7 +1470,7 @@ export const exportDetailedProductionPlan = (
       { wch: 22 }, // Định mức / Lý do
       { wch: 16 }, // Hệ số quy đổi
       { wch: 16 }, // Tồn line
-      ...dayDates.map(() => ({ wch: 24 })) // Date columns
+      ...dayDates.map(() => ({ wch: 30 })) // Date columns
     ];
 
     ws['!rows'] = [
