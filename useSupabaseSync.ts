@@ -593,10 +593,9 @@ export function useSupabaseSync(onDataReloaded?: () => void) {
         }));
       }
 
-      // BƯỚC 2: Luôn PULL dữ liệu mới nhất khi mở app / F5 nếu đang online (đảm bảo đồng bộ transactions & nhãn QR)
+      // BƯỚC 2: Chỉ PULL toàn bộ bảng nếu forcePull (bấm nút Đồng bộ), có Reset, hoặc máy chưa từng có dữ liệu LocalStorage
       const hasLocal = hasLocalCachedData();
-      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
-      const needPull = forcePull || resetResult.resetOccurred || !hasLocal || isOnline;
+      const needPull = forcePull || resetResult.resetOccurred || !hasLocal;
 
       if (needPull) {
         const pullResult = await pullLatestFromSupabase();

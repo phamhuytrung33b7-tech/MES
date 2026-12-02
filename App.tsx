@@ -1146,13 +1146,13 @@ export default function App() {
     // Initial immediate local render (0ms lag)
     refreshData();
 
-    // Async startup / F5 sync: luôn đồng bộ dữ liệu mới nhất từ Supabase khi mở app hoặc F5
+    // Async startup: chỉ kiểm tra cờ reset / khởi tạo lần đầu; F5 không tự động đồng bộ, người dùng bấm "Đồng bộ dữ liệu máy chủ" để kéo dữ liệu mới
     let isMounted = true;
     storageService.initGlobalSync();
 
     (async () => {
       try {
-        await storageService.init(true);
+        await storageService.init(false);
         if (isMounted) refreshData();
       } catch {}
     })();

@@ -7955,10 +7955,9 @@ export const storageService = {
         }
       }
 
-      // LUÔN PULL DỮ LIỆU MỚI NHẤT KHI MỞ ỨNG DỤNG / F5 (!hasInitialRemoteSync) HOẶC force = true HOẶC RESET / CHƯA CÓ DATA
-      // (Bắt buộc pull lại wip_transactions & qr_labels vì transactions chỉ lưu trên RAM, mất sau mỗi lần F5)
+      // Chỉ PULL dữ liệu khi người dùng bấm nút Đồng bộ (force = true), có Reset Cloud hoặc máy chưa có dữ liệu LocalStorage
       const hasData = this.hasLocalData();
-      const shouldPull = force || resetOccurred || !hasData || !hasInitialRemoteSync;
+      const shouldPull = force || resetOccurred || !hasData;
 
       if (!shouldPull) {
         isRemoteHydrated = true;

@@ -17,8 +17,6 @@ interface ModelStagePart {
 }
 
 interface CellPlanMeta {
-  isCompletedDone?: boolean;
-  isPartialCompleted?: boolean;
   isCoveredFull?: boolean;
   isPartialDeducted?: boolean;
   isCapacityRollover?: boolean;
@@ -28,7 +26,6 @@ interface CellPlanMeta {
   originalQty?: number;
   usedInv?: number;
   remainingNeeded?: number;
-  completedQty?: number;
   isPastDate?: boolean;
   isTodayDate?: boolean;
 }
@@ -511,7 +508,6 @@ export const exportDetailedProductionPlan = (
       glazingDateStr?: string;
       glazingComponents?: { partId: string; partName: string; norm: number }[];
       glazingProducedQuantities?: Record<string, number>;
-      isGlazingCompleted?: boolean;
     }
 
     const stagePlanUnits: StagePlanUnit[] = [];
@@ -539,7 +535,7 @@ export const exportDetailedProductionPlan = (
     });
 
     if (stageInfo.id === 'GLAZING') {
-      // 1. Lấy toàn bộ các kế hoạch dán kính (bao gồm cả kế hoạch đã hoàn thành trong khung thời gian để tính đủ tải máy & hiển thị ô xanh)
+      // 1. Lấy các kế hoạch dán kính chưa hoàn thành (bỏ qua kế hoạch đã COMPLETED)
       const allGlzPlans = (options.glazingPlans && options.glazingPlans.length > 0) 
         ? options.glazingPlans 
         : storageService.getGlazingPlans();
@@ -547,76 +543,82 @@ export const exportDetailedProductionPlan = (
         ? options.glazingPlanNorms
         : storageService.getGlazingPlanNorms();
 
-      allGlzPlans.forEach(glz => {
-        // Hạn của kế hoạch dán kính (ưu tiên expectedCompletionTime do người dùng sửa)
-        let dueTs = 0;
-        const rawTime = glz.expectedCompletionTime || glz.targetCompletionTime;
-        if (typeof rawTime === 'number' && rawTime > 0) {
-          dueTs = rawTime;
-        } else if (rawTime) {
-          dueTs = new Date(rawTime).getTime();
-        }
-        if (!dueTs || isNaN(dueTs)) {
-          dueTs = glz.targetCompletionTime || glz.plannedStartTime || glz.createdAt;
-        }
-
-        if (dueTs >= startMs && dueTs <= endMs) {
-          const modelName = findPart(glz.modelId)?.name || glz.modelId;
-          const planQty = glz.targetQuantity;
-          const modelDisplayLabel = `${modelName} (${planQty})`;
-          const dueDateStr = format(new Date(dueTs), 'yyyy-MM-dd');
-
-          // Lấy danh sách linh kiện dán kính của model này (định mức số lượng là 1 chi tiết/máy)
-          const modelIdClean = glz.modelId?.trim().toLowerCase();
-          const modelNameClean = modelName?.trim().toLowerCase();
-
-          let components = allGlzNorms
-            .filter(n => n.appliedModel?.trim().toLowerCase() === modelIdClean || n.modelName?.trim().toLowerCase() === modelNameClean || n.id?.trim().toLowerCase() === modelIdClean)
-            .map(n => ({
-              partId: n.id,
-              partName: n.partName || findPart(n.id)?.name || n.id,
-              norm: 1 // Định mức số lượng chi tiết/máy là 1
-            }));
-
-          if (components.length === 0) {
-            const bomComponents = getStagePartsForModel(glz.modelId, 'GLAZING');
-            if (bomComponents.length > 0) {
-              components = bomComponents.map(b => ({ ...b, norm: 1 }));
-            } else {
-              components = [{
-                partId: glz.modelId,
-                partName: modelName,
-                norm: 1
-              }];
-            }
+      allGlzPlans
+        .filter(glz => glz.status !== 'COMPLETED')
+        .forEach(glz => {
+          // Hạn của kế hoạch dán kính (ưu tiên expectedCompletionTime do người dùng sửa)
+          let dueTs = 0;
+          const rawTime = glz.expectedCompletionTime || glz.targetCompletionTime;
+          if (typeof rawTime === 'number' && rawTime > 0) {
+            dueTs = rawTime;
+          } else if (rawTime) {
+            dueTs = new Date(rawTime).getTime();
+          }
+          if (!dueTs || isNaN(dueTs)) {
+            dueTs = glz.targetCompletionTime || glz.plannedStartTime || glz.createdAt;
           }
 
-          const producedMap = glz.producedQuantities || {};
+          if (dueTs >= startMs && dueTs <= endMs) {
+            const modelName = findPart(glz.modelId)?.name || glz.modelId;
+            const planQty = glz.targetQuantity;
+            const modelDisplayLabel = `${modelName} (${planQty})`;
+            const dueDateStr = format(new Date(dueTs), 'yyyy-MM-dd');
 
-          stagePlanUnits.push({
-            planId: glz.id,
-            modelId: glz.modelId,
-            modelDisplayName: modelName,
-            planQty,
-            modelDisplayLabel,
-            orderDate: dueTs,
-            subPOs: [],
-            glazingDateStr: dueDateStr,
-            glazingComponents: components,
-            glazingProducedQuantities: producedMap,
-            isGlazingCompleted: glz.status === 'COMPLETED'
-          });
-        }
-      });
+            // Lấy danh sách linh kiện dán kính của model này (định mức số lượng là 1 chi tiết/máy)
+            const modelIdClean = glz.modelId?.trim().toLowerCase();
+            const modelNameClean = modelName?.trim().toLowerCase();
+
+            let components = allGlzNorms
+              .filter(n => n.appliedModel?.trim().toLowerCase() === modelIdClean || n.modelName?.trim().toLowerCase() === modelNameClean || n.id?.trim().toLowerCase() === modelIdClean)
+              .map(n => ({
+                partId: n.id,
+                partName: n.partName || findPart(n.id)?.name || n.id,
+                norm: 1 // Định mức số lượng chi tiết/máy là 1
+              }));
+
+            if (components.length === 0) {
+              const bomComponents = getStagePartsForModel(glz.modelId, 'GLAZING');
+              if (bomComponents.length > 0) {
+                components = bomComponents.map(b => ({ ...b, norm: 1 }));
+              } else {
+                components = [{
+                  partId: glz.modelId,
+                  partName: modelName,
+                  norm: 1
+                }];
+              }
+            }
+
+            const producedMap = glz.producedQuantities || {};
+
+            stagePlanUnits.push({
+              planId: glz.id,
+              modelId: glz.modelId,
+              modelDisplayName: modelName,
+              planQty,
+              modelDisplayLabel,
+              orderDate: dueTs,
+              subPOs: [],
+              glazingDateStr: dueDateStr,
+              glazingComponents: components,
+              glazingProducedQuantities: producedMap
+            });
+          }
+        });
     } else {
-      // 2. Master POs có công đoạn này (bao gồm cả PO/linh kiện đã hoàn thành trong khung thời gian để giữ nguyên tải máy)
-      const masterPOs = orders.filter(o => !o.masterPoId && !o.id.startsWith('REPAIR'));
+      // 2. Master POs chưa hoàn thành có sub-POs chưa hoàn thành ở công đoạn này
+      const masterPOs = orders.filter(o => !o.masterPoId && o.status !== 'COMPLETED' && !o.id.startsWith('REPAIR'));
       masterPOs.forEach(master => {
-        const subOrders = orders.filter(so => so.masterPoId === master.id && so.stageId === stageInfo.id);
-        const masterTs = master.expectedCompletionTime || master.plannedStartTime || master.completedAt || master.createdAt;
+        const subOrders = orders.filter(so =>
+          so.masterPoId === master.id &&
+          so.stageId === stageInfo.id &&
+          so.status !== 'COMPLETED' &&
+          (so.producedQuantity || 0) < so.targetQuantity
+        );
+        const masterTs = master.expectedCompletionTime || master.plannedStartTime || master.createdAt;
         
         const hasSubInWindow = subOrders.some(so => {
-          const ts = so.expectedCompletionTime || so.plannedStartTime || so.completedAt || so.createdAt;
+          const ts = so.expectedCompletionTime || so.plannedStartTime || so.createdAt;
           return ts >= startMs && ts <= endMs;
         });
         const isMasterInWindow = masterTs >= startMs && masterTs <= endMs;
@@ -638,10 +640,15 @@ export const exportDetailedProductionPlan = (
         }
       });
 
-      // 3. Standalone POs tạo trực tiếp cho công đoạn này (bao gồm cả PO đã hoàn thành trong khung thời gian)
-      const standalonePOs = orders.filter(o => !o.masterPoId && o.stageId === stageInfo.id);
+      // 3. Standalone POs chưa hoàn thành tạo trực tiếp cho công đoạn này
+      const standalonePOs = orders.filter(o =>
+        !o.masterPoId &&
+        o.stageId === stageInfo.id &&
+        o.status !== 'COMPLETED' &&
+        (o.producedQuantity || 0) < o.targetQuantity
+      );
       standalonePOs.forEach(po => {
-        const ts = po.expectedCompletionTime || po.plannedStartTime || po.completedAt || po.createdAt;
+        const ts = po.expectedCompletionTime || po.plannedStartTime || po.createdAt;
         if (ts >= startMs && ts <= endMs) {
           if (!stagePlanUnits.some(u => u.planId === po.id)) {
             const modelName = findPart(po.partId)?.name || po.partId;
@@ -687,7 +694,6 @@ export const exportDetailedProductionPlan = (
       rawNeedPerDay: number[];
       invCoveredPerDay: number[];
       netToProducePerDay: number[];
-      completedQtyPerDay: number[];
       machineDemandBlocks: { machineKey: string; machineDisplay: string; timeSec: number }[];
       stepCalc: ReturnType<typeof calculateStageStepDuration>;
     }
@@ -700,8 +706,7 @@ export const exportDetailedProductionPlan = (
 
     const preparedUnits: PreparedUnitContext[] = [];
 
-    // PASS 1: Thu thập nhu cầu, số lượng đã hoàn thành, trừ tồn line cho phần còn lại,
-    // và ghi nhận trước tải máy + sản lượng của các linh kiện ĐÃ HOÀN THÀNH vào machineDailyUsedSec
+    // PASS 1: Thu thập nhu cầu còn lại chưa hoàn thành và trừ tồn line
     stagePlanUnits.forEach(planUnit => {
       let stageParts: { partId: string; partName: string; norm: number }[] = [];
       
@@ -741,7 +746,6 @@ export const exportDetailedProductionPlan = (
         const rawNeedPerDay = new Array<number>(dayDates.length).fill(0);
         const invCoveredPerDay = new Array<number>(dayDates.length).fill(0);
         const netToProducePerDay = new Array<number>(dayDates.length).fill(0);
-        const completedQtyPerDay = new Array<number>(dayDates.length).fill(0);
 
         const normSteps = findNormStepsForExport(p.partId, p.partName, stageInfo.id);
         const stepCalc = calculateStageStepDuration(normSteps, 1, stageInfo.id, allMachineStatuses);
@@ -765,21 +769,12 @@ export const exportDetailedProductionPlan = (
         dayDates.forEach((d, dIdx) => {
           const dStr = format(d, 'yyyy-MM-dd');
           let dayKhsxQty = 0;
-          let dayCompletedQty = 0;
 
           if (planUnit.glazingDateStr) {
             if (planUnit.glazingDateStr === dStr) {
               const totalTarget = Math.round(p.norm * planUnit.planQty);
               const doneQty = Math.max(0, planUnit.glazingProducedQuantities?.[p.partId] || 0);
-              if (planUnit.isGlazingCompleted || doneQty >= totalTarget) {
-                dayCompletedQty = doneQty > 0 ? doneQty : totalTarget;
-                dayKhsxQty = 0;
-              } else {
-                if (doneQty > 0) {
-                  dayCompletedQty = doneQty;
-                }
-                dayKhsxQty = Math.max(0, totalTarget - doneQty);
-              }
+              dayKhsxQty = Math.max(0, totalTarget - doneQty);
             }
           } else {
             const cleanPId = p.partId.trim().toUpperCase();
@@ -793,31 +788,14 @@ export const exportDetailedProductionPlan = (
 
             if (matchingSubPOs.length > 0) {
               matchingSubPOs.forEach(sub => {
+                if (sub.status === 'COMPLETED') return;
                 const produced = Math.max(0, sub.producedQuantity || 0);
-                const isDone = sub.status === 'COMPLETED' || produced >= sub.targetQuantity;
-                if (isDone) {
-                  dayCompletedQty += produced > 0 ? produced : sub.targetQuantity;
-                } else {
-                  if (produced > 0) {
-                    dayCompletedQty += produced;
-                  }
-                  const remQty = Math.max(0, sub.targetQuantity - produced);
-                  dayKhsxQty += remQty;
-                }
+                const remQty = Math.max(0, sub.targetQuantity - produced);
+                dayKhsxQty += remQty;
               });
             } else if (planUnit.subPOs.length === 0 && format(new Date(planUnit.orderDate), 'yyyy-MM-dd') === dStr) {
               dayKhsxQty = Math.max(0, Math.round(p.norm * planUnit.planQty));
             }
-          }
-
-          completedQtyPerDay[dIdx] = dayCompletedQty;
-          if (dayCompletedQty > 0) {
-            // Cộng sản lượng & tải máy của phần ĐÃ HOÀN THÀNH vào đúng ngày đó trước khi xếp lịch phần còn lại
-            colSumUnconverted[dIdx] += dayCompletedQty;
-            colSumConverted[dIdx] += dayCompletedQty * (hsqdVal > 0 ? hsqdVal : 1);
-            machineDemandBlocks.forEach(b => {
-              addMachineUsedSec(b.machineKey, b.machineDisplay, d, dayCompletedQty * b.timeSec);
-            });
           }
 
           rawNeedPerDay[dIdx] = dayKhsxQty;
@@ -847,7 +825,6 @@ export const exportDetailedProductionPlan = (
           rawNeedPerDay,
           invCoveredPerDay,
           netToProducePerDay,
-          completedQtyPerDay,
           machineDemandBlocks,
           stepCalc
         });
@@ -860,7 +837,7 @@ export const exportDetailedProductionPlan = (
       });
     });
 
-    // PASS 2: Phân bổ phần sản lượng chưa hoàn thành theo năng lực máy còn trống & dựng dữ liệu từng dòng
+    // PASS 2: Phân bổ sản lượng còn lại theo năng lực máy khả dụng & dựng dữ liệu từng dòng
     preparedUnits.forEach(({ planUnit, stagePartsCount, preparedParts }) => {
       const groupRows: PlanRowItem[] = [];
 
@@ -872,7 +849,6 @@ export const exportDetailedProductionPlan = (
           totalLineInv,
           invCoveredPerDay,
           netToProducePerDay,
-          completedQtyPerDay,
           machineDemandBlocks,
           stepCalc
         } = ctx;
@@ -1091,7 +1067,6 @@ export const exportDetailedProductionPlan = (
           const isPastDate = d < startOfDay(baseDate);
           const isTodayDate = isSameDay(d, baseDate);
 
-          const completedQty = completedQtyPerDay[dIdx] || 0;
           const invUsed = invCoveredPerDay[dIdx];
           const prodQty = allocatedProdPerDay[dIdx];
           const pendingDisplayQty = invUsed + prodQty;
@@ -1101,39 +1076,7 @@ export const exportDetailedProductionPlan = (
             colSumConverted[dIdx] += (pendingDisplayQty * (hsqdVal > 0 ? hsqdVal : 1));
           }
 
-          if (completedQty > 0 && pendingDisplayQty === 0) {
-            // Linh kiện ĐÃ HOÀN THÀNH: Hiện số lượng đã làm, tô ô màu xanh lá cây & chữ màu trắng
-            rowData.push(completedQty);
-            metaList.push({
-              colIdx,
-              meta: {
-                isCompletedDone: true,
-                completedQty,
-                isPastDate,
-                isTodayDate
-              }
-            });
-          } else if (completedQty > 0 && pendingDisplayQty > 0) {
-            const totalQty = completedQty + pendingDisplayQty;
-            const displayStr = invUsed > 0
-              ? `${totalQty} (Xong ${completedQty}, Tồn ${invUsed}, Còn ${prodQty})`
-              : `${totalQty} (Xong ${completedQty}, Còn ${prodQty})`;
-            rowData.push(displayStr);
-            metaList.push({
-              colIdx,
-              meta: {
-                isPartialCompleted: true,
-                isCapacityRollover: isRolloverCell[dIdx],
-                isCapacityOverload: isOverloadCell[dIdx],
-                isBrokenMachine: isBrokenCell[dIdx],
-                displayVal: displayStr,
-                completedQty,
-                originalQty: totalQty,
-                isPastDate,
-                isTodayDate
-              }
-            });
-          } else if (pendingDisplayQty === 0) {
+          if (pendingDisplayQty === 0) {
             rowData.push('');
             metaList.push({ colIdx, meta: { isPastDate, isTodayDate } });
           } else if (invUsed > 0 && prodQty === 0) {
@@ -1615,39 +1558,7 @@ export const exportDetailedProductionPlan = (
             const cellKey = `${R}_${C}`;
             const meta = cellMetaMatrix[cellKey];
 
-            if (meta?.isCompletedDone) {
-              ws[cellAddress] = {
-                t: 'n',
-                v: meta.completedQty ?? ws[cellAddress].v,
-                s: {
-                  font: { bold: true, sz: 10, color: { rgb: 'FFFFFF' } },
-                  fill: { fgColor: { rgb: '16A34A' } },
-                  alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
-                  border: borderStyle
-                }
-              };
-            } else if (meta?.isPartialCompleted) {
-              const partialBg = meta.isCapacityOverload
-                ? 'FECACA'
-                : meta.isCapacityRollover
-                  ? 'FFEDD5'
-                  : 'DBEAFE';
-              const partialFg = meta.isCapacityOverload
-                ? '991B1B'
-                : meta.isCapacityRollover
-                  ? '9A3412'
-                  : '1E3A8A';
-              ws[cellAddress] = {
-                t: 's',
-                v: meta.displayVal,
-                s: {
-                  font: { bold: true, sz: 10, color: { rgb: partialFg } },
-                  fill: { fgColor: { rgb: partialBg } },
-                  alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
-                  border: borderStyle
-                }
-              };
-            } else if (meta?.isBrokenMachine) {
+            if (meta?.isBrokenMachine) {
               ws[cellAddress].s = {
                 font: { bold: true, sz: 10, color: { rgb: '991B1B' } },
                 fill: { fgColor: { rgb: 'FEE2E2' } },
