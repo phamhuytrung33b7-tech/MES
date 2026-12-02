@@ -2859,6 +2859,8 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
     end: number;
     childEnd: number;
     isLate: boolean;
+    blockedByQueue: boolean;
+    unblockedStart?: number;
     targetEnd: number;
     brokenWarnings: string[];
     redirectedMachines: { from: string; to: string; reason?: string }[];
@@ -3053,6 +3055,8 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
         end: preview.expectedCompletionTime,
         childEnd: preview.childMaxEnd || preview.expectedCompletionTime,
         isLate: preview.isLate,
+        blockedByQueue: preview.blockedByQueue,
+        unblockedStart: preview.unblockedPlannedStartTime,
         targetEnd: endTs,
         brokenWarnings: preview.brokenWarnings || [],
         redirectedMachines: preview.redirectedMachines || [],
@@ -3576,13 +3580,14 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                         {format(new Date(estimatedSchedule.end), 'HH:mm - dd/MM/yyyy')}
                       </span>
                     </div>
-                    {estimatedSchedule.isLate && (
-                      <div className="text-xs font-semibold text-amber-600">
-                        PO con dự kiến xong: {format(new Date(estimatedSchedule.childEnd), 'HH:mm - dd/MM/yyyy')}
-                      </div>
-                    )}
+                    <div className={cn(
+                      "text-xs font-semibold",
+                      estimatedSchedule.isLate ? "text-amber-600" : "text-blue-600"
+                    )}>
+                      PO con cuối cùng dự kiến xong: {format(new Date(estimatedSchedule.childEnd), 'HH:mm - dd/MM/yyyy')}
+                    </div>
                     <div className="text-xs italic text-gray-400">
-                      * PO tổng giữ nguyên ngày mong muốn; PO con tính tự động theo máy, ca làm việc, giờ nghỉ
+                      * Thời gian mong muốn hoàn thành là mốc kết thúc PO con cuối cùng để tính lùi ngày bắt đầu; PO tổng luôn giữ nguyên ngày mong muốn
                     </div>
                   </div>
                 )}
@@ -3591,7 +3596,10 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                 <div className="flex items-center gap-2 text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 px-3 py-2 rounded-xl">
                   <AlertCircle size={15} className="text-amber-600 shrink-0" />
                   <span>
-                    Không đủ thời gian để lùi toàn bộ PO con về hạn mong muốn ({format(new Date(estimatedSchedule.targetEnd), 'HH:mm dd/MM')}). Các PO con đã tự xếp xuôi (dự kiến xong {format(new Date(estimatedSchedule.childEnd), 'HH:mm dd/MM')}), ngày dự kiến của PO tổng vẫn giữ nguyên theo hạn mong muốn.
+                    {estimatedSchedule.blockedByQueue && estimatedSchedule.unblockedStart
+                      ? `Máy công đoạn đang vướng lịch các PO chưa hoàn thành trước đó (chỉ trống từ ${format(new Date(estimatedSchedule.start), 'HH:mm dd/MM')}), khiến PO con cuối cùng dự kiến xong ${format(new Date(estimatedSchedule.childEnd), 'HH:mm dd/MM')} thay vì hạn mong muốn ${format(new Date(estimatedSchedule.targetEnd), 'HH:mm dd/MM')}. Nếu máy trống, lệnh này có thể bắt đầu từ ${format(new Date(estimatedSchedule.unblockedStart), 'HH:mm dd/MM')}.`
+                      : `Không đủ quỹ thời gian từ hiện tại đến hạn mong muốn (${format(new Date(estimatedSchedule.targetEnd), 'HH:mm dd/MM')}) để lùi toàn bộ PO con. Các PO con đã tự xếp xuôi (dự kiến xong ${format(new Date(estimatedSchedule.childEnd), 'HH:mm dd/MM')}), ngày dự kiến của PO tổng vẫn giữ nguyên theo hạn mong muốn.`
+                    }
                   </span>
                 </div>
               )}
