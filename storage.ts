@@ -4321,8 +4321,8 @@ export const storageService = {
     const cleanId = partId.startsWith('GLZ-OUT-') ? partId.trim().toUpperCase() : partId.split(' - ')[0].trim().toUpperCase();
     let linkedPoId = poId;
 
-    // Auto-register part in catalog if missing
-    if (cleanId) {
+    // Auto-register part in catalog if missing (never register PO-... or REPAIR-... IDs as parts)
+    if (cleanId && !cleanId.startsWith('PO-') && !cleanId.startsWith('REPAIR-')) {
       const existingParts = this.getParts();
       const foundPart = existingParts.find(p => p.id.toUpperCase() === cleanId || p.name.toUpperCase().trim() === cleanId);
       if (!foundPart) {

@@ -8515,7 +8515,8 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
   // Tính toán Tỷ lệ cắt tôn & Tỷ lệ phế liệu (Yield & Scrap Calculation) - Lịch sử 35 ngày qua
   const laserYieldReport = useMemo(() => {
     const bom = storageService.getBOM();
-    const productionOrders = storageService.getProductionOrders().filter(po => po.stageId === 'LASER');
+    const bomV2 = storageService.getBOMV2();
+    const modelBom = storageService.getModelBOM();
     
     // Khoảng thời gian thống kê: 35 ngày qua (tương đồng lịch sử xuất nhập)
     const thirtyFiveDaysAgoMs = Date.now() - (35 * 24 * 60 * 60 * 1000);
@@ -8526,26 +8527,38 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     // Lọc giao dịch trong 35 ngày qua
     const recent35DaysTxs = transactions.filter(t => t.timestamp >= thirtyFiveDaysAgoMs);
 
+    const cleanPartKey = (s: string) => {
+      if (!s) return '';
+      let str = s.normalize('NFC').trim().toUpperCase();
+      str = str.replace(/^LSR-OUT-/i, '');
+      str = str.replace(/\s*-\s*(CẮT LASER|LASER|H|CD|S|C|GLZ|OUT|IN)$/i, '');
+      str = str.replace(/-(CẮT LASER|LASER|H|CD|S|C|GLZ|OUT|IN)$/i, '');
+      return str.split(' - ')[0].trim();
+    };
+
+    const findCatalogPart = (pId: string) => {
+      if (!pId) return undefined;
+      const trimmed = pId.trim();
+      const upper = trimmed.toUpperCase();
+      const cleaned = cleanPartKey(pId);
+      return (
+        parts.find(p => p.id === trimmed || p.name === trimmed) ||
+        parts.find(p => p.id.trim().toUpperCase() === upper || p.name.trim().toUpperCase() === upper) ||
+        parts.find(p => cleanPartKey(p.id) === cleaned || cleanPartKey(p.name) === cleaned)
+      );
+    };
+
     // Helper tìm BOM theo mã linh kiện chuẩn xác (khử hậu tố - CẮT LASER, - H, - CD, v.v.)
     const findBOMForPart = (pId: string) => {
       if (!pId) return undefined;
-      const cleanStr = (s: string) => {
-        if (!s) return '';
-        let str = s.normalize('NFC').trim().toUpperCase();
-        str = str.replace(/^LSR-OUT-/i, '');
-        str = str.replace(/\s*-\s*(CẮT LASER|LASER|H|CD|S|C|GLZ|OUT|IN)$/i, '');
-        str = str.replace(/-(CẮT LASER|LASER|H|CD|S|C|GLZ|OUT|IN)$/i, '');
-        return str.split(' - ')[0].trim();
-      };
-
-      const targetClean = cleanStr(pId);
-      const partObj = parts.find(p => p.id === pId || p.name === pId || cleanStr(p.id) === targetClean || cleanStr(p.name) === targetClean);
-      const cleanObjId = partObj ? cleanStr(partObj.id) : '';
-      const cleanObjName = partObj ? cleanStr(partObj.name) : '';
+      const targetClean = cleanPartKey(pId);
+      const partObj = findCatalogPart(pId);
+      const cleanObjId = partObj ? cleanPartKey(partObj.id) : '';
+      const cleanObjName = partObj ? cleanPartKey(partObj.name) : '';
 
       let match = bom.find(b => {
         if (!b || !b.childPartId) return false;
-        const bChildClean = cleanStr(b.childPartId);
+        const bChildClean = cleanPartKey(b.childPartId);
         if (bChildClean === targetClean) return true;
         if (cleanObjId && bChildClean === cleanObjId) return true;
         if (cleanObjName && bChildClean === cleanObjName) return true;
@@ -8555,7 +8568,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       if (!match && targetClean.length > 3) {
         match = bom.find(b => {
           if (!b || !b.childPartId) return false;
-          const bChildClean = cleanStr(b.childPartId);
+          const bChildClean = cleanPartKey(b.childPartId);
           return (bChildClean.length > 3 && (bChildClean.includes(targetClean) || targetClean.includes(bChildClean)));
         });
       }
@@ -8563,15 +8576,21 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       return match;
     };
 
+    // Loại bỏ mã lỗi / mã PO bị dính vào dữ liệu linh kiện (PO-..., REPAIR-...)
+    const isInvalidPoId = (pId: string) => {
+      const u = (pId || '').trim().toUpperCase();
+      return !u || u.startsWith('PO-') || u.startsWith('REPAIR-');
+    };
+
     // Helper kiểm tra mã phế liệu
     const isScrap = (pId: string) => {
-      const pObj = parts.find(p => p.id === pId || p.name === pId);
+      const pObj = findCatalogPart(pId);
       return isLaserScrapItem(pId, pObj?.name);
     };
 
     // Helper kiểm tra phôi tôn / NVL tôn tấm đầu vào (Level 3 hoặc phôi KG)
     const isRawSheetPart = (pId: string) => {
-      const pObj = parts.find(p => p.id === pId || p.name === pId);
+      const pObj = findCatalogPart(pId);
       if (!pObj) {
         const u = (pId || '').toUpperCase();
         const l = (pId || '').toLowerCase();
@@ -8584,8 +8603,28 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
              (pObj.name || '').toLowerCase().includes('tôn cuộn');
     };
 
-    // 1. TẬP HỢP TẤT CẢ CÁC LINH KIỆN THÀNH PHẨM CẮT LASER (KHO OUT) TRONG 35 NGÀY QUA:
-    // Exclude phế liệu và tôn tấm nguyên liệu đầu vào (tôn tấm là phôi cấp phát, không phải linh kiện cắt ra)
+    const bomV2ResultIds = new Set(bomV2.map(b => cleanPartKey(b.resultPartId)).filter(Boolean));
+    const modelBomIds = new Set(modelBom.map(b => cleanPartKey(b.modelId)).filter(Boolean));
+
+    // Chỉ giữ lại linh kiện Bậc 2 có gia công tại Cắt Laser (bỏ Bậc 1, Bậc 3, skipLaser và mã PO-...)
+    const isLaserLevel2Part = (pId: string): boolean => {
+      if (isInvalidPoId(pId) || isScrap(pId) || isRawSheetPart(pId)) return false;
+      const pObj = findCatalogPart(pId);
+      if (pObj) {
+        if (isInvalidPoId(pObj.id) || isInvalidPoId(pObj.name)) return false;
+        return pObj.level === 2 && !pObj.skipLaser;
+      }
+      // Nếu chưa có trong danh mục parts: loại Model / cụm Bậc 1, chỉ giữ nếu có BOM V1 cắt tôn
+      const cleanId = cleanPartKey(pId);
+      if (modelBomIds.has(cleanId) || bomV2ResultIds.has(cleanId)) return false;
+      return Boolean(findBOMForPart(pId));
+    };
+
+    const productionOrders = storageService
+      .getProductionOrders()
+      .filter(po => po.stageId === 'LASER' && isLaserLevel2Part(po.partId));
+
+    // 1. TẬP HỢP TẤT CẢ CÁC LINH KIỆN BẬC 2 CẮT LASER (KHO OUT) TRONG 35 NGÀY QUA:
     const partStatsMap = new Map<string, {
       producedTxsQty: number;
       exportedTxsQty: number;
@@ -8611,9 +8650,9 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
 
     // Quét giao dịch 35 ngày qua
     recent35DaysTxs.forEach(t => {
-      if (isScrap(t.partId) || isRawSheetPart(t.partId)) return;
+      if (!isLaserLevel2Part(t.partId)) return;
 
-      // Linh kiện hoàn thành cắt và nhập vào KHO_OUT Cắt Laser (chỉ đếm STAGE_IN tại OUT hoặc STAGE_OUT trực tiếp)
+      // Linh kiện hoàn thành cắt và nhập vào KHO_OUT Cắt Laser
       const isProducedAtLaser = t.stageId === 'LASER' && t.location === 'OUT' && t.type === 'STAGE_IN';
 
       if (isProducedAtLaser) {
@@ -8633,17 +8672,17 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       }
     });
 
-    // Quét tồn kho hiện tại tại kho OUT Cắt Laser (chỉ linh kiện thành phẩm)
+    // Quét tồn kho hiện tại tại kho OUT Cắt Laser (chỉ linh kiện Bậc 2 Cắt Laser)
     inventory.forEach(item => {
-      if (item.stageId === 'LASER' && item.location === 'OUT' && item.quantity > 0 && !isScrap(item.partId) && !isRawSheetPart(item.partId)) {
+      if (item.stageId === 'LASER' && item.location === 'OUT' && item.quantity > 0 && isLaserLevel2Part(item.partId)) {
         const stats = getOrInitStats(item.partId, item.originalPartId);
         stats.currentStockQty += item.quantity;
       }
     });
 
-    // Quét các Lệnh sản xuất Cắt Laser
+    // Quét các Lệnh sản xuất Cắt Laser (chỉ linh kiện Bậc 2 Cắt Laser)
     productionOrders.forEach(po => {
-      if (po.partId && !isScrap(po.partId) && !isRawSheetPart(po.partId)) {
+      if (po.partId && isLaserLevel2Part(po.partId)) {
         const poProduced = po.producedQuantity || 0;
         if (poProduced > 0) {
           const stats = getOrInitStats(po.partId);
@@ -8652,46 +8691,49 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       }
     });
 
-    // Bóc tách chi tiết từng linh kiện thành phẩm đã từng xuất hiện ở kho OUT Cắt Laser
-    const outDetails = Array.from(partStatsMap.entries()).map(([partId, stats]) => {
-      const partObj = parts.find(p => p.id === partId || p.name === partId);
-      const bomDef = findBOMForPart(partId);
-      const compWeightPerUnit = bomDef?.componentWeight || 0;
-      const scrapWeightPerUnit = bomDef?.scrapWeight || 0;
-      const parentSheetId = bomDef?.parentPartId || '';
-      const parentPart = parts.find(p => p.id === parentSheetId);
+    // Bóc tách chi tiết từng linh kiện Bậc 2 đã từng xuất hiện ở kho OUT Cắt Laser
+    const outDetails = Array.from(partStatsMap.entries())
+      .filter(([partId]) => isLaserLevel2Part(partId))
+      .map(([partId, stats]) => {
+        const partObj = findCatalogPart(partId);
+        const bomDef = findBOMForPart(partId);
+        const compWeightPerUnit = bomDef?.componentWeight || 0;
+        const scrapWeightPerUnit = bomDef?.scrapWeight || 0;
+        const parentSheetId = bomDef?.parentPartId || '';
+        const parentPart = parts.find(p => p.id === parentSheetId);
 
-      // Số lượng tích lũy đạt trong 35 ngày:
-      // Ưu tiên số lượng ghi nhận sản xuất thực tế (producedTxsQty). Nếu chưa có giao dịch sản xuất riêng, dùng tổng (đã xuất + còn tồn)
-      const effectiveQty = stats.producedTxsQty > 0
-        ? stats.producedTxsQty
-        : Math.max(stats.exportedTxsQty + stats.currentStockQty, stats.currentStockQty, stats.poProducedQty);
+        // Số lượng tích lũy đạt trong 35 ngày:
+        // Ưu tiên số lượng ghi nhận sản xuất thực tế (producedTxsQty). Nếu chưa có giao dịch sản xuất riêng, dùng tổng (đã xuất + còn tồn)
+        const effectiveQty = stats.producedTxsQty > 0
+          ? stats.producedTxsQty
+          : Math.max(stats.exportedTxsQty + stats.currentStockQty, stats.currentStockQty, stats.poProducedQty);
 
-      const itemGoodWeight = effectiveQty * compWeightPerUnit;
-      const itemBomScrapWeight = effectiveQty * scrapWeightPerUnit;
-      const itemTheoreticalTotal = itemGoodWeight + itemBomScrapWeight;
-      const itemBomYield = itemTheoreticalTotal > 0 ? (itemGoodWeight / itemTheoreticalTotal) * 100 : 0;
+        const itemGoodWeight = effectiveQty * compWeightPerUnit;
+        const itemBomScrapWeight = effectiveQty * scrapWeightPerUnit;
+        const itemTheoreticalTotal = itemGoodWeight + itemBomScrapWeight;
+        const itemBomYield = itemTheoreticalTotal > 0 ? (itemGoodWeight / itemTheoreticalTotal) * 100 : 0;
 
-      return {
-        partId,
-        partName: partObj?.name || partId,
-        originalPartId: stats.originalPartId,
-        quantity: effectiveQty, // Tổng SL đã từng xuất hiện / sản xuất trong 35 ngày
-        producedTxsQty: stats.producedTxsQty,
-        exportedTxsQty: stats.exportedTxsQty,
-        currentStockQty: stats.currentStockQty,
-        unit: partObj?.unit || 'Bộ',
-        parentSheetId,
-        parentSheetName: parentPart?.name || parentSheetId,
-        compWeightPerUnit,
-        scrapWeightPerUnit,
-        itemGoodWeight,
-        itemBomScrapWeight,
-        itemTheoreticalTotal,
-        itemBomYield,
-        hasBOM: !!bomDef,
-      };
-    }).filter(d => d.quantity > 0);
+        return {
+          partId: partObj?.id || partId,
+          partName: partObj?.name || partId,
+          originalPartId: stats.originalPartId,
+          quantity: effectiveQty, // Tổng SL đã từng xuất hiện / sản xuất trong 35 ngày
+          producedTxsQty: stats.producedTxsQty,
+          exportedTxsQty: stats.exportedTxsQty,
+          currentStockQty: stats.currentStockQty,
+          unit: partObj?.unit || 'Cái',
+          parentSheetId,
+          parentSheetName: parentPart?.name || parentSheetId,
+          compWeightPerUnit,
+          scrapWeightPerUnit,
+          itemGoodWeight,
+          itemBomScrapWeight,
+          itemTheoreticalTotal,
+          itemBomYield,
+          hasBOM: !!bomDef,
+        };
+      })
+      .filter(d => d.quantity > 0 && !isInvalidPoId(d.partId) && !isInvalidPoId(d.partName));
 
     // 2. TẬP HỢP HÀNG LỖI / PHẾ NG CẮT LASER (Đồng bộ chuẩn xác với KHO_NG Cắt Laser):
     // Ưu tiên trực tiếp dữ liệu từ KHO_NG (tồn kho DEFECT hiện tại tại LASER) để khớp 100% với giao diện KHO_NG (Ảnh 3)
@@ -8700,12 +8742,13 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
 
     if (currentLaserDefectItems.length > 0) {
       currentLaserDefectItems.forEach(item => {
+        if (isInvalidPoId(item.partId)) return;
         defectMap.set(item.partId, { quantity: item.quantity, originalPartId: item.originalPartId });
       });
     } else {
       // Nếu KHO_NG tạm thời trống, quét từ lịch sử báo lỗi trong 35 ngày qua
       recent35DaysTxs.forEach(t => {
-        if (t.stageId === 'LASER' && t.type === 'DEFECT') {
+        if (t.stageId === 'LASER' && t.type === 'DEFECT' && !isInvalidPoId(t.partId)) {
           const cur = defectMap.get(t.partId) || { quantity: 0, originalPartId: t.originalPartId };
           cur.quantity += (t.quantity || 0);
           defectMap.set(t.partId, cur);
@@ -8713,37 +8756,41 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       });
     }
 
-    const defectDetails = Array.from(defectMap.entries()).map(([partId, info]) => {
-      const partObj = parts.find(p => p.id === partId || p.name === partId);
-      const isRawSheet = (partObj?.level === 3) || 
-                         (partId.startsWith('NVL-TT')) || 
-                         (partObj?.unit?.toUpperCase() === 'KG') ||
-                         (partObj?.name?.toLowerCase().includes('tôn tấm'));
-      
-      let itemWeight = 0;
-      let bomDef: BOMDefinition | undefined = undefined;
-
-      if (isRawSheet) {
-        itemWeight = info.quantity;
-      } else {
-        bomDef = findBOMForPart(partId);
-        if (bomDef) {
-          itemWeight = info.quantity * (bomDef.componentWeight + bomDef.scrapWeight);
-        } else {
-          itemWeight = info.quantity;
+    const defectDetails = Array.from(defectMap.entries())
+      .filter(([partId]) => !isInvalidPoId(partId))
+      .map(([partId, info]) => {
+        const partObj = findCatalogPart(partId);
+        const isRawSheet = isRawSheetPart(partId);
+        // Nếu là linh kiện (không phải tôn tấm phôi), chỉ giữ linh kiện Bậc 2 có ở Cắt Laser
+        if (!isRawSheet && partObj && (partObj.level !== 2 || partObj.skipLaser)) {
+          return null;
         }
-      }
 
-      return {
-        partId,
-        partName: partObj?.name || partId,
-        quantity: info.quantity,
-        unit: partObj?.unit || (isRawSheet ? 'KG' : 'Bộ'),
-        isRawSheet,
-        weightKg: itemWeight,
-        originalPartId: info.originalPartId,
-      };
-    }).filter(d => d.quantity > 0);
+        let itemWeight = 0;
+        let bomDef: BOMDefinition | undefined = undefined;
+
+        if (isRawSheet) {
+          itemWeight = info.quantity;
+        } else {
+          bomDef = findBOMForPart(partId);
+          if (bomDef) {
+            itemWeight = info.quantity * (bomDef.componentWeight + bomDef.scrapWeight);
+          } else {
+            itemWeight = info.quantity;
+          }
+        }
+
+        return {
+          partId: partObj?.id || partId,
+          partName: partObj?.name || partId,
+          quantity: info.quantity,
+          unit: partObj?.unit || (isRawSheet ? 'KG' : 'Cái'),
+          isRawSheet,
+          weightKg: itemWeight,
+          originalPartId: info.originalPartId,
+        };
+      })
+      .filter((d): d is NonNullable<typeof d> => Boolean(d && d.quantity > 0 && !isInvalidPoId(d.partId) && !isInvalidPoId(d.partName)));
 
     // Tổng phế liệu tồn kho tại Cắt Laser (PL-TON-SX) từ Khu vực thu hồi phế liệu tôn
     const scrapInStock = laserScrapItems.reduce((sum, item) => sum + item.quantity, 0);
@@ -8785,9 +8832,9 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
               itemBomYield,
             };
           });
-        } else if (targetPO.partId) {
+        } else if (targetPO.partId && isLaserLevel2Part(targetPO.partId)) {
           const partId = targetPO.partId;
-          const partObj = parts.find(p => p.id === partId || p.name === partId);
+          const partObj = findCatalogPart(partId);
           const bomDef = findBOMForPart(partId);
           const compWeightPerUnit = bomDef?.componentWeight || 0;
           const scrapWeightPerUnit = bomDef?.scrapWeight || 0;
@@ -8799,14 +8846,14 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
           const itemBomYield = itemTheoreticalTotal > 0 ? (itemGoodWeight / itemTheoreticalTotal) * 100 : 0;
 
           filteredOutDetails = [{
-            partId,
+            partId: partObj?.id || partId,
             partName: partObj?.name || partId,
             originalPartId: undefined,
             quantity: poQty,
             producedTxsQty: poTxQty,
             exportedTxsQty: 0,
             currentStockQty: 0,
-            unit: partObj?.unit || 'Bộ',
+            unit: partObj?.unit || 'Cái',
             parentSheetId,
             parentSheetName: parentPart?.name || parentSheetId,
             compWeightPerUnit,
@@ -8895,29 +8942,124 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     const wb = XLSX.utils.book_new();
     const title = `BÁO CÁO HIỆU SUẤT CẮT TÔN & TỶ LỆ PHẾ LIỆU (YIELD & SCRAP) - 35 NGÀY`;
     const dateStrFormatted = format(new Date(), 'dd/MM/yyyy HH:mm');
-    
-    const summaryRows = [
-      [title],
-      [`Thời gian xuất: ${dateStrFormatted}`],
-      [`Khoảng thời gian thống kê: ${laserYieldReport.dateRangeStr}`],
-      [`Cơ chế tính toán: Dựa vào toàn bộ lịch sử linh kiện đã từng xuất hiện / xuất nhập tại kho OUT Cắt Laser trong 35 ngày qua`],
-      [`Phạm vi lọc: ${laserYieldPoFilter === 'ALL' ? 'Tất cả (Tổng công đoạn Cắt Laser)' : `Lệnh sản xuất ${laserYieldPoFilter}`}`],
-      [''],
-      ['CHỈ SỐ KPI CHÍNH', 'GIÁ TRỊ', 'ĐƠN VỊ', 'CÔNG THỨC / Ý NGHĨA'],
-      ['1. Tổng khối lượng linh kiện tốt (W_good)', laserYieldReport.W_good.toFixed(4), 'KG', 'Tổng KL sản phẩm đạt theo định mức linh kiện (Kg) trong 35 ngày'],
-      ['2. Tổng khối lượng phế định mức (W_bom_scrap)', laserYieldReport.W_bom_scrap.toFixed(4), 'KG', 'Tổng KL phế liệu tính theo định mức BOM từ chi tiết linh kiện sản xuất'],
-      ['   (Phế liệu hiện tồn kho PL-TON-SX)', laserYieldReport.scrapInStock.toFixed(4), 'KG', 'Khối lượng phế liệu thực tế ghi nhận tại Khu vực thu hồi phế liệu tôn (SX)'],
-      ['3. Khối lượng phế NG / lỗi thực tế (W_ng)', laserYieldReport.W_ng.toFixed(4), 'KG', 'Tổng KL lỗi ghi nhận từ KHO_NG và Báo lỗi nhanh trong 35 ngày'],
-      ['4. Tổng tôn cấp phát đầu vào (W_total_input)', laserYieldReport.W_total_input.toFixed(4), 'KG', 'W_good + W_bom_scrap + W_ng'],
-      ['5. Tỷ lệ cắt tôn chuẩn (BOM Yield %)', `${laserYieldReport.bomYield.toFixed(2)}%`, '%', '[W_good / (W_good + W_bom_scrap)] * 100% (Thu hồi lý thuyết định mức)'],
-      ['6. Tỷ lệ cắt tôn thực tế (Actual Yield %)', `${laserYieldReport.actualYield.toFixed(2)}%`, '%', '[W_good / W_total_input] * 100% (Thu hồi thực tế sau lỗi)'],
-      ['7. Tỷ lệ hao hụt lỗi (NG Rate %)', `${laserYieldReport.ngRate.toFixed(2)}%`, '%', '[W_ng / W_total_input] * 100% (Tỷ lệ hàng lỗi phế phẩm)'],
-      ['8. Tỷ lệ phế liệu định mức (% BOM Scrap)', `${laserYieldReport.bomScrapRate.toFixed(2)}%`, '%', '[W_bom_scrap / W_total_input] * 100%'],
-      ['9. Thống kê BOM linh kiện', `${laserYieldReport.missingBomCount} / ${laserYieldReport.totalPartsCount}`, 'Mã chưa có BOM', 'Số mã linh kiện chưa cài đặt định mức BOM Tôn'],
-      [''],
-      ['CHI TIẾT LINH KIỆN ĐÃ SẢN XUẤT TẠI KHO OUT CẮT LASER (35 NGÀY QUA)'],
-      ['Mã linh kiện', 'Tên linh kiện', 'Mã tôn tấm (BOM)', 'SL Tích lũy (35 ngày)', 'Đã xuất kho', 'Tồn OUT hiện tại', 'Đơn vị', 'KL Linh kiện (kg/cái)', 'KL Phế (kg/cái)', 'W_good (kg)', 'W_bom_scrap (kg)', 'Tỷ lệ thu hồi BOM (%)'],
-      ...laserYieldReport.outDetails.map(d => [
+    const filterLabel = laserYieldPoFilter === 'ALL' ? 'Tất cả (Tổng công đoạn Cắt Laser - Linh kiện Bậc 2)' : `Lệnh sản xuất ${laserYieldPoFilter}`;
+
+    const rows: any[][] = [];
+    const merges: XLSX.Range[] = [];
+    const rowHeights: { hpt: number }[] = [];
+
+    const borderThin = {
+      top: { style: 'thin', color: { rgb: '94A3B8' } },
+      bottom: { style: 'thin', color: { rgb: '94A3B8' } },
+      left: { style: 'thin', color: { rgb: '94A3B8' } },
+      right: { style: 'thin', color: { rgb: '94A3B8' } }
+    };
+    const borderHeader = {
+      top: { style: 'thin', color: { rgb: '1E293B' } },
+      bottom: { style: 'medium', color: { rgb: '1E293B' } },
+      left: { style: 'thin', color: { rgb: '1E293B' } },
+      right: { style: 'thin', color: { rgb: '1E293B' } }
+    };
+    const borderTotal = {
+      top: { style: 'medium', color: { rgb: '1E3A8A' } },
+      bottom: { style: 'double', color: { rgb: '1E3A8A' } },
+      left: { style: 'thin', color: { rgb: '64748B' } },
+      right: { style: 'thin', color: { rgb: '64748B' } }
+    };
+
+    const pad12 = (arr: any[]) => {
+      const out = [...arr];
+      while (out.length < 12) out.push('');
+      return out.slice(0, 12);
+    };
+
+    // Row 0: Title Banner (A1:L1)
+    rows.push(pad12([title]));
+    merges.push({ s: { r: 0, c: 0 }, e: { r: 0, c: 11 } });
+    rowHeights.push({ hpt: 34 });
+
+    // Rows 1-4: Metadata Rows
+    const metaRows: [string, string][] = [
+      ['Thời gian xuất báo cáo', dateStrFormatted],
+      ['Khoảng thời gian thống kê', laserYieldReport.dateRangeStr],
+      ['Cơ chế tính toán', 'Thống kê linh kiện Bậc 2 gia công Cắt Laser tại kho OUT trong 35 ngày qua (đã loại bỏ bậc 1 và mã PO)'],
+      ['Phạm vi lọc', filterLabel]
+    ];
+    metaRows.forEach(([lbl, val], idx) => {
+      const rIdx = rows.length;
+      rows.push(pad12([lbl, '', val]));
+      merges.push({ s: { r: rIdx, c: 0 }, e: { r: rIdx, c: 1 } });
+      merges.push({ s: { r: rIdx, c: 2 }, e: { r: rIdx, c: 11 } });
+      rowHeights.push({ hpt: idx === 2 ? 24 : 20 });
+    });
+
+    // Row 5: Blank spacer
+    rows.push(pad12([]));
+    rowHeights.push({ hpt: 12 });
+
+    // Row 6: KPI Table Header (A:D | E:F | G | H:L)
+    const kpiHeaderRow = rows.length;
+    rows.push(['CHỈ SỐ KPI CHÍNH', '', '', '', 'GIÁ TRỊ', '', 'ĐƠN VỊ', 'CÔNG THỨC / Ý NGHĨA', '', '', '', '']);
+    merges.push({ s: { r: kpiHeaderRow, c: 0 }, e: { r: kpiHeaderRow, c: 3 } });
+    merges.push({ s: { r: kpiHeaderRow, c: 4 }, e: { r: kpiHeaderRow, c: 5 } });
+    merges.push({ s: { r: kpiHeaderRow, c: 7 }, e: { r: kpiHeaderRow, c: 11 } });
+    rowHeights.push({ hpt: 26 });
+
+    const kpiItems: { label: string; value: number | string; unit: string; desc: string; kind: 'good' | 'scrap' | 'ng' | 'total' | 'yield' | 'info'; numFmt?: string }[] = [
+      { label: '1. Tổng khối lượng linh kiện tốt (W_good)', value: Number(laserYieldReport.W_good.toFixed(4)), unit: 'KG', desc: 'Tổng KL sản phẩm Bậc 2 đạt theo định mức linh kiện (Kg) trong 35 ngày', kind: 'good', numFmt: '#,##0.0000' },
+      { label: '2. Tổng khối lượng phế định mức (W_bom_scrap)', value: Number(laserYieldReport.W_bom_scrap.toFixed(4)), unit: 'KG', desc: 'Tổng KL phế liệu tính theo định mức BOM từ chi tiết linh kiện sản xuất', kind: 'scrap', numFmt: '#,##0.0000' },
+      { label: '   (Phế liệu hiện tồn kho PL-TON-SX)', value: Number(laserYieldReport.scrapInStock.toFixed(4)), unit: 'KG', desc: 'Khối lượng phế liệu thực tế ghi nhận tại Khu vực thu hồi phế liệu tôn (SX)', kind: 'scrap', numFmt: '#,##0.0000' },
+      { label: '3. Khối lượng phế NG / lỗi thực tế (W_ng)', value: Number(laserYieldReport.W_ng.toFixed(4)), unit: 'KG', desc: 'Tổng KL lỗi ghi nhận từ KHO_NG và Báo lỗi nhanh trong 35 ngày', kind: 'ng', numFmt: '#,##0.0000' },
+      { label: '4. Tổng tôn cấp phát đầu vào (W_total_input)', value: Number(laserYieldReport.W_total_input.toFixed(4)), unit: 'KG', desc: 'W_good + W_bom_scrap + W_ng', kind: 'total', numFmt: '#,##0.0000' },
+      { label: '5. Tỷ lệ cắt tôn chuẩn (BOM Yield %)', value: Number((laserYieldReport.bomYield / 100).toFixed(4)), unit: '%', desc: '[W_good / (W_good + W_bom_scrap)] * 100% (Thu hồi lý thuyết định mức)', kind: 'yield', numFmt: '0.00%' },
+      { label: '6. Tỷ lệ cắt tôn thực tế (Actual Yield %)', value: Number((laserYieldReport.actualYield / 100).toFixed(4)), unit: '%', desc: '[W_good / W_total_input] * 100% (Thu hồi thực tế sau lỗi)', kind: 'yield', numFmt: '0.00%' },
+      { label: '7. Tỷ lệ hao hụt lỗi (NG Rate %)', value: Number((laserYieldReport.ngRate / 100).toFixed(4)), unit: '%', desc: '[W_ng / W_total_input] * 100% (Tỷ lệ hàng lỗi phế phẩm)', kind: 'ng', numFmt: '0.00%' },
+      { label: '8. Tỷ lệ phế liệu định mức (% BOM Scrap)', value: Number((laserYieldReport.bomScrapRate / 100).toFixed(4)), unit: '%', desc: '[W_bom_scrap / W_total_input] * 100%', kind: 'scrap', numFmt: '0.00%' },
+      { label: '9. Thống kê BOM linh kiện Bậc 2', value: `${laserYieldReport.missingBomCount} / ${laserYieldReport.totalPartsCount}`, unit: 'Mã chưa có BOM', desc: 'Số mã linh kiện Bậc 2 chưa cài đặt định mức BOM Tôn', kind: 'info' }
+    ];
+
+    const kpiStartRow = rows.length;
+    kpiItems.forEach(item => {
+      const rIdx = rows.length;
+      rows.push([item.label, '', '', '', item.value, '', item.unit, item.desc, '', '', '', '']);
+      merges.push({ s: { r: rIdx, c: 0 }, e: { r: rIdx, c: 3 } });
+      merges.push({ s: { r: rIdx, c: 4 }, e: { r: rIdx, c: 5 } });
+      merges.push({ s: { r: rIdx, c: 7 }, e: { r: rIdx, c: 11 } });
+      rowHeights.push({ hpt: 22 });
+    });
+    const kpiEndRow = rows.length - 1;
+
+    // Spacer
+    rows.push(pad12([]));
+    rowHeights.push({ hpt: 14 });
+
+    // Section 1 Banner: Chi tiết linh kiện Bậc 2
+    const outBannerRow = rows.length;
+    rows.push(pad12([`CHI TIẾT LINH KIỆN BẬC 2 ĐÃ SẢN XUẤT TẠI KHO OUT CẮT LASER (35 NGÀY QUA - ${laserYieldReport.outDetails.length} MÃ)`]));
+    merges.push({ s: { r: outBannerRow, c: 0 }, e: { r: outBannerRow, c: 11 } });
+    rowHeights.push({ hpt: 26 });
+
+    // Section 1 Table Header
+    const outHeaderRow = rows.length;
+    rows.push([
+      'Mã linh kiện',
+      'Tên linh kiện',
+      'Mã tôn tấm (BOM)',
+      'SL Tích lũy (35 ngày)',
+      'Đã xuất kho',
+      'Tồn OUT hiện tại',
+      'Đơn vị',
+      'KL Linh kiện (kg/cái)',
+      'KL Phế (kg/cái)',
+      'W_good (kg)',
+      'W_bom_scrap (kg)',
+      'Tỷ lệ thu hồi BOM (%)'
+    ]);
+    rowHeights.push({ hpt: 30 });
+
+    const outDataStartRow = rows.length;
+    laserYieldReport.outDetails.forEach(d => {
+      rows.push([
         d.partId,
         d.partName,
         d.hasBOM ? (d.parentSheetId || 'Có BOM') : '⚠️ Chưa cài BOM',
@@ -8925,25 +9067,314 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
         d.exportedTxsQty || 0,
         d.currentStockQty || 0,
         d.unit,
-        d.compWeightPerUnit.toFixed(4),
-        d.scrapWeightPerUnit.toFixed(4),
-        d.itemGoodWeight.toFixed(4),
-        d.itemBomScrapWeight.toFixed(4),
-        `${d.itemBomYield.toFixed(2)}%`
-      ]),
-      [''],
-      ['CHI TIẾT HÀNG LỖI KHO_NG CẮT LASER (35 NGÀY QUA)'],
-      ['Mã linh kiện lỗi', 'Tên linh kiện / Tôn tấm', 'Số lượng lỗi', 'Đơn vị', 'Khối lượng lỗi W_ng (KG)'],
-      ...laserYieldReport.defectDetails.map(d => [
-        d.partId,
-        d.partName,
-        d.quantity,
-        d.unit,
-        d.weightKg.toFixed(4)
-      ])
+        Number(d.compWeightPerUnit.toFixed(4)),
+        Number(d.scrapWeightPerUnit.toFixed(4)),
+        Number(d.itemGoodWeight.toFixed(4)),
+        Number(d.itemBomScrapWeight.toFixed(4)),
+        d.hasBOM ? Number((d.itemBomYield / 100).toFixed(4)) : 0
+      ]);
+      rowHeights.push({ hpt: 22 });
+    });
+    const outDataEndRow = rows.length - 1;
+
+    // Section 1 Total Row
+    const outTotalRow = rows.length;
+    const sumOutExported = laserYieldReport.outDetails.reduce((s, d) => s + (d.exportedTxsQty || 0), 0);
+    const sumOutStock = laserYieldReport.outDetails.reduce((s, d) => s + (d.currentStockQty || 0), 0);
+    rows.push([
+      `TỔNG CỘNG (${laserYieldReport.outDetails.length} linh kiện Bậc 2)`,
+      '',
+      '',
+      laserYieldReport.totalOutQty,
+      sumOutExported,
+      sumOutStock,
+      'Cái',
+      '',
+      '',
+      Number(laserYieldReport.W_good.toFixed(4)),
+      Number(laserYieldReport.W_bom_scrap.toFixed(4)),
+      Number((laserYieldReport.bomYield / 100).toFixed(4))
+    ]);
+    merges.push({ s: { r: outTotalRow, c: 0 }, e: { r: outTotalRow, c: 2 } });
+    rowHeights.push({ hpt: 25 });
+
+    // Spacer
+    rows.push(pad12([]));
+    rowHeights.push({ hpt: 14 });
+
+    // Section 2 Banner: Chi tiết hàng lỗi KHO_NG
+    const ngBannerRow = rows.length;
+    rows.push(pad12([`CHI TIẾT HÀNG LỖI / PHẾ NG TẠI KHO_NG CẮT LASER (35 NGÀY QUA - ${laserYieldReport.defectDetails.length} MỤC)`]));
+    merges.push({ s: { r: ngBannerRow, c: 0 }, e: { r: ngBannerRow, c: 11 } });
+    rowHeights.push({ hpt: 26 });
+
+    // Section 2 Header (A | B:D | E:F | G | H | I:J | K:L)
+    const ngHeaderRow = rows.length;
+    rows.push([
+      'Mã linh kiện lỗi',
+      'Tên linh kiện / Tôn tấm', '', '',
+      'Phân loại', '',
+      'Số lượng lỗi',
+      'Đơn vị',
+      'Khối lượng lỗi W_ng (KG)', '',
+      'Tỷ trọng lỗi (% W_ng)', ''
+    ]);
+    merges.push({ s: { r: ngHeaderRow, c: 1 }, e: { r: ngHeaderRow, c: 3 } });
+    merges.push({ s: { r: ngHeaderRow, c: 4 }, e: { r: ngHeaderRow, c: 5 } });
+    merges.push({ s: { r: ngHeaderRow, c: 8 }, e: { r: ngHeaderRow, c: 9 } });
+    merges.push({ s: { r: ngHeaderRow, c: 10 }, e: { r: ngHeaderRow, c: 11 } });
+    rowHeights.push({ hpt: 28 });
+
+    const ngDataStartRow = rows.length;
+    if (laserYieldReport.defectDetails.length === 0) {
+      const rIdx = rows.length;
+      rows.push(pad12(['Không có hàng lỗi / phế NG phát sinh trong 35 ngày qua.']));
+      merges.push({ s: { r: rIdx, c: 0 }, e: { r: rIdx, c: 11 } });
+      rowHeights.push({ hpt: 24 });
+    } else {
+      laserYieldReport.defectDetails.forEach(d => {
+        const rIdx = rows.length;
+        const share = laserYieldReport.W_ng > 0 ? d.weightKg / laserYieldReport.W_ng : 0;
+        rows.push([
+          d.partId,
+          d.partName, '', '',
+          d.isRawSheet ? 'Tôn tấm phôi' : 'Linh kiện Bậc 2', '',
+          d.quantity,
+          d.unit,
+          Number(d.weightKg.toFixed(4)), '',
+          Number(share.toFixed(4)), ''
+        ]);
+        merges.push({ s: { r: rIdx, c: 1 }, e: { r: rIdx, c: 3 } });
+        merges.push({ s: { r: rIdx, c: 4 }, e: { r: rIdx, c: 5 } });
+        merges.push({ s: { r: rIdx, c: 8 }, e: { r: rIdx, c: 9 } });
+        merges.push({ s: { r: rIdx, c: 10 }, e: { r: rIdx, c: 11 } });
+        rowHeights.push({ hpt: 22 });
+      });
+    }
+    const ngDataEndRow = rows.length - 1;
+
+    // Section 2 Total Row
+    const ngTotalRow = rows.length;
+    rows.push([
+      `TỔNG HÀNG LỖI (${laserYieldReport.defectDetails.length} mục)`,
+      '', '', '', '', '',
+      laserYieldReport.totalDefectQty,
+      '',
+      Number(laserYieldReport.W_ng.toFixed(4)), '',
+      laserYieldReport.W_ng > 0 ? 1 : 0, ''
+    ]);
+    merges.push({ s: { r: ngTotalRow, c: 0 }, e: { r: ngTotalRow, c: 5 } });
+    merges.push({ s: { r: ngTotalRow, c: 8 }, e: { r: ngTotalRow, c: 9 } });
+    merges.push({ s: { r: ngTotalRow, c: 10 }, e: { r: ngTotalRow, c: 11 } });
+    rowHeights.push({ hpt: 25 });
+
+    const ws = XLSX.utils.aoa_to_sheet(rows);
+    ws['!merges'] = merges;
+    ws['!rows'] = rowHeights;
+    ws['!cols'] = [
+      { wch: 26 }, // A: Mã linh kiện
+      { wch: 42 }, // B: Tên linh kiện
+      { wch: 24 }, // C: Mã tôn tấm (BOM)
+      { wch: 20 }, // D: SL Tích lũy
+      { wch: 15 }, // E: Đã xuất kho
+      { wch: 16 }, // F: Tồn OUT hiện tại
+      { wch: 12 }, // G: Đơn vị
+      { wch: 20 }, // H: KL Linh kiện
+      { wch: 17 }, // I: KL Phế
+      { wch: 17 }, // J: W_good
+      { wch: 19 }, // K: W_bom_scrap
+      { wch: 22 }  // L: Tỷ lệ thu hồi BOM (%)
     ];
 
-    const ws = XLSX.utils.aoa_to_sheet(summaryRows);
+    const range = XLSX.utils.decode_range(ws['!ref'] || 'A1:L1');
+    for (let R = 0; R <= range.e.r; ++R) {
+      for (let C = 0; C <= 11; ++C) {
+        const addr = XLSX.utils.encode_cell({ r: R, c: C });
+        if (!ws[addr]) ws[addr] = { t: 's', v: '' };
+
+        if (R === 0) {
+          ws[addr].s = {
+            font: { name: 'Calibri', bold: true, sz: 14, color: { rgb: 'FFFFFF' } },
+            fill: { fgColor: { rgb: '1E3A8A' } },
+            alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+            border: borderHeader
+          };
+        } else if (R >= 1 && R <= 4) {
+          const isLbl = C <= 1;
+          ws[addr].s = {
+            font: { name: 'Calibri', bold: isLbl, sz: 10, color: { rgb: isLbl ? '1E3A8A' : '0F172A' } },
+            fill: { fgColor: { rgb: isLbl ? 'EFF6FF' : 'F8FAFC' } },
+            alignment: { horizontal: 'left', vertical: 'center', wrapText: true },
+            border: borderThin
+          };
+        } else if (R === kpiHeaderRow) {
+          ws[addr].s = {
+            font: { name: 'Calibri', bold: true, sz: 11, color: { rgb: 'FFFFFF' } },
+            fill: { fgColor: { rgb: '1D4ED8' } },
+            alignment: { horizontal: C === 0 || C >= 7 ? 'left' : 'center', vertical: 'center', wrapText: true },
+            border: borderHeader
+          };
+        } else if (R >= kpiStartRow && R <= kpiEndRow) {
+          const item = kpiItems[R - kpiStartRow];
+          let bg = 'FFFFFF';
+          let fg = '0F172A';
+          if (item.kind === 'good') { bg = 'ECFDF5'; fg = '065F46'; }
+          else if (item.kind === 'scrap') { bg = 'FFFBEB'; fg = '92400E'; }
+          else if (item.kind === 'ng') { bg = 'FFF1F2'; fg = '9F1239'; }
+          else if (item.kind === 'total') { bg = 'EFF6FF'; fg = '1E3A8A'; }
+          else if (item.kind === 'yield') { bg = 'DCFCE7'; fg = '166534'; }
+          else { bg = 'F8FAFC'; fg = '334155'; }
+
+          const isValCol = C >= 4 && C <= 5;
+          const isUnitCol = C === 6;
+          if (isValCol && item.numFmt && typeof ws[addr].v === 'number') {
+            ws[addr].z = item.numFmt;
+          }
+          ws[addr].s = {
+            font: { name: 'Calibri', bold: isValCol || item.kind === 'yield' || item.kind === 'total', sz: 10, color: { rgb: fg } },
+            fill: { fgColor: { rgb: bg } },
+            alignment: {
+              horizontal: isValCol ? (item.numFmt === '0.00%' ? 'center' : 'right') : isUnitCol ? 'center' : 'left',
+              vertical: 'center',
+              wrapText: true
+            },
+            border: borderThin
+          };
+        } else if (R === outBannerRow) {
+          ws[addr].s = {
+            font: { name: 'Calibri', bold: true, sz: 11, color: { rgb: 'FFFFFF' } },
+            fill: { fgColor: { rgb: '065F46' } },
+            alignment: { horizontal: 'left', vertical: 'center', wrapText: true },
+            border: borderHeader
+          };
+        } else if (R === outHeaderRow) {
+          ws[addr].s = {
+            font: { name: 'Calibri', bold: true, sz: 10, color: { rgb: 'FFFFFF' } },
+            fill: { fgColor: { rgb: '0F766E' } },
+            alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+            border: borderHeader
+          };
+        } else if (R >= outDataStartRow && R <= outDataEndRow) {
+          const isEven = (R - outDataStartRow) % 2 === 1;
+          const baseBg = isEven ? 'F8FAFC' : 'FFFFFF';
+          const isMissingBom = C === 2 && String(ws[addr].v || '').includes('Chưa cài BOM');
+          let cellBg = baseBg;
+          let cellFg = '0F172A';
+          let isBold = C === 0 || C === 3;
+
+          if (isMissingBom) {
+            cellBg = 'FEF3C7';
+            cellFg = 'B45309';
+            isBold = true;
+          } else if (C === 9) {
+            cellBg = 'ECFDF5';
+            cellFg = '065F46';
+            isBold = true;
+          } else if (C === 10) {
+            cellBg = 'FFFBEB';
+            cellFg = '92400E';
+            isBold = true;
+          } else if (C === 11) {
+            cellFg = '1D4ED8';
+            isBold = true;
+          }
+
+          if (typeof ws[addr].v === 'number') {
+            if (C >= 3 && C <= 5) ws[addr].z = '#,##0';
+            else if (C >= 7 && C <= 10) ws[addr].z = '#,##0.0000';
+            else if (C === 11) ws[addr].z = '0.00%';
+          }
+
+          ws[addr].s = {
+            font: { name: 'Calibri', bold: isBold, sz: 10, color: { rgb: cellFg } },
+            fill: { fgColor: { rgb: cellBg } },
+            alignment: {
+              horizontal: (C <= 2) ? 'left' : (C === 6 || C === 11) ? 'center' : 'right',
+              vertical: 'center',
+              wrapText: true
+            },
+            border: borderThin
+          };
+        } else if (R === outTotalRow) {
+          if (typeof ws[addr].v === 'number') {
+            if (C >= 3 && C <= 5) ws[addr].z = '#,##0';
+            else if (C === 9 || C === 10) ws[addr].z = '#,##0.0000';
+            else if (C === 11) ws[addr].z = '0.00%';
+          }
+          ws[addr].s = {
+            font: { name: 'Calibri', bold: true, sz: 10, color: { rgb: '1E3A8A' } },
+            fill: { fgColor: { rgb: 'DBEAFE' } },
+            alignment: {
+              horizontal: C <= 2 ? 'left' : (C === 6 || C === 11) ? 'center' : 'right',
+              vertical: 'center',
+              wrapText: true
+            },
+            border: borderTotal
+          };
+        } else if (R === ngBannerRow) {
+          ws[addr].s = {
+            font: { name: 'Calibri', bold: true, sz: 11, color: { rgb: 'FFFFFF' } },
+            fill: { fgColor: { rgb: '9F1239' } },
+            alignment: { horizontal: 'left', vertical: 'center', wrapText: true },
+            border: borderHeader
+          };
+        } else if (R === ngHeaderRow) {
+          ws[addr].s = {
+            font: { name: 'Calibri', bold: true, sz: 10, color: { rgb: 'FFFFFF' } },
+            fill: { fgColor: { rgb: 'BE123C' } },
+            alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+            border: borderHeader
+          };
+        } else if (R >= ngDataStartRow && R <= ngDataEndRow) {
+          if (laserYieldReport.defectDetails.length === 0) {
+            ws[addr].s = {
+              font: { name: 'Calibri', italic: true, sz: 10, color: { rgb: '64748B' } },
+              fill: { fgColor: { rgb: 'FFF1F2' } },
+              alignment: { horizontal: 'center', vertical: 'center' },
+              border: borderThin
+            };
+          } else {
+            const isEven = (R - ngDataStartRow) % 2 === 1;
+            const isWeight = C === 8 || C === 9;
+            const isPct = C === 10 || C === 11;
+            if (typeof ws[addr].v === 'number') {
+              if (C === 6) ws[addr].z = '#,##0.####';
+              else if (isWeight) ws[addr].z = '#,##0.0000';
+              else if (isPct) ws[addr].z = '0.00%';
+            }
+            ws[addr].s = {
+              font: { name: 'Calibri', bold: C === 0 || isWeight || isPct, sz: 10, color: { rgb: isWeight ? '9F1239' : '0F172A' } },
+              fill: { fgColor: { rgb: isWeight ? 'FFF1F2' : (isEven ? 'F8FAFC' : 'FFFFFF') } },
+              alignment: {
+                horizontal: C <= 3 ? 'left' : (C === 4 || C === 5 || C === 7 || isPct) ? 'center' : 'right',
+                vertical: 'center',
+                wrapText: true
+              },
+              border: borderThin
+            };
+          }
+        } else if (R === ngTotalRow) {
+          const isWeight = C === 8 || C === 9;
+          const isPct = C === 10 || C === 11;
+          if (typeof ws[addr].v === 'number') {
+            if (C === 6) ws[addr].z = '#,##0.####';
+            else if (isWeight) ws[addr].z = '#,##0.0000';
+            else if (isPct) ws[addr].z = '0.00%';
+          }
+          ws[addr].s = {
+            font: { name: 'Calibri', bold: true, sz: 10, color: { rgb: '881337' } },
+            fill: { fgColor: { rgb: 'FFE4E6' } },
+            alignment: {
+              horizontal: C <= 5 ? 'left' : (C === 7 || isPct) ? 'center' : 'right',
+              vertical: 'center',
+              wrapText: true
+            },
+            border: borderTotal
+          };
+        }
+      }
+    }
+
     XLSX.utils.book_append_sheet(wb, ws, "HieuSuat_CatTon_35Ngay");
     XLSX.writeFile(wb, `BaoCao_Yield_CatTon_35Ngay_${format(new Date(), 'yyyyMMdd_HHmm')}.xlsx`);
   };
@@ -9282,7 +9713,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                             </span>
                           </div>
                           <p className="text-xs sm:text-sm text-gray-700 font-bold mt-1.5 leading-relaxed">
-                            Thống kê dựa trên toàn bộ linh kiện đã từng xuất hiện / xuất nhập tại kho OUT Cắt Laser trong 35 ngày qua (W_good đạt tích lũy, W_bom_scrap phế định mức đồng bộ Kho phế, W_ng lỗi KHO_NG)
+                            Thống kê dựa trên các linh kiện Bậc 2 gia công Cắt Laser tại kho OUT trong 35 ngày qua (đã loại bỏ linh kiện Bậc 1 &amp; mã PO; W_good đạt tích lũy, W_bom_scrap phế định mức đồng bộ Kho phế, W_ng lỗi KHO_NG)
                           </p>
                         </div>
                       </div>
@@ -9503,7 +9934,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                           <div className="flex items-center justify-between mb-2.5 flex-wrap gap-2">
                             <h4 className="text-xs sm:text-sm font-black uppercase tracking-wider text-gray-900 flex items-center gap-1.5">
                               <CheckCircle2 size={16} className="text-emerald-700" />
-                              <span>Chi tiết Linh kiện đã xuất hiện tại kho OUT Cắt Laser ({laserYieldReport.outDetails.length} linh kiện - Lịch sử 35 ngày)</span>
+                              <span>Chi tiết Linh kiện Bậc 2 đã sản xuất tại kho OUT Cắt Laser ({laserYieldReport.outDetails.length} linh kiện - Lịch sử 35 ngày)</span>
                             </h4>
                             <span className="text-xs sm:text-sm text-gray-700 font-bold">
                               Tổng SL đạt tích lũy: <b className="font-black text-gray-950">{laserYieldReport.totalOutQty}</b> cái | Tổng W_good: <b className="text-emerald-800 font-black">{laserYieldReport.W_good.toFixed(2)} kg</b>
