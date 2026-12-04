@@ -8807,9 +8807,16 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       }
 
       // Linh kiện từ KHO_OUT Cắt Laser được chuyển/xuất sang công đoạn tiếp theo (Bending/Welding...)
+      // Chỉ tính 1 đầu giao dịch xuất tại KHO_OUT Laser (STAGE_OUT) để tránh đếm trùng x2 với giao dịch quét QR STAGE_IN ở công đoạn nhận.
+      // Chỉ cộng STAGE_IN có sourceStageId === 'LASER' đối với các phiếu rút trực tiếp không qua STAGE_OUT (VD: GLZ-RCV-...).
+      const isDirectPullFromLaserOut = (
+        t.sourceStageId === 'LASER' &&
+        t.type === 'STAGE_IN' &&
+        (!t.qrData || t.qrData === 'MANUAL_ENTRY' || String(t.id || '').startsWith('GLZ-RCV-'))
+      );
       const isExportedFromLaserOut = (
         (t.stageId === 'LASER' && t.type === 'STAGE_OUT' && t.location === 'OUT') ||
-        (t.sourceStageId === 'LASER' && t.type === 'STAGE_IN')
+        isDirectPullFromLaserOut
       );
 
       if (isExportedFromLaserOut) {
@@ -8953,6 +8960,14 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
         const poTxs = recent35DaysTxs.filter(t => t.poId === targetPO.id && t.stageId === 'LASER' && t.location === 'OUT' && t.type === 'STAGE_IN');
         const poTxQty = poTxs.reduce((sum, t) => sum + (t.quantity || 0), 0);
         const poQty = poTxQty > 0 ? poTxQty : (targetPO.producedQuantity || targetPO.targetQuantity || 0);
+        const poExpTxs = recent35DaysTxs.filter(t =>
+          t.poId === targetPO.id && (
+            (t.stageId === 'LASER' && t.type === 'STAGE_OUT' && t.location === 'OUT') ||
+            (t.sourceStageId === 'LASER' && t.type === 'STAGE_IN' && (!t.qrData || t.qrData === 'MANUAL_ENTRY' || String(t.id || '').startsWith('GLZ-RCV-')))
+          )
+        );
+        const poExpTxQty = poExpTxs.reduce((sum, t) => sum + (t.quantity || 0), 0);
+        const poExpQty = poExpTxQty > 0 ? poExpTxQty : (targetPO.exportedQuantity || 0);
 
         const targetClean = (targetPO.partId || '').trim().toUpperCase();
         const matchedDetails = outDetails.filter(d => {
@@ -8972,6 +8987,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
             return {
               ...d,
               quantity: poQty,
+              exportedTxsQty: poExpQty,
               itemGoodWeight,
               itemBomScrapWeight,
               itemTheoreticalTotal,
@@ -8997,7 +9013,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
             originalPartId: undefined,
             quantity: poQty,
             producedTxsQty: poTxQty,
-            exportedTxsQty: 0,
+            exportedTxsQty: poExpQty,
             currentStockQty: 0,
             unit: partObj?.unit || 'Cái',
             parentSheetId,
@@ -9051,6 +9067,189 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     // Đếm mã linh kiện chưa cài BOM
     const missingBomCount = filteredOutDetails.filter(d => !d.hasBOM || (d.compWeightPerUnit === 0 && d.scrapWeightPerUnit === 0)).length;
 
+    // 6. Thống kê chi tiết theo từng ngày trong 35 ngày (tôn trọng bộ lọc PO nếu có)
+    const activeFilterPoId = laserYieldPoFilter !== 'ALL' ? laserYieldPoFilter : null;
+    const dailyMap = new Map<string, {
+      dateKey: string;
+      dateLabel: string;
+      producedQty: number;
+      exportedQty: number;
+      ngQty: number;
+      W_good: number;
+      W_bom_scrap: number;
+      W_ng: number;
+      partIds: Set<string>;
+    }>();
+
+    for (let i = 35; i >= 0; i--) {
+      const dateKey = getPastDateStr(i);
+      const [yy, mm, dd] = dateKey.split('-');
+      dailyMap.set(dateKey, {
+        dateKey,
+        dateLabel: `${dd}/${mm}/${yy}`,
+        producedQty: 0,
+        exportedQty: 0,
+        ngQty: 0,
+        W_good: 0,
+        W_bom_scrap: 0,
+        W_ng: 0,
+        partIds: new Set<string>(),
+      });
+    }
+
+    const dailyPartMap = new Map<string, {
+      dateKey: string;
+      dateLabel: string;
+      partId: string;
+      partName: string;
+      parentSheetId: string;
+      hasBOM: boolean;
+      unit: string;
+      compWeightPerUnit: number;
+      scrapWeightPerUnit: number;
+      producedQty: number;
+      exportedQty: number;
+    }>();
+
+    recent35DaysTxs.forEach(t => {
+      if (!t.timestamp) return;
+      if (activeFilterPoId && t.poId !== activeFilterPoId) return;
+
+      const dt = new Date(t.timestamp);
+      const y = dt.getFullYear();
+      const m = String(dt.getMonth() + 1).padStart(2, '0');
+      const dStr = String(dt.getDate()).padStart(2, '0');
+      const dateKey = `${y}-${m}-${dStr}`;
+      const dateLabel = `${dStr}/${m}/${y}`;
+
+      let dayBucket = dailyMap.get(dateKey);
+      if (!dayBucket) {
+        dayBucket = {
+          dateKey,
+          dateLabel,
+          producedQty: 0,
+          exportedQty: 0,
+          ngQty: 0,
+          W_good: 0,
+          W_bom_scrap: 0,
+          W_ng: 0,
+          partIds: new Set<string>(),
+        };
+        dailyMap.set(dateKey, dayBucket);
+      }
+
+      if (t.stageId === 'LASER' && t.type === 'DEFECT' && !isInvalidPoId(t.partId)) {
+        const isRawSheet = isRawSheetPart(t.partId);
+        const pObj = findCatalogPart(t.partId);
+        if (!isRawSheet && pObj && (pObj.level !== 2 || pObj.skipLaser)) return;
+        let defectWeight = 0;
+        if (isRawSheet) {
+          defectWeight = t.quantity || 0;
+        } else {
+          const bomDef = findBOMForPart(t.partId);
+          defectWeight = bomDef ? (t.quantity || 0) * (bomDef.componentWeight + bomDef.scrapWeight) : (t.quantity || 0);
+        }
+        dayBucket.ngQty += (t.quantity || 0);
+        dayBucket.W_ng += defectWeight;
+        return;
+      }
+
+      if (!isLaserLevel2Part(t.partId)) return;
+
+      const isProducedAtLaser = t.stageId === 'LASER' && t.location === 'OUT' && t.type === 'STAGE_IN';
+      const isDirectPullFromLaserOut = (
+        t.sourceStageId === 'LASER' &&
+        t.type === 'STAGE_IN' &&
+        (!t.qrData || t.qrData === 'MANUAL_ENTRY' || String(t.id || '').startsWith('GLZ-RCV-'))
+      );
+      const isExportedFromLaserOut = (
+        (t.stageId === 'LASER' && t.type === 'STAGE_OUT' && t.location === 'OUT') ||
+        isDirectPullFromLaserOut
+      );
+
+      if (!isProducedAtLaser && !isExportedFromLaserOut) return;
+
+      const partObj = findCatalogPart(t.partId);
+      const canonicalPartId = partObj?.id || t.partId;
+      const bomDef = findBOMForPart(canonicalPartId);
+      const compWeightPerUnit = bomDef?.componentWeight || 0;
+      const scrapWeightPerUnit = bomDef?.scrapWeight || 0;
+      const parentSheetId = bomDef?.parentPartId || '';
+      const dpKey = `${dateKey}::${canonicalPartId}`;
+
+      let dp = dailyPartMap.get(dpKey);
+      if (!dp) {
+        dp = {
+          dateKey,
+          dateLabel,
+          partId: canonicalPartId,
+          partName: partObj?.name || t.partName || t.partId,
+          parentSheetId,
+          hasBOM: !!bomDef,
+          unit: partObj?.unit || 'Cái',
+          compWeightPerUnit,
+          scrapWeightPerUnit,
+          producedQty: 0,
+          exportedQty: 0,
+        };
+        dailyPartMap.set(dpKey, dp);
+      }
+
+      const qty = t.quantity || 0;
+      if (isProducedAtLaser) {
+        dp.producedQty += qty;
+        dayBucket.producedQty += qty;
+        dayBucket.W_good += qty * compWeightPerUnit;
+        dayBucket.W_bom_scrap += qty * scrapWeightPerUnit;
+        if (qty > 0) dayBucket.partIds.add(canonicalPartId);
+      }
+      if (isExportedFromLaserOut) {
+        dp.exportedQty += qty;
+        dayBucket.exportedQty += qty;
+      }
+    });
+
+    const dailySummaries = Array.from(dailyMap.values())
+      .sort((a, b) => a.dateKey.localeCompare(b.dateKey))
+      .map(day => {
+        const theoretical = day.W_good + day.W_bom_scrap;
+        const totalInput = theoretical + day.W_ng;
+        return {
+          dateKey: day.dateKey,
+          dateLabel: day.dateLabel,
+          partsCount: day.partIds.size,
+          producedQty: day.producedQty,
+          exportedQty: day.exportedQty,
+          ngQty: day.ngQty,
+          W_good: day.W_good,
+          W_bom_scrap: day.W_bom_scrap,
+          W_ng: day.W_ng,
+          W_total_input: totalInput,
+          bomYield: theoretical > 0 ? (day.W_good / theoretical) * 100 : 0,
+          actualYield: totalInput > 0 ? (day.W_good / totalInput) * 100 : 0,
+          ngRate: totalInput > 0 ? (day.W_ng / totalInput) * 100 : 0,
+        };
+      });
+
+    const dailyPartDetails = Array.from(dailyPartMap.values())
+      .filter(dp => dp.producedQty > 0 || dp.exportedQty > 0)
+      .map(dp => {
+        const itemGoodWeight = dp.producedQty * dp.compWeightPerUnit;
+        const itemBomScrapWeight = dp.producedQty * dp.scrapWeightPerUnit;
+        const theoretical = itemGoodWeight + itemBomScrapWeight;
+        return {
+          ...dp,
+          itemGoodWeight,
+          itemBomScrapWeight,
+          itemBomYield: theoretical > 0 ? (itemGoodWeight / theoretical) * 100 : 0,
+        };
+      })
+      .sort((a, b) => {
+        const cmpDate = a.dateKey.localeCompare(b.dateKey);
+        if (cmpDate !== 0) return cmpDate;
+        return (b.itemGoodWeight - a.itemGoodWeight) || a.partId.localeCompare(b.partId);
+      });
+
     return {
       W_good,
       W_bom_scrap,
@@ -9068,6 +9267,8 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       todayStr,
       outDetails: filteredOutDetails,
       defectDetails: filteredDefectDetails,
+      dailySummaries,
+      dailyPartDetails,
       productionOrders,
       totalOutQty: filteredOutDetails.reduce((sum, d) => sum + d.quantity, 0),
       totalDefectQty: filteredDefectDetails.reduce((sum, d) => sum + d.quantity, 0),
@@ -9522,6 +9723,384 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     }
 
     XLSX.utils.book_append_sheet(wb, ws, "HieuSuat_CatTon_35Ngay");
+
+    // ===== SHEET 2: TỔNG HỢP THEO TỪNG NGÀY (35 NGÀY QUA) =====
+    const dRows: any[][] = [];
+    const dMerges: XLSX.Range[] = [];
+    const dRowHeights: { hpt: number }[] = [];
+
+    dRows.push(pad12([`BÁO CÁO HIỆU SUẤT CẮT TÔN CHI TIẾT TỪNG NGÀY (${laserYieldReport.dateRangeStr})`]));
+    dMerges.push({ s: { r: 0, c: 0 }, e: { r: 0, c: 11 } });
+    dRowHeights.push({ hpt: 32 });
+
+    dRows.push(pad12(['Phạm vi lọc', '', filterLabel]));
+    dMerges.push({ s: { r: 1, c: 0 }, e: { r: 1, c: 1 } });
+    dMerges.push({ s: { r: 1, c: 2 }, e: { r: 1, c: 11 } });
+    dRowHeights.push({ hpt: 20 });
+
+    dRows.push(pad12(['Thời gian xuất', '', dateStrFormatted]));
+    dMerges.push({ s: { r: 2, c: 0 }, e: { r: 2, c: 1 } });
+    dMerges.push({ s: { r: 2, c: 2 }, e: { r: 2, c: 11 } });
+    dRowHeights.push({ hpt: 20 });
+
+    dRows.push(pad12([]));
+    dRowHeights.push({ hpt: 10 });
+
+    const dHeaderRow = dRows.length;
+    dRows.push([
+      'Ngày',
+      'Số mã LK cắt',
+      'SL Nhập OUT trong ngày',
+      'Đã xuất kho trong ngày',
+      'SL Hàng lỗi (NG)',
+      'W_good (kg)',
+      'W_bom_scrap (kg)',
+      'W_ng (kg)',
+      'Tổng tôn W_input (kg)',
+      'Tỷ lệ cắt chuẩn BOM (%)',
+      'Tỷ lệ cắt thực tế (%)',
+      'Tỷ lệ lỗi NG (%)'
+    ]);
+    dRowHeights.push({ hpt: 30 });
+
+    const dDataStart = dRows.length;
+    laserYieldReport.dailySummaries.forEach(day => {
+      dRows.push([
+        day.dateLabel,
+        day.partsCount,
+        day.producedQty,
+        day.exportedQty,
+        day.ngQty,
+        Number(day.W_good.toFixed(4)),
+        Number(day.W_bom_scrap.toFixed(4)),
+        Number(day.W_ng.toFixed(4)),
+        Number(day.W_total_input.toFixed(4)),
+        Number((day.bomYield / 100).toFixed(4)),
+        Number((day.actualYield / 100).toFixed(4)),
+        Number((day.ngRate / 100).toFixed(4)),
+      ]);
+      dRowHeights.push({ hpt: 21 });
+    });
+    const dDataEnd = dRows.length - 1;
+
+    const dTotalRow = dRows.length;
+    const sumDProd = laserYieldReport.dailySummaries.reduce((s, d) => s + d.producedQty, 0);
+    const sumDExp = laserYieldReport.dailySummaries.reduce((s, d) => s + d.exportedQty, 0);
+    const sumDNgQty = laserYieldReport.dailySummaries.reduce((s, d) => s + d.ngQty, 0);
+    const sumDWGood = laserYieldReport.dailySummaries.reduce((s, d) => s + d.W_good, 0);
+    const sumDWScrap = laserYieldReport.dailySummaries.reduce((s, d) => s + d.W_bom_scrap, 0);
+    const sumDWNg = laserYieldReport.dailySummaries.reduce((s, d) => s + d.W_ng, 0);
+    const sumDWTheo = sumDWGood + sumDWScrap;
+    const sumDWInput = sumDWTheo + sumDWNg;
+    dRows.push([
+      `TỔNG CỘNG (${laserYieldReport.dailySummaries.length} ngày)`,
+      laserYieldReport.totalPartsCount,
+      sumDProd,
+      sumDExp,
+      sumDNgQty,
+      Number(sumDWGood.toFixed(4)),
+      Number(sumDWScrap.toFixed(4)),
+      Number(sumDWNg.toFixed(4)),
+      Number(sumDWInput.toFixed(4)),
+      sumDWTheo > 0 ? Number((sumDWGood / sumDWTheo).toFixed(4)) : 0,
+      sumDWInput > 0 ? Number((sumDWGood / sumDWInput).toFixed(4)) : 0,
+      sumDWInput > 0 ? Number((sumDWNg / sumDWInput).toFixed(4)) : 0,
+    ]);
+    dRowHeights.push({ hpt: 25 });
+
+    const wsDaily = XLSX.utils.aoa_to_sheet(dRows);
+    wsDaily['!merges'] = dMerges;
+    wsDaily['!rows'] = dRowHeights;
+    wsDaily['!cols'] = [
+      { wch: 16 }, // A: Ngày
+      { wch: 15 }, // B: Số mã LK
+      { wch: 22 }, // C: SL Nhập OUT
+      { wch: 22 }, // D: Đã xuất kho
+      { wch: 17 }, // E: SL NG
+      { wch: 17 }, // F: W_good
+      { wch: 18 }, // G: W_bom_scrap
+      { wch: 15 }, // H: W_ng
+      { wch: 21 }, // I: W_input
+      { wch: 22 }, // J: BOM Yield
+      { wch: 20 }, // K: Actual Yield
+      { wch: 17 }, // L: NG Rate
+    ];
+
+    const dRange = XLSX.utils.decode_range(wsDaily['!ref'] || 'A1:L1');
+    for (let R = 0; R <= dRange.e.r; ++R) {
+      for (let C = 0; C <= 11; ++C) {
+        const addr = XLSX.utils.encode_cell({ r: R, c: C });
+        if (!wsDaily[addr]) wsDaily[addr] = { t: 's', v: '' };
+        if (R === 0) {
+          wsDaily[addr].s = {
+            font: { name: 'Calibri', bold: true, sz: 13, color: { rgb: 'FFFFFF' } },
+            fill: { fgColor: { rgb: '1E3A8A' } },
+            alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+            border: borderHeader
+          };
+        } else if (R === 1 || R === 2) {
+          const isLbl = C <= 1;
+          wsDaily[addr].s = {
+            font: { name: 'Calibri', bold: isLbl, sz: 10, color: { rgb: isLbl ? '1E3A8A' : '0F172A' } },
+            fill: { fgColor: { rgb: isLbl ? 'EFF6FF' : 'F8FAFC' } },
+            alignment: { horizontal: 'left', vertical: 'center', wrapText: true },
+            border: borderThin
+          };
+        } else if (R === dHeaderRow) {
+          wsDaily[addr].s = {
+            font: { name: 'Calibri', bold: true, sz: 10, color: { rgb: 'FFFFFF' } },
+            fill: { fgColor: { rgb: '0F766E' } },
+            alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+            border: borderHeader
+          };
+        } else if (R >= dDataStart && R <= dDataEnd) {
+          const dayItem = laserYieldReport.dailySummaries[R - dDataStart];
+          const isIdleDay = dayItem && dayItem.producedQty === 0 && dayItem.exportedQty === 0 && dayItem.ngQty === 0;
+          const isEven = (R - dDataStart) % 2 === 1;
+          let cellBg = isIdleDay ? 'F8FAFC' : (isEven ? 'F8FAFC' : 'FFFFFF');
+          let cellFg = isIdleDay ? '94A3B8' : '0F172A';
+          let isBold = !isIdleDay && (C === 0 || C === 2 || C === 5 || C === 9 || C === 10);
+
+          if (!isIdleDay) {
+            if (C === 5) { cellBg = 'ECFDF5'; cellFg = '065F46'; }
+            else if (C === 6) { cellBg = 'FFFBEB'; cellFg = '92400E'; }
+            else if (C === 7 && dayItem.W_ng > 0) { cellBg = 'FFF1F2'; cellFg = '9F1239'; isBold = true; }
+            else if (C === 8) { cellBg = 'EFF6FF'; cellFg = '1E3A8A'; }
+            else if (C === 9 || C === 10) { cellFg = '166534'; }
+            else if (C === 11 && dayItem.ngRate > 0) { cellFg = 'BE123C'; isBold = true; }
+          }
+
+          if (typeof wsDaily[addr].v === 'number') {
+            if (C >= 1 && C <= 4) wsDaily[addr].z = '#,##0';
+            else if (C >= 5 && C <= 8) wsDaily[addr].z = '#,##0.0000';
+            else if (C >= 9) wsDaily[addr].z = '0.00%';
+          }
+
+          wsDaily[addr].s = {
+            font: { name: 'Calibri', bold: isBold, sz: 10, color: { rgb: cellFg } },
+            fill: { fgColor: { rgb: cellBg } },
+            alignment: {
+              horizontal: (C === 0 || C === 1 || C >= 9) ? 'center' : 'right',
+              vertical: 'center'
+            },
+            border: borderThin
+          };
+        } else if (R === dTotalRow) {
+          if (typeof wsDaily[addr].v === 'number') {
+            if (C >= 1 && C <= 4) wsDaily[addr].z = '#,##0';
+            else if (C >= 5 && C <= 8) wsDaily[addr].z = '#,##0.0000';
+            else if (C >= 9) wsDaily[addr].z = '0.00%';
+          }
+          wsDaily[addr].s = {
+            font: { name: 'Calibri', bold: true, sz: 10, color: { rgb: '1E3A8A' } },
+            fill: { fgColor: { rgb: 'DBEAFE' } },
+            alignment: {
+              horizontal: C === 0 ? 'left' : (C === 1 || C >= 9) ? 'center' : 'right',
+              vertical: 'center'
+            },
+            border: borderTotal
+          };
+        }
+      }
+    }
+    XLSX.utils.book_append_sheet(wb, wsDaily, "TongHop_TheoNgay_35N");
+
+    // ===== SHEET 3: CHI TIẾT TỪNG LINH KIỆN THEO NGÀY (35 NGÀY QUA) =====
+    const dpRows: any[][] = [];
+    const dpMerges: XLSX.Range[] = [];
+    const dpRowHeights: { hpt: number }[] = [];
+
+    dpRows.push(pad12([`CHI TIẾT LINH KIỆN BẬC 2 CẮT LASER THEO TỪNG NGÀY (${laserYieldReport.dateRangeStr})`]));
+    dpMerges.push({ s: { r: 0, c: 0 }, e: { r: 0, c: 11 } });
+    dpRowHeights.push({ hpt: 32 });
+
+    dpRows.push(pad12(['Phạm vi lọc', '', `${filterLabel} | Tổng ${laserYieldReport.dailyPartDetails.length} dòng phát sinh theo ngày`]));
+    dpMerges.push({ s: { r: 1, c: 0 }, e: { r: 1, c: 1 } });
+    dpMerges.push({ s: { r: 1, c: 2 }, e: { r: 1, c: 11 } });
+    dpRowHeights.push({ hpt: 20 });
+
+    dpRows.push(pad12([]));
+    dpRowHeights.push({ hpt: 10 });
+
+    const dpHeaderRow = dpRows.length;
+    dpRows.push([
+      'Ngày',
+      'Mã linh kiện',
+      'Tên linh kiện',
+      'Mã tôn tấm (BOM)',
+      'SL Nhập OUT trong ngày',
+      'Đã xuất kho trong ngày',
+      'Đơn vị',
+      'KL Linh kiện (kg/cái)',
+      'KL Phế (kg/cái)',
+      'W_good (kg)',
+      'W_bom_scrap (kg)',
+      'Tỷ lệ thu hồi BOM (%)'
+    ]);
+    dpRowHeights.push({ hpt: 30 });
+
+    const dpDataStart = dpRows.length;
+    if (laserYieldReport.dailyPartDetails.length === 0) {
+      const rIdx = dpRows.length;
+      dpRows.push(pad12(['Không có giao dịch nhập/xuất linh kiện Bậc 2 Cắt Laser trong 35 ngày qua.']));
+      dpMerges.push({ s: { r: rIdx, c: 0 }, e: { r: rIdx, c: 11 } });
+      dpRowHeights.push({ hpt: 24 });
+    } else {
+      laserYieldReport.dailyPartDetails.forEach(dp => {
+        dpRows.push([
+          dp.dateLabel,
+          dp.partId,
+          dp.partName,
+          dp.hasBOM ? (dp.parentSheetId || 'Có BOM') : '⚠️ Chưa cài BOM',
+          dp.producedQty,
+          dp.exportedQty,
+          dp.unit,
+          Number(dp.compWeightPerUnit.toFixed(4)),
+          Number(dp.scrapWeightPerUnit.toFixed(4)),
+          Number(dp.itemGoodWeight.toFixed(4)),
+          Number(dp.itemBomScrapWeight.toFixed(4)),
+          dp.hasBOM ? Number((dp.itemBomYield / 100).toFixed(4)) : 0,
+        ]);
+        dpRowHeights.push({ hpt: 21 });
+      });
+    }
+    const dpDataEnd = dpRows.length - 1;
+
+    const dpTotalRow = dpRows.length;
+    const sumDpProd = laserYieldReport.dailyPartDetails.reduce((s, d) => s + d.producedQty, 0);
+    const sumDpExp = laserYieldReport.dailyPartDetails.reduce((s, d) => s + d.exportedQty, 0);
+    const sumDpGood = laserYieldReport.dailyPartDetails.reduce((s, d) => s + d.itemGoodWeight, 0);
+    const sumDpScrap = laserYieldReport.dailyPartDetails.reduce((s, d) => s + d.itemBomScrapWeight, 0);
+    const sumDpTheo = sumDpGood + sumDpScrap;
+    dpRows.push([
+      `TỔNG CỘNG (${laserYieldReport.dailyPartDetails.length} lượt/ngày)`,
+      '', '', '',
+      sumDpProd,
+      sumDpExp,
+      'Cái',
+      '', '',
+      Number(sumDpGood.toFixed(4)),
+      Number(sumDpScrap.toFixed(4)),
+      sumDpTheo > 0 ? Number((sumDpGood / sumDpTheo).toFixed(4)) : 0,
+    ]);
+    dpMerges.push({ s: { r: dpTotalRow, c: 0 }, e: { r: dpTotalRow, c: 3 } });
+    dpRowHeights.push({ hpt: 25 });
+
+    const wsDailyParts = XLSX.utils.aoa_to_sheet(dpRows);
+    wsDailyParts['!merges'] = dpMerges;
+    wsDailyParts['!rows'] = dpRowHeights;
+    wsDailyParts['!cols'] = [
+      { wch: 14 }, // A: Ngày
+      { wch: 26 }, // B: Mã linh kiện
+      { wch: 40 }, // C: Tên linh kiện
+      { wch: 24 }, // D: Mã tôn tấm
+      { wch: 20 }, // E: SL Nhập OUT
+      { wch: 20 }, // F: Đã xuất kho
+      { wch: 10 }, // G: Đơn vị
+      { wch: 19 }, // H: KL Linh kiện
+      { wch: 16 }, // I: KL Phế
+      { wch: 17 }, // J: W_good
+      { wch: 18 }, // K: W_bom_scrap
+      { wch: 21 }, // L: Tỷ lệ thu hồi BOM
+    ];
+
+    const dpRange = XLSX.utils.decode_range(wsDailyParts['!ref'] || 'A1:L1');
+    for (let R = 0; R <= dpRange.e.r; ++R) {
+      for (let C = 0; C <= 11; ++C) {
+        const addr = XLSX.utils.encode_cell({ r: R, c: C });
+        if (!wsDailyParts[addr]) wsDailyParts[addr] = { t: 's', v: '' };
+        if (R === 0) {
+          wsDailyParts[addr].s = {
+            font: { name: 'Calibri', bold: true, sz: 13, color: { rgb: 'FFFFFF' } },
+            fill: { fgColor: { rgb: '065F46' } },
+            alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+            border: borderHeader
+          };
+        } else if (R === 1) {
+          const isLbl = C <= 1;
+          wsDailyParts[addr].s = {
+            font: { name: 'Calibri', bold: isLbl, sz: 10, color: { rgb: isLbl ? '065F46' : '0F172A' } },
+            fill: { fgColor: { rgb: isLbl ? 'ECFDF5' : 'F8FAFC' } },
+            alignment: { horizontal: 'left', vertical: 'center', wrapText: true },
+            border: borderThin
+          };
+        } else if (R === dpHeaderRow) {
+          wsDailyParts[addr].s = {
+            font: { name: 'Calibri', bold: true, sz: 10, color: { rgb: 'FFFFFF' } },
+            fill: { fgColor: { rgb: '0F766E' } },
+            alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+            border: borderHeader
+          };
+        } else if (R >= dpDataStart && R <= dpDataEnd) {
+          if (laserYieldReport.dailyPartDetails.length === 0) {
+            wsDailyParts[addr].s = {
+              font: { name: 'Calibri', italic: true, sz: 10, color: { rgb: '64748B' } },
+              fill: { fgColor: { rgb: 'F8FAFC' } },
+              alignment: { horizontal: 'center', vertical: 'center' },
+              border: borderThin
+            };
+          } else {
+            const isEven = (R - dpDataStart) % 2 === 1;
+            const isMissingBom = C === 3 && String(wsDailyParts[addr].v || '').includes('Chưa cài BOM');
+            let cellBg = isEven ? 'F8FAFC' : 'FFFFFF';
+            let cellFg = '0F172A';
+            let isBold = C === 0 || C === 1 || C === 4;
+
+            if (isMissingBom) {
+              cellBg = 'FEF3C7';
+              cellFg = 'B45309';
+              isBold = true;
+            } else if (C === 9) {
+              cellBg = 'ECFDF5';
+              cellFg = '065F46';
+              isBold = true;
+            } else if (C === 10) {
+              cellBg = 'FFFBEB';
+              cellFg = '92400E';
+              isBold = true;
+            } else if (C === 11) {
+              cellFg = '1D4ED8';
+              isBold = true;
+            }
+
+            if (typeof wsDailyParts[addr].v === 'number') {
+              if (C === 4 || C === 5) wsDailyParts[addr].z = '#,##0';
+              else if (C >= 7 && C <= 10) wsDailyParts[addr].z = '#,##0.0000';
+              else if (C === 11) wsDailyParts[addr].z = '0.00%';
+            }
+
+            wsDailyParts[addr].s = {
+              font: { name: 'Calibri', bold: isBold, sz: 10, color: { rgb: cellFg } },
+              fill: { fgColor: { rgb: cellBg } },
+              alignment: {
+                horizontal: C === 0 || C === 6 || C === 11 ? 'center' : (C <= 3 ? 'left' : 'right'),
+                vertical: 'center',
+                wrapText: true
+              },
+              border: borderThin
+            };
+          }
+        } else if (R === dpTotalRow) {
+          if (typeof wsDailyParts[addr].v === 'number') {
+            if (C === 4 || C === 5) wsDailyParts[addr].z = '#,##0';
+            else if (C === 9 || C === 10) wsDailyParts[addr].z = '#,##0.0000';
+            else if (C === 11) wsDailyParts[addr].z = '0.00%';
+          }
+          wsDailyParts[addr].s = {
+            font: { name: 'Calibri', bold: true, sz: 10, color: { rgb: '1E3A8A' } },
+            fill: { fgColor: { rgb: 'DBEAFE' } },
+            alignment: {
+              horizontal: C <= 3 ? 'left' : (C === 6 || C === 11) ? 'center' : 'right',
+              vertical: 'center',
+              wrapText: true
+            },
+            border: borderTotal
+          };
+        }
+      }
+    }
+    XLSX.utils.book_append_sheet(wb, wsDailyParts, "ChiTiet_LinhKien_Ngay");
+
     XLSX.writeFile(wb, `BaoCao_Yield_CatTon_35Ngay_${format(new Date(), 'yyyyMMdd_HHmm')}.xlsx`);
   };
 
