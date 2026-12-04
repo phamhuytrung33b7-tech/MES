@@ -107,6 +107,8 @@ export interface ProductionOrder {
   redirectedMachines?: { from: string; to: string; reason?: string }[];
   machineWarning?: string;
   capacityOverflowDates?: string[];
+  capacityOverflowMode?: 'ROLLOVER_NEXT_DAY' | 'OVERTIME_SAME_DAY';
+  overtimeDates?: string[];
 }
 
 export interface ProductivityNorm {
@@ -342,7 +344,7 @@ export const AVAILABLE_TABS: TabPermissionConfig[] = [
   { key: 'welding_inbound', label: 'Nhập kho Hàn', description: 'Nhập kho thủ công phôi công đoạn hàn', category: 'warehouse' },
   { key: 'glazing', label: 'Công đoạn Dán Kính', description: 'Theo dõi và thực hiện kế hoạch dán kính, in nhãn thành phẩm', category: 'production' },
   { key: 'labels', label: 'Danh sách nhãn QR', description: 'Xem và in lại danh sách nhãn mã QR đã tạo', category: 'warehouse' },
-  { key: 'po', label: 'Lệnh sản xuất (PO)', description: 'Quản lý, import Excel và tạo các lệnh sản xuất PO', category: 'planning' },
+  { key: 'po', label: 'Lệnh sản xuất (PO)', description: 'Xem danh sách & kế hoạch PO (Admin/Tổ trưởng được tạo, sửa, xóa)', category: 'planning' },
   { key: 'defects', label: 'Báo cáo lỗi (Defect)', description: 'Ghi nhận và thống kê linh kiện lỗi, phế phẩm', category: 'production' },
   { key: 'working_hours', label: 'Thời gian Ca & Nghỉ', description: 'Cấu hình ca làm việc, giờ nghỉ giải lao xưởng', category: 'planning' },
   { key: 'norms', label: 'Định mức Năng suất', description: 'Cài đặt định mức thời gian sản xuất linh kiện', category: 'planning' },

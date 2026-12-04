@@ -47,6 +47,7 @@ const STORAGE_KEYS = {
   HIDDEN_INVENTORY_PARTS: 'wip_hidden_inventory_parts',
   MACHINE_STATUSES: 'wip_machine_statuses',
   PO_TARGET_DEADLINES: 'wip_po_target_deadlines',
+  PO_OVERFLOW_MODES: 'wip_po_overflow_modes',
 };
 
 // In-memory cache to eliminate redundant reads & preserve Free tier egress
@@ -992,7 +993,7 @@ export const DEFAULT_SYSTEM_USERS: UserAccount[] = [
     fullName: 'chan',
     role: 'USER',
     defaultStage: 'BENDING',
-    allowedViews: ['dashboard', 'produce', 'inbound', 'labels'],
+    allowedViews: ['dashboard', 'produce', 'inbound', 'labels', 'po'],
     canApproveOddPO: false,
     canViewOwnStageExportedLabels: true,
     canViewAllStageLabels: false,
@@ -1009,7 +1010,7 @@ export const DEFAULT_SYSTEM_USERS: UserAccount[] = [
     fullName: 'laser',
     role: 'USER',
     defaultStage: 'LASER',
-    allowedViews: ['dashboard', 'laser_inbound', 'produce', 'labels', 'odd_po'],
+    allowedViews: ['dashboard', 'laser_inbound', 'produce', 'labels', 'odd_po', 'po'],
     canApproveOddPO: false,
     canViewOwnStageExportedLabels: true,
     canViewAllStageLabels: false,
@@ -1026,7 +1027,7 @@ export const DEFAULT_SYSTEM_USERS: UserAccount[] = [
     fullName: 'son',
     role: 'USER',
     defaultStage: 'PAINTING',
-    allowedViews: ['dashboard', 'produce', 'inbound', 'labels'],
+    allowedViews: ['dashboard', 'produce', 'inbound', 'labels', 'po'],
     canApproveOddPO: false,
     canViewOwnStageExportedLabels: true,
     canViewAllStageLabels: false,
@@ -1043,7 +1044,7 @@ export const DEFAULT_SYSTEM_USERS: UserAccount[] = [
     fullName: 'han',
     role: 'USER',
     defaultStage: 'WELDING',
-    allowedViews: ['dashboard', 'produce', 'inbound', 'welding_inbound', 'labels'],
+    allowedViews: ['dashboard', 'produce', 'inbound', 'welding_inbound', 'labels', 'po'],
     canApproveOddPO: false,
     canViewOwnStageExportedLabels: true,
     canViewAllStageLabels: false,
@@ -1060,7 +1061,7 @@ export const DEFAULT_SYSTEM_USERS: UserAccount[] = [
     fullName: 'dankinh',
     role: 'USER',
     defaultStage: 'GLAZING',
-    allowedViews: ['dashboard', 'produce', 'inbound', 'glazing', 'labels'],
+    allowedViews: ['dashboard', 'produce', 'inbound', 'glazing', 'labels', 'po'],
     canApproveOddPO: false,
     canViewOwnStageExportedLabels: true,
     canViewAllStageLabels: false,
@@ -1096,7 +1097,7 @@ export const DEFAULT_SYSTEM_USERS: UserAccount[] = [
     fullName: 'laprap',
     role: 'USER',
     defaultStage: 'DCLR',
-    allowedViews: ['dashboard', 'produce', 'inbound'],
+    allowedViews: ['dashboard', 'produce', 'inbound', 'po'],
     canApproveOddPO: false,
     canViewOwnStageExportedLabels: true,
     canViewAllStageLabels: false,
@@ -1130,8 +1131,10 @@ export function ensureDefaultSystemUsers(existing?: UserAccount[] | null): { use
   }
 
   let needsOneTimeSync = false;
+  let needsPoDefaultSync = false;
   try {
     needsOneTimeSync = !localStorage.getItem('wip_default_users_v2_applied');
+    needsPoDefaultSync = !localStorage.getItem('wip_default_users_v3_po_applied');
   } catch {}
 
   for (const def of DEFAULT_SYSTEM_USERS) {
@@ -1178,22 +1181,58 @@ export function ensureDefaultSystemUsers(existing?: UserAccount[] | null): { use
     }
   }
 
+  // Đảm bảo tất cả tài khoản hiện có (kể cả tài khoản tự tạo thêm) đều được cấp mặc định quyền xem tab Lệnh sản xuất (po)
+  if (needsPoDefaultSync) {
+    for (let i = 0; i < list.length; i++) {
+      const curViews: View[] = Array.isArray(list[i].allowedViews) ? [...list[i].allowedViews] : [];
+      if (!curViews.includes('po')) {
+        list[i] = { ...list[i], allowedViews: [...curViews, 'po' as View] };
+        changed = true;
+      }
+    }
+  }
+
   if (needsOneTimeSync) {
     try { localStorage.setItem('wip_default_users_v2_applied', '1'); } catch {}
   }
+  if (needsPoDefaultSync) {
+    try { localStorage.setItem('wip_default_users_v3_po_applied', '1'); } catch {}
+  }
 
-  const normalized = list.map(u => {
+  const defaultUsernamesWithPo = new Set(['chan', 'laser', 'son', 'han', 'dankinh', 'laprap', 'totruong']);
+  const normalized: UserAccount[] = list.map((u): UserAccount => {
     const uname = (u.username || '').trim().toLowerCase();
+    const views: View[] = Array.isArray(u.allowedViews) ? [...u.allowedViews] : [];
+    const viewsWithPo: View[] = views.includes('po') ? views : [...views, 'po' as View];
     if (u.role === 'ADMIN') {
-      if (!u.canApproveOddPO || !u.canViewOwnStageExportedLabels || !u.canViewAllStageLabels || !u.canEditPOTime) {
+      if (!u.canApproveOddPO || !u.canViewOwnStageExportedLabels || !u.canViewAllStageLabels || !u.canEditPOTime || !views.includes('po')) {
         changed = true;
-        return { ...u, canApproveOddPO: true, canViewOwnStageExportedLabels: true, canViewAllStageLabels: true, canEditPOTime: true };
+        return {
+          ...u,
+          allowedViews: viewsWithPo,
+          canApproveOddPO: true,
+          canViewOwnStageExportedLabels: true,
+          canViewAllStageLabels: true,
+          canEditPOTime: true
+        };
       }
     } else if (uname === 'totruong') {
-      if (!u.canEditPOTime || !u.canViewAllStageLabels || !u.canViewOwnStageExportedLabels) {
+      if (!u.canEditPOTime || !u.canViewAllStageLabels || !u.canViewOwnStageExportedLabels || !views.includes('po')) {
         changed = true;
-        return { ...u, canEditPOTime: true, canViewAllStageLabels: true, canViewOwnStageExportedLabels: true };
+        return {
+          ...u,
+          allowedViews: viewsWithPo,
+          canEditPOTime: true,
+          canViewAllStageLabels: true,
+          canViewOwnStageExportedLabels: true
+        };
       }
+    } else if (defaultUsernamesWithPo.has(uname) && !views.includes('po')) {
+      changed = true;
+      return {
+        ...u,
+        allowedViews: viewsWithPo
+      };
     }
     return u;
   });
@@ -1430,6 +1469,31 @@ export const storageService = {
     localStorage.setItem(STORAGE_KEYS.PO_TARGET_DEADLINES, JSON.stringify(map));
     cache[STORAGE_KEYS.PO_TARGET_DEADLINES] = map;
     queueConfigPersist(STORAGE_KEYS.PO_TARGET_DEADLINES, map);
+  },
+
+  getPOOverflowModes(): Record<string, {
+    mode: 'ROLLOVER_NEXT_DAY' | 'OVERTIME_SAME_DAY';
+    overflowDates?: string[];
+    overtimeDates?: string[];
+  }> {
+    return getCached(STORAGE_KEYS.PO_OVERFLOW_MODES, () => {
+      try {
+        const data = localStorage.getItem(STORAGE_KEYS.PO_OVERFLOW_MODES);
+        return data ? JSON.parse(data) : {};
+      } catch {
+        return {};
+      }
+    });
+  },
+
+  savePOOverflowModes(map: Record<string, {
+    mode: 'ROLLOVER_NEXT_DAY' | 'OVERTIME_SAME_DAY';
+    overflowDates?: string[];
+    overtimeDates?: string[];
+  }>) {
+    localStorage.setItem(STORAGE_KEYS.PO_OVERFLOW_MODES, JSON.stringify(map));
+    cache[STORAGE_KEYS.PO_OVERFLOW_MODES] = map;
+    queueConfigPersist(STORAGE_KEYS.PO_OVERFLOW_MODES, map);
   },
 
   getDiscoveredMachines(normsArg?: ProductivityNorm[], statusesArg?: MachineStatusConfig[]): {
@@ -4677,7 +4741,32 @@ export const storageService = {
       }
       return parsed;
     });
-    return [...data];
+    const overflowModes = this.getPOOverflowModes();
+    return data.map(po => {
+      const savedMeta = overflowModes[po.id] || (po.masterPoId ? overflowModes[po.masterPoId] : undefined);
+      if (!savedMeta) return po;
+      const ownMeta = overflowModes[po.id];
+      const nextMode = po.capacityOverflowMode || savedMeta.mode;
+      const nextOverflow = (po.capacityOverflowDates && po.capacityOverflowDates.length > 0)
+        ? po.capacityOverflowDates
+        : ownMeta?.overflowDates;
+      const nextOvertime = (po.overtimeDates && po.overtimeDates.length > 0)
+        ? po.overtimeDates
+        : ownMeta?.overtimeDates;
+      if (
+        nextMode === po.capacityOverflowMode &&
+        nextOverflow === po.capacityOverflowDates &&
+        nextOvertime === po.overtimeDates
+      ) {
+        return po;
+      }
+      return {
+        ...po,
+        capacityOverflowMode: nextMode,
+        ...(nextOverflow && nextOverflow.length > 0 ? { capacityOverflowDates: nextOverflow } : {}),
+        ...(nextOvertime && nextOvertime.length > 0 ? { overtimeDates: nextOvertime } : {})
+      };
+    });
   },
 
   saveProductionOrders(orders: ProductionOrder[]) {
@@ -4858,7 +4947,8 @@ export const storageService = {
     rangeStart: number,
     rangeEnd: number,
     stageId: StageId,
-    shiftConfigs: ShiftConfig[]
+    shiftConfigs: ShiftConfig[],
+    includeOvertimeSameDay: boolean = false
   ): { start: number; end: number }[] {
     if (!rangeStart || !rangeEnd || rangeEnd <= rangeStart) return [];
     const config = shiftConfigs.find(c => c.stageId === stageId);
@@ -4870,7 +4960,15 @@ export const storageService = {
     const endDayMs = startOfDay(new Date(rangeEnd)).getTime();
     for (let guard = 0; guard < 365 && currentDay.getTime() <= endDayMs; guard++) {
       const workInvs = this.getDayWorkingIntervals(currentDay, config);
-      for (const inv of workInvs) {
+      let effectiveInvs = workInvs;
+      if (includeOvertimeSameDay && workInvs.length > 0) {
+        const dayEndCap = startOfDay(addDays(currentDay, 1)).getTime() - 1000;
+        const lastWorkEnd = workInvs[workInvs.length - 1].end;
+        if (dayEndCap > lastWorkEnd) {
+          effectiveInvs = [...workInvs, { start: lastWorkEnd, end: dayEndCap }];
+        }
+      }
+      for (const inv of effectiveInvs) {
         const s = Math.max(inv.start, rangeStart);
         const e = Math.min(inv.end, rangeEnd);
         if (e > s) out.push({ start: s, end: e });
@@ -4886,12 +4984,16 @@ export const storageService = {
     stageId: StageId,
     machineKeys: string[],
     shiftConfigs: ShiftConfig[],
-    occupiedMap: Map<string, { start: number; end: number }[]>
+    occupiedMap: Map<string, { start: number; end: number }[]>,
+    overflowMode: 'ROLLOVER_NEXT_DAY' | 'OVERTIME_SAME_DAY' = 'ROLLOVER_NEXT_DAY'
   ): {
     start: number;
     end: number;
     allocatedSegments: { start: number; end: number }[];
     overflowDates: string[];
+    overtimeDates: string[];
+    under22hOverflowDates: string[];
+    otMsByDate: Record<string, number>;
   } {
     const keys = machineKeys && machineKeys.length > 0 ? machineKeys : ['__default__'];
     const config = shiftConfigs.find(c => c.stageId === stageId);
@@ -4909,8 +5011,11 @@ export const storageService = {
       }
       const e = s + Math.max(0, durationMs);
       const segs = durationMs > 0 ? [{ start: s, end: e }] : [];
-      return { start: s, end: e, allocatedSegments: segs, overflowDates: [] };
+      return { start: s, end: e, allocatedSegments: segs, overflowDates: [], overtimeDates: [], under22hOverflowDates: [], otMsByDate: {} };
     }
+
+    const UNDER_22H_MS = 22 * 3600 * 1000;
+    const repDailyMs = this.getStageRepresentativeDailySeconds(stageId, shiftConfigs) * 1000;
 
     let currentDay = startOfDay(new Date(readyTime));
     let cursor = readyTime;
@@ -4919,6 +5024,9 @@ export const storageService = {
     let lastEnd: number = readyTime;
     const allocatedSegments: { start: number; end: number }[] = [];
     const overflowDates: string[] = [];
+    const overtimeDates: string[] = [];
+    const under22hOverflowDates: string[] = [];
+    const otMsByDate: Record<string, number> = {};
 
     if (remaining === 0) {
       for (let day = 0; day < 365; day++) {
@@ -4927,17 +5035,30 @@ export const storageService = {
         for (const slot of freeSlots) {
           if (cursor < slot.end) {
             const t = cursor < slot.start ? slot.start : cursor;
-            return { start: t, end: t, allocatedSegments: [], overflowDates: [] };
+            return { start: t, end: t, allocatedSegments: [], overflowDates: [], overtimeDates: [], under22hOverflowDates: [], otMsByDate: {} };
           }
         }
         currentDay = addDays(currentDay, 1);
         cursor = currentDay.getTime();
       }
-      return { start: readyTime, end: readyTime, allocatedSegments: [], overflowDates: [] };
+      return { start: readyTime, end: readyTime, allocatedSegments: [], overflowDates: [], overtimeDates: [], under22hOverflowDates: [], otMsByDate: {} };
     }
 
     for (let day = 0; day < 365 && remaining > 0; day++) {
       const dayWork = this.getDayWorkingIntervals(currentDay, config);
+      if (dayWork.length === 0) {
+        currentDay = addDays(currentDay, 1);
+        cursor = currentDay.getTime();
+        continue;
+      }
+
+      const dayAvailMs = dayWork.reduce((sum, inv) => sum + Math.max(0, inv.end - inv.start), 0);
+      const effectiveDailyCapMs = repDailyMs > 0 ? Math.max(dayAvailMs, repDailyMs) : dayAvailMs;
+      const isUnder22h = effectiveDailyCapMs > 0 && effectiveDailyCapMs < UNDER_22H_MS;
+      const lastWorkEnd = dayWork[dayWork.length - 1].end;
+      const dayEndCap = startOfDay(addDays(currentDay, 1)).getTime() - 1000;
+      const initialCursorOnDay = cursor;
+
       const freeSlots = this.subtractBusyIntervals(dayWork, busyCombined);
       let usedToday = false;
 
@@ -4958,8 +5079,51 @@ export const storageService = {
       }
 
       if (remaining > 0) {
-        if (usedToday) {
-          overflowDates.push(format(currentDay, 'dd/MM'));
+        const dLabel = format(currentDay, 'dd/MM');
+        const hitCapacityToday = usedToday || initialCursorOnDay < lastWorkEnd;
+        if (hitCapacityToday && isUnder22h && !under22hOverflowDates.includes(dLabel)) {
+          under22hOverflowDates.push(dLabel);
+        }
+
+        if (overflowMode === 'OVERTIME_SAME_DAY' && isUnder22h && hitCapacityToday) {
+          if (!overtimeDates.includes(dLabel)) overtimeDates.push(dLabel);
+          otMsByDate[dLabel] = (otMsByDate[dLabel] || 0) + remaining;
+
+          const otWindowStart = Math.max(cursor, lastWorkEnd);
+          if (otWindowStart < dayEndCap) {
+            const otFreeSlots = this.subtractBusyIntervals(
+              [{ start: otWindowStart, end: dayEndCap }],
+              busyCombined
+            );
+            for (const slot of otFreeSlots) {
+              const segStart = Math.max(otWindowStart, slot.start);
+              const avail = slot.end - segStart;
+              if (avail <= 0) continue;
+              const take = Math.min(remaining, avail);
+              const segEnd = segStart + take;
+              allocatedSegments.push({ start: segStart, end: segEnd });
+              if (firstStart === null) firstStart = segStart;
+              lastEnd = segEnd;
+              remaining -= take;
+              cursor = segEnd;
+              if (remaining <= 0) break;
+            }
+          }
+
+          if (remaining > 0) {
+            if (firstStart === null) firstStart = Math.min(lastWorkEnd, dayEndCap);
+            lastEnd = dayEndCap;
+            const segStartFallback = Math.min(Math.max(otWindowStart, lastWorkEnd), dayEndCap - 1000);
+            if (dayEndCap > segStartFallback) {
+              allocatedSegments.push({ start: segStartFallback, end: dayEndCap });
+            }
+            remaining = 0;
+          }
+          break;
+        }
+
+        if (usedToday && !overflowDates.includes(dLabel)) {
+          overflowDates.push(dLabel);
         }
         currentDay = addDays(currentDay, 1);
         cursor = currentDay.getTime();
@@ -4977,7 +5141,10 @@ export const storageService = {
       start: firstStart,
       end: lastEnd,
       allocatedSegments,
-      overflowDates
+      overflowDates,
+      overtimeDates,
+      under22hOverflowDates,
+      otMsByDate
     };
   },
 
@@ -5109,7 +5276,8 @@ export const storageService = {
       if (calc.unresolvedBrokenMachines.length > 0) return;
 
       const rangeStart = Math.max(po.plannedStartTime!, now);
-      const segments = this.clipRangeToWorkingIntervals(rangeStart, po.expectedCompletionTime!, po.stageId!, shiftConfigs);
+      const includeOt = po.capacityOverflowMode === 'OVERTIME_SAME_DAY' || Boolean(po.overtimeDates && po.overtimeDates.length > 0);
+      const segments = this.clipRangeToWorkingIntervals(rangeStart, po.expectedCompletionTime!, po.stageId!, shiftConfigs, includeOt);
       if (segments.length === 0) return;
 
       if (calc.blocks.length > 1) {
@@ -5336,7 +5504,8 @@ export const storageService = {
     selectedLaserPartIds?: string[], 
     customNote?: string, 
     excelRequiredDate?: number,
-    isRMA?: boolean
+    isRMA?: boolean,
+    capacityOverflowMode: 'ROLLOVER_NEXT_DAY' | 'OVERTIME_SAME_DAY' = 'ROLLOVER_NEXT_DAY'
   ) {
     if (isRMA && idPrefix === "PO") {
       idPrefix = "PO-RMA";
@@ -5353,12 +5522,31 @@ export const storageService = {
       excelRequiredDate,
       undefined,
       undefined,
-      isRMA
+      isRMA,
+      capacityOverflowMode
     );
     if (plannedStartTime) {
       const deadlines = this.getPOTargetDeadlines();
       deadlines[masterPo.id] = plannedStartTime;
       this.savePOTargetDeadlines(deadlines);
+    }
+    if (capacityOverflowMode === 'OVERTIME_SAME_DAY' || (masterPo.overtimeDates && masterPo.overtimeDates.length > 0) || (masterPo.capacityOverflowDates && masterPo.capacityOverflowDates.length > 0)) {
+      const modes = this.getPOOverflowModes();
+      modes[masterPo.id] = {
+        mode: capacityOverflowMode,
+        overflowDates: masterPo.capacityOverflowDates,
+        overtimeDates: masterPo.overtimeDates
+      };
+      allChildPOs.forEach(cp => {
+        if (cp.capacityOverflowMode === 'OVERTIME_SAME_DAY' || (cp.overtimeDates && cp.overtimeDates.length > 0) || (cp.capacityOverflowDates && cp.capacityOverflowDates.length > 0)) {
+          modes[cp.id] = {
+            mode: cp.capacityOverflowMode || capacityOverflowMode,
+            overflowDates: cp.capacityOverflowDates,
+            overtimeDates: cp.overtimeDates
+          };
+        }
+      });
+      this.savePOOverflowModes(modes);
     }
     const pos = this.getProductionOrders();
     const updatedPOs = [masterPo, ...allChildPOs, ...pos];
@@ -5428,7 +5616,8 @@ export const storageService = {
       allChildPOs.forEach(cp => {
         if (!cp.stageId || !cp.plannedStartTime || !cp.expectedCompletionTime) return;
         if (cp.machineWarning && cp.machineWarning.includes('chưa có máy thay thế')) return;
-        const segments = this.clipRangeToWorkingIntervals(cp.plannedStartTime, cp.expectedCompletionTime, cp.stageId, shiftConfigs);
+        const includeOt = cp.capacityOverflowMode === 'OVERTIME_SAME_DAY' || Boolean(cp.overtimeDates && cp.overtimeDates.length > 0);
+        const segments = this.clipRangeToWorkingIntervals(cp.plannedStartTime, cp.expectedCompletionTime, cp.stageId, shiftConfigs, includeOt);
         if (segments.length === 0) return;
         const cpQty = Math.max(0, (cp.targetQuantity || 0) - (cp.producedQuantity || 0));
         const cpSteps = norms.filter(n => n.stageId === cp.stageId && n.partId.trim().toUpperCase() === cp.partId.trim().toUpperCase());
@@ -5483,7 +5672,13 @@ export const storageService = {
     return newMasterPOs;
   },
 
-  previewMasterPOSchedule(modelId: string, quantity: number, targetCompletionTime?: number, customLeadTime?: number): {
+  previewMasterPOSchedule(
+    modelId: string,
+    quantity: number,
+    targetCompletionTime?: number,
+    customLeadTime?: number,
+    capacityOverflowMode: 'ROLLOVER_NEXT_DAY' | 'OVERTIME_SAME_DAY' = 'ROLLOVER_NEXT_DAY'
+  ): {
     plannedStartTime: number;
     expectedCompletionTime: number;
     childMaxEnd: number;
@@ -5493,27 +5688,61 @@ export const storageService = {
     brokenWarnings: string[];
     redirectedMachines: { from: string; to: string; reason?: string }[];
     capacityOverflowDates: string[];
+    overtimeDates: string[];
+    under22hOverflowDates: string[];
+    hasUnder22hOverflow: boolean;
   } {
-    const {
-      masterPo,
-      childMaxEnd,
-      isLate,
-      blockedByQueue,
-      unblockedPlannedStartTime,
-      brokenWarnings,
-      redirectedMachines,
-      capacityOverflowDates
-    } = this.calculateMasterPOSchedule(modelId, quantity, targetCompletionTime, customLeadTime, "PO");
+    const res = this.calculateMasterPOSchedule(
+      modelId,
+      quantity,
+      targetCompletionTime,
+      customLeadTime,
+      "PO",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      capacityOverflowMode
+    );
+    let hasUnder22hOverflow = res.hasUnder22hOverflow;
+    let under22hDates = res.under22hOverflowDates;
+    if (!hasUnder22hOverflow && capacityOverflowMode === 'OVERTIME_SAME_DAY') {
+      const baseline = this.calculateMasterPOSchedule(
+        modelId,
+        quantity,
+        targetCompletionTime,
+        customLeadTime,
+        "PO",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        'ROLLOVER_NEXT_DAY'
+      );
+      if (baseline.hasUnder22hOverflow) {
+        hasUnder22hOverflow = true;
+        under22hDates = baseline.under22hOverflowDates;
+      }
+    }
     return {
-      plannedStartTime: masterPo.plannedStartTime || Date.now(),
-      expectedCompletionTime: masterPo.expectedCompletionTime || Date.now(),
-      childMaxEnd: childMaxEnd || masterPo.expectedCompletionTime || Date.now(),
-      isLate: Boolean(isLate),
-      blockedByQueue: Boolean(blockedByQueue),
-      unblockedPlannedStartTime,
-      brokenWarnings: brokenWarnings || [],
-      redirectedMachines: redirectedMachines || [],
-      capacityOverflowDates: capacityOverflowDates || []
+      plannedStartTime: res.masterPo.plannedStartTime || Date.now(),
+      expectedCompletionTime: res.masterPo.expectedCompletionTime || Date.now(),
+      childMaxEnd: res.childMaxEnd || res.masterPo.expectedCompletionTime || Date.now(),
+      isLate: Boolean(res.isLate),
+      blockedByQueue: Boolean(res.blockedByQueue),
+      unblockedPlannedStartTime: res.unblockedPlannedStartTime,
+      brokenWarnings: res.brokenWarnings || [],
+      redirectedMachines: res.redirectedMachines || [],
+      capacityOverflowDates: res.capacityOverflowDates || [],
+      overtimeDates: res.overtimeDates || [],
+      under22hOverflowDates: under22hDates || [],
+      hasUnder22hOverflow
     };
   },
 
@@ -5542,7 +5771,8 @@ export const storageService = {
       machineStatuses?: MachineStatusConfig[];
       occupiedMap?: Map<string, { start: number; end: number }[]>;
     },
-    isRMA?: boolean
+    isRMA?: boolean,
+    capacityOverflowMode: 'ROLLOVER_NEXT_DAY' | 'OVERTIME_SAME_DAY' = 'ROLLOVER_NEXT_DAY'
   ) {
     const isOddPO = Array.isArray(selectedLaserPartIds) && selectedLaserPartIds.length > 0;
     if (isOddPO && idPrefix === "PO") {
@@ -5846,6 +6076,8 @@ export const storageService = {
       const outChildPOs: ProductionOrder[] = [];
       const partStageFinishTime = new Map<string, Map<StageId, number>>();
       const passOccupied = new Map<string, { start: number; end: number }[]>();
+      const passUnder22hDates = new Set<string>();
+      const passOtMsByDate: Record<string, number> = {};
       if (!ignoreOccupied) {
         baseOccupiedMap.forEach((arr, key) => {
           passOccupied.set(key, arr.map(item => ({ ...item })));
@@ -5874,7 +6106,7 @@ export const storageService = {
         stageId: StageId,
         machineKeys: string[],
         skipReserve: boolean = false
-      ): { start: number; end: number; overflowDates: string[] } => {
+      ): { start: number; end: number; overflowDates: string[]; overtimeDates: string[] } => {
         const keys = machineKeys.length > 0 ? machineKeys : ['__default__'];
         const res = this.scheduleTaskWithMachineQueue(
           readyTime,
@@ -5882,8 +6114,13 @@ export const storageService = {
           stageId,
           keys,
           shiftConfigs,
-          passOccupied
+          passOccupied,
+          capacityOverflowMode
         );
+        res.under22hOverflowDates.forEach(d => passUnder22hDates.add(d));
+        Object.keys(res.otMsByDate).forEach(d => {
+          passOtMsByDate[d] = (passOtMsByDate[d] || 0) + (res.otMsByDate[d] || 0);
+        });
         if (!skipReserve && res.allocatedSegments.length > 0) {
           keys.forEach(k => {
             const mapKey = `${stageId}::${k}`;
@@ -5892,7 +6129,7 @@ export const storageService = {
             passOccupied.set(mapKey, arr);
           });
         }
-        return { start: res.start, end: res.end, overflowDates: res.overflowDates };
+        return { start: res.start, end: res.end, overflowDates: res.overflowDates, overtimeDates: res.overtimeDates };
       };
 
       const applyMachineMeta = (
@@ -5902,7 +6139,8 @@ export const storageService = {
           redirectedMachines: { from: string; to: string; reason?: string }[];
           unresolvedBrokenMachines: { name: string; reason?: string }[];
         },
-        overflowDates: string[]
+        overflowDates: string[],
+        overtimeDates: string[]
       ) => {
         if (calc.assignedMachines.length > 0) p.assignedMachines = calc.assignedMachines;
         else delete p.assignedMachines;
@@ -5912,6 +6150,12 @@ export const storageService = {
 
         if (overflowDates.length > 0) p.capacityOverflowDates = overflowDates;
         else delete p.capacityOverflowDates;
+
+        if (overtimeDates.length > 0) p.overtimeDates = overtimeDates;
+        else delete p.overtimeDates;
+
+        if (capacityOverflowMode === 'OVERTIME_SAME_DAY') p.capacityOverflowMode = 'OVERTIME_SAME_DAY';
+        else delete p.capacityOverflowMode;
 
         if (calc.unresolvedBrokenMachines.length > 0) {
           const desc = calc.unresolvedBrokenMachines
@@ -5945,7 +6189,7 @@ export const storageService = {
           const secsPerUnit = getIndividualLaserSecs(p.partId);
           durationMs = qtyNeeded * secsPerUnit * 1000;
         }
-        const { start, end, overflowDates } = scheduleOnMachines(
+        const { start, end, overflowDates, overtimeDates } = scheduleOnMachines(
           globalStart,
           durationMs,
           'LASER',
@@ -5954,7 +6198,7 @@ export const storageService = {
         );
         p.plannedStartTime = start;
         p.expectedCompletionTime = end;
-        applyMachineMeta(p, calcMeta, overflowDates);
+        applyMachineMeta(p, calcMeta, overflowDates, overtimeDates);
         recordFinish(p, end);
         outChildPOs.push(p);
       });
@@ -5969,7 +6213,7 @@ export const storageService = {
         const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
         const steps = findNormStepsByPart(p.partId, 'BENDING');
         const calc = calculateStageStepDuration(steps, qtyNeeded, 'BENDING', machineStatuses);
-        const { start, end, overflowDates } = scheduleOnMachines(
+        const { start, end, overflowDates, overtimeDates } = scheduleOnMachines(
           readyTime,
           calc.durationSec * 1000,
           'BENDING',
@@ -5978,7 +6222,7 @@ export const storageService = {
         );
         p.plannedStartTime = start;
         p.expectedCompletionTime = end;
-        applyMachineMeta(p, calc, overflowDates);
+        applyMachineMeta(p, calc, overflowDates, overtimeDates);
         recordFinish(p, end);
         outChildPOs.push(p);
       });
@@ -6027,7 +6271,7 @@ export const storageService = {
           const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
           const steps = findNormStepsByPart(p.partId, 'WELDING');
           const calc = calculateStageStepDuration(steps, qtyNeeded, 'WELDING', machineStatuses);
-          const { start, end, overflowDates } = scheduleOnMachines(
+          const { start, end, overflowDates, overtimeDates } = scheduleOnMachines(
             readyTime,
             calc.durationSec * 1000,
             'WELDING',
@@ -6036,7 +6280,7 @@ export const storageService = {
           );
           p.plannedStartTime = start;
           p.expectedCompletionTime = end;
-          applyMachineMeta(p, calc, overflowDates);
+          applyMachineMeta(p, calc, overflowDates, overtimeDates);
           recordFinish(p, end);
           outChildPOs.push(p);
           scheduledWeldingIds.add(po.id);
@@ -6083,7 +6327,7 @@ export const storageService = {
         const qtyNeeded = Math.max(0, p.targetQuantity - (p.producedQuantity || 0));
         const steps = findNormStepsByPart(p.partId, 'PAINTING');
         const calc = calculateStageStepDuration(steps, qtyNeeded, 'PAINTING', machineStatuses);
-        const { start, end, overflowDates } = scheduleOnMachines(
+        const { start, end, overflowDates, overtimeDates } = scheduleOnMachines(
           readyTime,
           calc.durationSec * 1000,
           'PAINTING',
@@ -6092,7 +6336,7 @@ export const storageService = {
         );
         p.plannedStartTime = start;
         p.expectedCompletionTime = end;
-        applyMachineMeta(p, calc, overflowDates);
+        applyMachineMeta(p, calc, overflowDates, overtimeDates);
         recordFinish(p, end);
         outChildPOs.push(p);
       });
@@ -6105,16 +6349,20 @@ export const storageService = {
         ? Math.min(...outChildPOs.filter(p => p.plannedStartTime).map(p => p.plannedStartTime!))
         : globalStart;
 
-      return { outChildPOs, maxEnd, minStart: actualMinStart };
+      return {
+        outChildPOs,
+        maxEnd,
+        minStart: actualMinStart,
+        under22hOverflowDates: Array.from(passUnder22hDates),
+        otMsByDate: passOtMsByDate
+      };
     };
 
     // Backward scheduling constrained >= timestamp:
     // Thời gian mong muốn hoàn thành là mốc kết thúc của PO con cuối cùng (maxEnd) và lùi ngược lại để tính ngày bắt đầu chính xác.
     const solveBackward = (ignoreOccupied: boolean) => {
       const fwd = runForwardPass(timestamp, ignoreOccupied);
-      let sChildPOs: ProductionOrder[] = fwd.outChildPOs;
-      let sStart = fwd.minStart;
-      let sEnd = fwd.maxEnd;
+      let bestPass = fwd;
 
       if (targetCompletionTime) {
         const effectiveTarget = targetCompletionTime >= fwd.maxEnd
@@ -6127,22 +6375,57 @@ export const storageService = {
           for (let i = 0; i < 36; i++) {
             if (high - low <= 1000) break;
             const mid = low + Math.floor((high - low) / 2);
-            const { outChildPOs, maxEnd, minStart } = runForwardPass(mid, ignoreOccupied);
-            if (maxEnd <= effectiveTarget) {
-              sChildPOs = outChildPOs;
-              sStart = minStart;
-              sEnd = maxEnd;
+            const attempt = runForwardPass(mid, ignoreOccupied);
+            if (attempt.maxEnd <= effectiveTarget) {
+              bestPass = attempt;
               low = mid + 1;
             } else {
               high = mid - 1;
             }
           }
+
+          // Tránh dồn giờ làm việc hành chính của ngày bắt đầu sang tăng ca chỉ vì lùi quá sát cuối ca
+          if (capacityOverflowMode === 'OVERTIME_SAME_DAY' && bestPass.minStart > timestamp) {
+            const startDayStr = format(new Date(bestPass.minStart), 'dd/MM');
+            const curStartOt = bestPass.otMsByDate[startDayStr] || 0;
+            if (curStartOt > 0) {
+              const dayFloor = Math.max(timestamp, startOfDay(new Date(bestPass.minStart)).getTime());
+              if (dayFloor < bestPass.minStart) {
+                const floorAttempt = runForwardPass(dayFloor, ignoreOccupied);
+                const minOt = floorAttempt.otMsByDate[startDayStr] || 0;
+                if (floorAttempt.maxEnd <= effectiveTarget && minOt < curStartOt) {
+                  let rLow = dayFloor;
+                  let rHigh = bestPass.minStart;
+                  let refined = floorAttempt;
+                  for (let j = 0; j < 24; j++) {
+                    if (rHigh - rLow <= 60000) break;
+                    const rMid = rLow + Math.floor((rHigh - rLow) / 2);
+                    const rAttempt = runForwardPass(rMid, ignoreOccupied);
+                    const rOt = rAttempt.otMsByDate[startDayStr] || 0;
+                    if (rAttempt.maxEnd <= effectiveTarget && rOt <= minOt) {
+                      refined = rAttempt;
+                      rLow = rMid + 1;
+                    } else {
+                      rHigh = rMid - 1;
+                    }
+                  }
+                  bestPass = refined;
+                }
+              }
+            }
+          }
         }
       }
-      return { fwd, bestChildPOs: sChildPOs, bestStart: sStart, bestEnd: sEnd };
+      return {
+        fwd,
+        bestChildPOs: bestPass.outChildPOs,
+        bestStart: bestPass.minStart,
+        bestEnd: bestPass.maxEnd,
+        under22hOverflowDates: bestPass.under22hOverflowDates
+      };
     };
 
-    const { bestChildPOs, bestStart, bestEnd } = solveBackward(false);
+    const { bestChildPOs, bestStart, bestEnd, under22hOverflowDates } = solveBackward(false);
     const isLate = Boolean(targetCompletionTime && bestEnd > targetCompletionTime);
 
     let blockedByQueue = false;
@@ -6158,18 +6441,21 @@ export const storageService = {
     const brokenSet = new Set<string>();
     const redirectedMap = new Map<string, { from: string; to: string; reason?: string }>();
     const overflowSet = new Set<string>();
+    const overtimeSet = new Set<string>();
     const assignedSet = new Set<string>();
 
     bestChildPOs.forEach(cp => {
       if (cp.machineWarning) brokenSet.add(cp.machineWarning);
       (cp.redirectedMachines || []).forEach(r => redirectedMap.set(`${r.from}->${r.to}`, r));
       (cp.capacityOverflowDates || []).forEach(d => overflowSet.add(d));
+      (cp.overtimeDates || []).forEach(d => overtimeSet.add(d));
       (cp.assignedMachines || []).forEach(m => assignedSet.add(m));
     });
 
     const brokenWarnings = Array.from(brokenSet);
     const redirectedMachines = Array.from(redirectedMap.values());
     const capacityOverflowDates = Array.from(overflowSet);
+    const overtimeDates = Array.from(overtimeSet);
 
     const masterPo: ProductionOrder = {
       id: masterPoId,
@@ -6190,6 +6476,8 @@ export const storageService = {
       assignedMachines: assignedSet.size > 0 ? Array.from(assignedSet) : undefined,
       redirectedMachines: redirectedMachines.length > 0 ? redirectedMachines : undefined,
       capacityOverflowDates: capacityOverflowDates.length > 0 ? capacityOverflowDates : undefined,
+      capacityOverflowMode: capacityOverflowMode === 'OVERTIME_SAME_DAY' ? 'OVERTIME_SAME_DAY' : undefined,
+      overtimeDates: overtimeDates.length > 0 ? overtimeDates : undefined,
       machineWarning: brokenWarnings.length > 0 ? brokenWarnings.join(' | ') : undefined
     };
     return {
@@ -6202,7 +6490,10 @@ export const storageService = {
       targetCompletionTime,
       brokenWarnings,
       redirectedMachines,
-      capacityOverflowDates
+      capacityOverflowDates,
+      overtimeDates,
+      under22hOverflowDates,
+      hasUnder22hOverflow: under22hOverflowDates.length > 0
     };
   },
 
@@ -6299,13 +6590,15 @@ export const storageService = {
     redirectedMachines: { from: string; to: string; reason?: string }[];
     unresolvedBrokenMachines: { name: string; reason?: string }[];
     capacityOverflowDates: string[];
+    overtimeDates: string[];
   } {
     if (!po.stageId) {
       return {
         assignedMachines: po.assignedMachines || [],
         redirectedMachines: po.redirectedMachines || [],
         unresolvedBrokenMachines: [],
-        capacityOverflowDates: po.capacityOverflowDates || []
+        capacityOverflowDates: po.capacityOverflowDates || [],
+        overtimeDates: po.overtimeDates || []
       };
     }
 
@@ -6354,7 +6647,8 @@ export const storageService = {
       assignedMachines: calc.assignedMachines.length > 0 ? calc.assignedMachines : (po.assignedMachines || []),
       redirectedMachines: calc.redirectedMachines,
       unresolvedBrokenMachines: calc.unresolvedBrokenMachines,
-      capacityOverflowDates: po.capacityOverflowDates || []
+      capacityOverflowDates: po.capacityOverflowDates || [],
+      overtimeDates: po.overtimeDates || []
     };
   },
 
@@ -6469,9 +6763,15 @@ export const storageService = {
     let unresolvedBrokenSubPOs = 0;
     let overflowSubPOs = 0;
 
+    const masterOverflowModes = this.getPOOverflowModes();
+    let overflowModesChanged = false;
+
     for (const master of activeMasters) {
       const children = childrenByMaster.get(master.id) || [];
       if (children.length === 0) continue;
+
+      const masterOverflowMode: 'ROLLOVER_NEXT_DAY' | 'OVERTIME_SAME_DAY' =
+        master.capacityOverflowMode || masterOverflowModes[master.id]?.mode || 'ROLLOVER_NEXT_DAY';
 
       const modelId = master.partId;
       const targetCompletionTime = deadlines[master.id] || master.excelRequiredDate || master.expectedCompletionTime;
@@ -6567,6 +6867,7 @@ export const storageService = {
           assignedMachines?: string[];
           redirectedMachines?: { from: string; to: string; reason?: string }[];
           capacityOverflowDates?: string[];
+          overtimeDates?: string[];
           machineWarning?: string;
           machineKeys: string[];
           allocatedSegments: { start: number; end: number }[];
@@ -6621,7 +6922,8 @@ export const storageService = {
           }
 
           const skipReserve = calcMeta.unresolvedBrokenMachines.length > 0;
-          const res = this.scheduleTaskWithMachineQueue(readyTime, durationMs, stageId, machineKeys, shiftConfigs, passOccupied);
+          const childMode = c.capacityOverflowMode || masterOverflowMode;
+          const res = this.scheduleTaskWithMachineQueue(readyTime, durationMs, stageId, machineKeys, shiftConfigs, passOccupied, childMode);
           if (!skipReserve && res.allocatedSegments.length > 0) {
             machineKeys.forEach(k => {
               const mapKey = `${stageId}::${k}`;
@@ -6641,6 +6943,7 @@ export const storageService = {
             assignedMachines: calcMeta.assignedMachines.length > 0 ? calcMeta.assignedMachines : undefined,
             redirectedMachines: calcMeta.redirectedMachines.length > 0 ? calcMeta.redirectedMachines : undefined,
             capacityOverflowDates: res.overflowDates.length > 0 ? res.overflowDates : undefined,
+            overtimeDates: res.overtimeDates.length > 0 ? res.overtimeDates : undefined,
             machineWarning: warning,
             machineKeys,
             allocatedSegments: res.allocatedSegments,
@@ -6777,6 +7080,7 @@ export const storageService = {
       const masterAssigned = new Set<string>();
       const masterRedirected = new Map<string, { from: string; to: string; reason?: string }>();
       const masterOverflow = new Set<string>();
+      const masterOvertime = new Set<string>();
       const masterWarnings = new Set<string>();
 
       children.forEach(c => {
@@ -6784,6 +7088,8 @@ export const storageService = {
         if (!res) return;
         c.plannedStartTime = res.plannedStartTime;
         c.expectedCompletionTime = res.expectedCompletionTime;
+        if (masterOverflowMode === 'OVERTIME_SAME_DAY') c.capacityOverflowMode = 'OVERTIME_SAME_DAY';
+        else delete c.capacityOverflowMode;
         if (res.assignedMachines) {
           c.assignedMachines = res.assignedMachines;
           res.assignedMachines.forEach(m => masterAssigned.add(m));
@@ -6804,6 +7110,12 @@ export const storageService = {
         } else {
           delete c.capacityOverflowDates;
         }
+        if (res.overtimeDates) {
+          c.overtimeDates = res.overtimeDates;
+          res.overtimeDates.forEach(d => masterOvertime.add(d));
+        } else {
+          delete c.overtimeDates;
+        }
         if (res.machineWarning) {
           c.machineWarning = res.machineWarning;
           masterWarnings.add(res.machineWarning);
@@ -6821,6 +7133,15 @@ export const storageService = {
           });
         }
 
+        if (masterOverflowMode === 'OVERTIME_SAME_DAY' || c.capacityOverflowDates || c.overtimeDates) {
+          masterOverflowModes[c.id] = {
+            mode: masterOverflowMode,
+            overflowDates: c.capacityOverflowDates,
+            overtimeDates: c.overtimeDates
+          };
+          overflowModesChanged = true;
+        }
+
         updatedSubPOs++;
         changedPOs.push(c);
       });
@@ -6830,10 +7151,25 @@ export const storageService = {
       master.assignedMachines = masterAssigned.size > 0 ? Array.from(masterAssigned) : undefined;
       master.redirectedMachines = masterRedirected.size > 0 ? Array.from(masterRedirected.values()) : undefined;
       master.capacityOverflowDates = masterOverflow.size > 0 ? Array.from(masterOverflow) : undefined;
+      master.overtimeDates = masterOvertime.size > 0 ? Array.from(masterOvertime) : undefined;
+      master.capacityOverflowMode = masterOverflowMode === 'OVERTIME_SAME_DAY' ? 'OVERTIME_SAME_DAY' : undefined;
       master.machineWarning = masterWarnings.size > 0 ? Array.from(masterWarnings).join(' | ') : undefined;
+
+      if (masterOverflowMode === 'OVERTIME_SAME_DAY' || master.capacityOverflowDates || master.overtimeDates) {
+        masterOverflowModes[master.id] = {
+          mode: masterOverflowMode,
+          overflowDates: master.capacityOverflowDates,
+          overtimeDates: master.overtimeDates
+        };
+        overflowModesChanged = true;
+      }
 
       updatedMasters++;
       changedPOs.push(master);
+    }
+
+    if (overflowModesChanged) {
+      this.savePOOverflowModes(masterOverflowModes);
     }
 
     if (changedPOs.length > 0) {
@@ -6973,8 +7309,15 @@ export const storageService = {
       console.error('[PO Rollback] Lỗi khi tạo backup PO trước khi xóa:', err);
     }
 
-    // 2. Xóa khỏi danh sách PO hoạt động
+    // 2. Xóa khỏi danh sách PO hoạt động & dọn metadata overflow mode
     const filtered = pos.filter(p => p.id !== id && p.masterPoId !== id);
+    try {
+      const modes = this.getPOOverflowModes();
+      let modesDirty = false;
+      if (modes[id]) { delete modes[id]; modesDirty = true; }
+      children.forEach(c => { if (modes[c.id]) { delete modes[c.id]; modesDirty = true; } });
+      if (modesDirty) this.savePOOverflowModes(modes);
+    } catch {}
     this.saveProductionOrders(filtered);
     deletePOFromSupabase(id);
 
@@ -7580,6 +7923,7 @@ export const storageService = {
         STORAGE_KEYS.SHIFT_CONFIGS,
         STORAGE_KEYS.MACHINE_STATUSES,
         STORAGE_KEYS.PO_TARGET_DEADLINES,
+        STORAGE_KEYS.PO_OVERFLOW_MODES,
         STORAGE_KEYS.LABEL_SETTINGS,
         STORAGE_KEYS.TRANSFORMATIONS,
         STORAGE_KEYS.LASER_NESTING,
@@ -8417,6 +8761,7 @@ export const storageService = {
         STORAGE_KEYS.SHIFT_CONFIGS,
         STORAGE_KEYS.MACHINE_STATUSES,
         STORAGE_KEYS.PO_TARGET_DEADLINES,
+        STORAGE_KEYS.PO_OVERFLOW_MODES,
         STORAGE_KEYS.LABEL_SETTINGS,
         STORAGE_KEYS.TRANSFORMATIONS,
         STORAGE_KEYS.GLAZING_CONFIGS,

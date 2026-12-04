@@ -487,7 +487,7 @@ export const exportDetailedProductionPlan = (
     };
 
     const capacityEvents: {
-      type: 'BROKEN' | 'REDIRECT' | 'ROLLOVER' | 'OVERLOAD';
+      type: 'BROKEN' | 'REDIRECT' | 'ROLLOVER' | 'OVERLOAD' | 'OVERTIME';
       model: string;
       partName: string;
       machine: string;
@@ -505,6 +505,7 @@ export const exportDetailedProductionPlan = (
       modelDisplayLabel: string;
       orderDate: number;
       subPOs: ProductionOrder[];
+      capacityOverflowMode?: 'ROLLOVER_NEXT_DAY' | 'OVERTIME_SAME_DAY';
       glazingDateStr?: string;
       glazingComponents?: { partId: string; partName: string; norm: number }[];
       glazingProducedQuantities?: Record<string, number>;
@@ -628,6 +629,11 @@ export const exportDetailedProductionPlan = (
           const planQty = master.targetQuantity;
           const modelDisplayLabel = `${modelName} (${planQty})`;
           const orderDate = masterTs;
+          const hasSubOvertime = subOrders.some(s => s.capacityOverflowMode === 'OVERTIME_SAME_DAY' || Boolean(s.overtimeDates && s.overtimeDates.length > 0));
+          const unitMode: 'ROLLOVER_NEXT_DAY' | 'OVERTIME_SAME_DAY' | undefined =
+            master.capacityOverflowMode === 'OVERTIME_SAME_DAY' || hasSubOvertime
+              ? 'OVERTIME_SAME_DAY'
+              : master.capacityOverflowMode;
           stagePlanUnits.push({
             planId: master.id,
             modelId: master.partId,
@@ -635,7 +641,8 @@ export const exportDetailedProductionPlan = (
             planQty,
             modelDisplayLabel,
             orderDate,
-            subPOs: subOrders
+            subPOs: subOrders,
+            capacityOverflowMode: unitMode
           });
         }
       });
@@ -653,6 +660,10 @@ export const exportDetailedProductionPlan = (
           if (!stagePlanUnits.some(u => u.planId === po.id)) {
             const modelName = findPart(po.partId)?.name || po.partId;
             const planQty = po.targetQuantity;
+            const unitMode: 'ROLLOVER_NEXT_DAY' | 'OVERTIME_SAME_DAY' | undefined =
+              po.capacityOverflowMode === 'OVERTIME_SAME_DAY' || Boolean(po.overtimeDates && po.overtimeDates.length > 0)
+                ? 'OVERTIME_SAME_DAY'
+                : po.capacityOverflowMode;
             stagePlanUnits.push({
               planId: po.id,
               modelId: po.partId,
@@ -660,7 +671,8 @@ export const exportDetailedProductionPlan = (
               planQty,
               modelDisplayLabel: `${modelName} (${planQty})`,
               orderDate: ts,
-              subPOs: [po]
+              subPOs: [po],
+              capacityOverflowMode: unitMode
             });
           }
         }
@@ -951,7 +963,63 @@ export const exportDetailedProductionPlan = (
             return;
           }
 
-          // Có định mức từng bước theo máy -> phân bổ theo năng lực thực tế từng máy mỗi ngày
+          // Có định mức từng bước theo máy -> kiểm tra chế độ Tăng ca giữ trong ngày (<22h) hoặc dời ngày (>100%)
+          const repStageSecForUnit = stageShiftConfig
+            ? storageService.getStageRepresentativeDailySeconds(stageInfo.id, allShiftConfigs)
+            : 24 * 3600;
+          const isUnder22hStageForUnit = repStageSecForUnit > 0 && repStageSecForUnit < 22 * 3600;
+
+          if (planUnit.capacityOverflowMode === 'OVERTIME_SAME_DAY' && isUnder22hStageForUnit) {
+            let targetIdx = dIdx;
+            while (targetIdx < dayDates.length) {
+              const targetDate = dayDates[targetIdx];
+              const stageAvail = stageShiftConfig
+                ? storageService.getStageDailyAvailableSeconds(targetDate, stageInfo.id, allShiftConfigs)
+                : 8 * 3600;
+              if (stageAvail > 0) {
+                const targetStr = format(targetDate, 'dd/MM/yyyy');
+                allocatedProdPerDay[targetIdx] += remToAlloc;
+                const overloadedMachines: string[] = [];
+                let maxPctOnDay = 0;
+
+                machineDemandBlocks.forEach(b => {
+                  const availOnDay = storageService.getMachineDailyAvailableSeconds(stageInfo.id, b.machineKey, targetDate, allShiftConfigs, allMachineStatuses);
+                  addMachineUsedSec(b.machineKey, b.machineDisplay, targetDate, remToAlloc * b.timeSec);
+                  if (availOnDay > 0) {
+                    const totalUsed = machineDailyUsedSec.get(`${b.machineKey}::${format(targetDate, 'yyyy-MM-dd')}`) || 0;
+                    const pct = Math.round((totalUsed / availOnDay) * 100);
+                    if (pct > 100) {
+                      overloadedMachines.push(b.machineDisplay || b.machineKey);
+                      if (pct > maxPctOnDay) maxPctOnDay = pct;
+                    }
+                  }
+                });
+
+                if (overloadedMachines.length > 0) {
+                  isOverloadCell[targetIdx] = true;
+                  capacityEvents.push({
+                    type: 'OVERTIME',
+                    model: planUnit.modelDisplayLabel,
+                    partName: p.partName,
+                    machine: Array.from(new Set(overloadedMachines)).join(', '),
+                    fromDate: targetStr,
+                    toDate: `${targetStr} (Tăng ca trong ngày)`,
+                    qty: remToAlloc,
+                    detail: `Tăng ca giữ trong ngày ${targetStr} — tổng tải đạt ${maxPctOnDay}% (>100%)`
+                  });
+                }
+                remToAlloc = 0;
+                break;
+              }
+              targetIdx++;
+            }
+            if (remToAlloc > 0) {
+              allocatedProdPerDay[dIdx] += remToAlloc;
+              isOverloadCell[dIdx] = true;
+            }
+            return;
+          }
+
           let tIdx = dIdx;
           let overflowBottleneckMachines: string[] = [];
           let overflowDueToOffDay = false;
@@ -1382,9 +1450,11 @@ export const exportDetailedProductionPlan = (
             ? 'MÁY HƯ'
             : ev.type === 'OVERLOAD'
               ? 'VƯỢT QUỸ GIỜ'
-              : ev.type === 'ROLLOVER'
-                ? 'DỜI NGÀY'
-                : 'CHUYỂN MÁY';
+              : ev.type === 'OVERTIME'
+                ? 'TĂNG CA (>100%)'
+                : ev.type === 'ROLLOVER'
+                  ? 'DỜI NGÀY'
+                  : 'CHUYỂN MÁY';
           const eRow: any[] = [
             typeLabel,
             ev.model,

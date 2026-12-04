@@ -603,7 +603,7 @@ function UserFormModal({ title, initialData, isEditing = false, onClose, onSave 
   const [canInstantInboundQR, setCanInstantInboundQR] = useState<boolean>(initialData?.canInstantInboundQR ?? (initialData?.role === 'ADMIN' ? true : false));
   const [allowedViews, setAllowedViews] = useState<View[]>(() => {
     if (initialData?.allowedViews) return [...initialData.allowedViews];
-    return ['dashboard', 'produce', 'inbound'];
+    return ['dashboard', 'produce', 'inbound', 'po'];
   });
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -623,7 +623,7 @@ function UserFormModal({ title, initialData, isEditing = false, onClose, onSave 
     if (preset === 'ALL') {
       setAllowedViews(AVAILABLE_TABS.map(t => t.key));
     } else if (preset === 'WAREHOUSE') {
-      setAllowedViews(['produce', 'inbound', 'laser_inbound', 'welding_inbound', 'labels']);
+      setAllowedViews(['produce', 'inbound', 'laser_inbound', 'welding_inbound', 'labels', 'po']);
     } else if (preset === 'PLANNING') {
       setAllowedViews(['dashboard', 'po', 'odd_po', 'norms', 'working_hours', 'glazing']);
     } else if (preset === 'NONE') {
@@ -1028,7 +1028,14 @@ function UserFormModal({ title, initialData, isEditing = false, onClose, onSave 
                           {TAB_ICONS[tab.key] || <Layers size={16} />}
                         </div>
                         <div className="truncate">
-                          <div className="text-xs font-bold text-gray-900 truncate">{tab.label}</div>
+                          <div className="text-xs font-bold text-gray-900 truncate flex items-center gap-1.5">
+                            <span className="truncate">{tab.label}</span>
+                            {tab.key === 'po' && username.trim().toLowerCase() !== 'totruong' && (
+                              <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 shrink-0">
+                                Chỉ xem
+                              </span>
+                            )}
+                          </div>
                           <div className="text-[10px] text-gray-400 truncate">{tab.description}</div>
                         </div>
                       </div>

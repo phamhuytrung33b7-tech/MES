@@ -1182,6 +1182,16 @@ export default function App() {
     const currentParts = storageService.getParts();
     setParts(currentParts);
     setSelectedPart(prev => (!prev && currentParts.length > 0 ? currentParts[0].id : prev));
+    const latestUser = storageService.getCurrentUser();
+    if (latestUser) {
+      setCurrentUser(prev => {
+        if (!prev) return latestUser;
+        if (JSON.stringify(prev) !== JSON.stringify(latestUser)) {
+          return latestUser;
+        }
+        return prev;
+      });
+    }
   }, []);
 
   // Deliberate manual remote sync (force = true pulls all tables on user click)
@@ -2851,6 +2861,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   const [searchTerm, setSearchTerm] = useState("");
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'IN_PROGRESS' | 'PAUSED' | 'COMPLETED'>('ALL');
   const [estimatedStart, setEstimatedStart] = useState<number | null>(null);
+  const [capacityOverflowMode, setCapacityOverflowMode] = useState<'ROLLOVER_NEXT_DAY' | 'OVERTIME_SAME_DAY'>('ROLLOVER_NEXT_DAY');
   const [estimatedSchedule, setEstimatedSchedule] = useState<{
     start: number;
     end: number;
@@ -2862,6 +2873,9 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
     brokenWarnings: string[];
     redirectedMachines: { from: string; to: string; reason?: string }[];
     capacityOverflowDates: string[];
+    overtimeDates: string[];
+    under22hOverflowDates: string[];
+    hasUnder22hOverflow: boolean;
   } | null>(null);
   const [showDeleteModal, setShowDeleteModal] = useState<string | null>(null);
   const [showEditModal, setShowEditModal] = useState<{ id: string, qty: number } | null>(null);
@@ -2898,7 +2912,13 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   const [isBatchCreating, setIsBatchCreating] = useState(false);
   const [poFeedback, setPoFeedback] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
+  const activePoUser = currentUser || storageService.getCurrentUser();
+  const isPoAdmin = activePoUser?.role === 'ADMIN';
+  const isPoToTruong = (activePoUser?.username || '').trim().toLowerCase() === 'totruong';
+  const canManagePO = isPoAdmin || isPoToTruong;
+
   const handleExcelPOUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!canManagePO) return;
     const file = e.target.files?.[0];
     if (!file) return;
     setIsImportingExcel(true);
@@ -2933,7 +2953,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   };
 
   const handleConfirmBatchCreatePO = () => {
-    if (!excelImportList || excelImportList.length === 0) return;
+    if (!canManagePO || !excelImportList || excelImportList.length === 0) return;
 
     // 1. BẮT BUỘC: Nếu có bất kỳ model nào thiếu định mức thì KHÔNG CHO TẠO, phải đủ mới cho tạo
     if (missingBomList && missingBomList.length > 0) {
@@ -3045,7 +3065,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   useEffect(() => {
     if (selectedPart && quantity > 0 && targetCompletion) {
       const endTs = new Date(targetCompletion).getTime();
-      const preview = storageService.previewMasterPOSchedule(selectedPart, quantity, endTs);
+      const preview = storageService.previewMasterPOSchedule(selectedPart, quantity, endTs, undefined, capacityOverflowMode);
       setEstimatedStart(preview.plannedStartTime);
       setEstimatedSchedule({
         start: preview.plannedStartTime,
@@ -3057,13 +3077,16 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
         targetEnd: endTs,
         brokenWarnings: preview.brokenWarnings || [],
         redirectedMachines: preview.redirectedMachines || [],
-        capacityOverflowDates: preview.capacityOverflowDates || []
+        capacityOverflowDates: preview.capacityOverflowDates || [],
+        overtimeDates: preview.overtimeDates || [],
+        under22hOverflowDates: preview.under22hOverflowDates || [],
+        hasUnder22hOverflow: Boolean(preview.hasUnder22hOverflow)
       });
     } else {
       setEstimatedStart(null);
       setEstimatedSchedule(null);
     }
-  }, [selectedPart, quantity, targetCompletion]);
+  }, [selectedPart, quantity, targetCompletion, capacityOverflowMode]);
 
   const toggleExpand = (masterPoId: string) => {
     const newExpanded = new Set(expandedMasterPos);
@@ -3076,6 +3099,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   };
 
   const handleUpdateSubPoQty = () => {
+    if (!canManagePO) return;
     if (storageService.verifyAdminPassword(password, currentUser)) {
       if (showEditModal) {
         storageService.updateSubPoQty(showEditModal.id, showEditModal.qty);
@@ -3089,6 +3113,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   };
 
   const handleUpdateSubPoTime = async () => {
+    if (!canManagePO) return;
     const activeUser = currentUser || storageService.getCurrentUser();
     const canEditTime = activeUser?.role === 'ADMIN' || activeUser?.username?.toLowerCase() === 'totruong' || Boolean(activeUser?.canEditPOTime);
     if (canEditTime || storageService.verifyAdminPassword(password, activeUser)) {
@@ -3113,6 +3138,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   };
 
   const toggleSubPoSelect = (subId: string) => {
+    if (!canManagePO) return;
     setSelectedSubPoIds(prev => {
       const next = new Set(prev);
       if (next.has(subId)) next.delete(subId);
@@ -3122,6 +3148,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   };
 
   const toggleSelectAllSubPosInMaster = (subOrders: ProductionOrder[]) => {
+    if (!canManagePO) return;
     setSelectedSubPoIds(prev => {
       const next = new Set(prev);
       const allSelected = subOrders.length > 0 && subOrders.every(s => next.has(s.id));
@@ -3135,7 +3162,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   };
 
   const openBatchEditTimeModal = () => {
-    if (selectedSubPoIds.size === 0) return;
+    if (!canManagePO || selectedSubPoIds.size === 0) return;
     const allPos = storageService.getProductionOrders();
     const firstWithTime = allPos.find(p => selectedSubPoIds.has(p.id) && p.expectedCompletionTime);
     const refDate = firstWithTime?.expectedCompletionTime ? new Date(firstWithTime.expectedCompletionTime) : new Date();
@@ -3147,7 +3174,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   };
 
   const handleBatchUpdateSubPoTime = async () => {
-    if (!showBatchEditTimeModal || selectedSubPoIds.size === 0 || isSavingBatchTime) return;
+    if (!canManagePO || !showBatchEditTimeModal || selectedSubPoIds.size === 0 || isSavingBatchTime) return;
     const activeUser = currentUser || storageService.getCurrentUser();
     const canEditTime = activeUser?.role === 'ADMIN' || activeUser?.username?.toLowerCase() === 'totruong' || Boolean(activeUser?.canEditPOTime);
     if (!canEditTime && !storageService.verifyAdminPassword(password, activeUser)) {
@@ -3226,17 +3253,22 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   };
 
   const handleCompleteMasterPO = (masterPoId: string) => {
+    if (!canManagePO) return;
     storageService.forceCompleteMasterPO(masterPoId);
     onUpdate();
   };
 
   const handleCreatePO = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canManagePO) return;
     if (!selectedPart || quantity <= 0) return;
     
     try {
       const endTs = targetCompletion ? new Date(targetCompletion).getTime() : Date.now();
       const wasRMA = isRMA;
+      const effectiveMode: 'ROLLOVER_NEXT_DAY' | 'OVERTIME_SAME_DAY' = estimatedSchedule?.hasUnder22hOverflow
+        ? capacityOverflowMode
+        : 'ROLLOVER_NEXT_DAY';
       const createdMaster = await storageService.createMasterPO(
         selectedPart, 
         quantity, 
@@ -3247,12 +3279,14 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
         undefined, 
         wasRMA ? 'Kế hoạch RMA' : undefined, 
         undefined, 
-        wasRMA
+        wasRMA,
+        effectiveMode
       );
       // OPTIMISTIC INSTANT UPDATE: Cập nhật giao diện ngay lập tức 0ms lag
       onUpdate();
       setSelectedPart("");
       setQuantity(0);
+      setCapacityOverflowMode('ROLLOVER_NEXT_DAY');
       if (wasRMA) {
         setActiveTab('RMA');
         setIsRMA(false);
@@ -3267,6 +3301,9 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
       if (createdMaster.machineWarning) createNotices.push(createdMaster.machineWarning);
       if (createdMaster.redirectedMachines && createdMaster.redirectedMachines.length > 0) {
         createNotices.push(`chuyển máy thay thế (${createdMaster.redirectedMachines.map(r => `${r.from} → ${r.to}`).join(', ')})`);
+      }
+      if (createdMaster.overtimeDates && createdMaster.overtimeDates.length > 0) {
+        createNotices.push(`tăng ca giữ trong ngày (${createdMaster.overtimeDates.join(', ')})`);
       }
       if (createdMaster.capacityOverflowDates && createdMaster.capacityOverflowDates.length > 0) {
         createNotices.push(`vượt tải ngày ${createdMaster.capacityOverflowDates.join(', ')} (đã dời sang ngày kế tiếp)`);
@@ -3287,6 +3324,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   };
 
   const handleDeletePO = () => {
+    if (!canManagePO) return;
     if (storageService.verifyAdminPassword(password, currentUser)) {
       if (showDeleteModal) {
         const deletedBy = currentUser?.fullName || currentUser?.username || 'Admin';
@@ -3394,12 +3432,14 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
     let brokenSubCount = 0;
     let redirectedSubCount = 0;
     let overflowSubCount = 0;
+    let overtimeSubCount = 0;
     subPoDiagnosticsMap.forEach(d => {
       if (d.unresolvedBrokenMachines.length > 0) brokenSubCount++;
       if (d.redirectedMachines.length > 0) redirectedSubCount++;
       if (d.capacityOverflowDates.length > 0) overflowSubCount++;
+      if (d.overtimeDates.length > 0) overtimeSubCount++;
     });
-    return { brokenSubCount, redirectedSubCount, overflowSubCount };
+    return { brokenSubCount, redirectedSubCount, overflowSubCount, overtimeSubCount };
   }, [subPoDiagnosticsMap]);
 
   const toggleExpandModel = (partId: string) => {
@@ -3411,7 +3451,8 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
   
   return (
     <div className="space-y-8">
-      {/* Create PO Form */}
+      {/* Create PO Form - Chỉ Admin và Tổ trưởng mới được tạo/import/khôi phục PO */}
+      {canManagePO && (
       <div className="bg-white p-8 rounded-3xl border border-gray-200 shadow-sm">
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-6">
           <h2 className="text-2xl font-bold flex items-center gap-3">
@@ -3616,11 +3657,81 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                   </span>
                 </div>
               )}
+              {estimatedSchedule && estimatedSchedule.hasUnder22hOverflow && (
+                <div className="p-4 rounded-2xl border-2 border-indigo-200 bg-indigo-50/70 space-y-3">
+                  <div className="flex items-start gap-2 text-xs font-extrabold text-indigo-900">
+                    <Clock size={16} className="text-indigo-600 shrink-0 mt-0.5" />
+                    <span>
+                      Máy có quỹ thời gian khả dụng &lt; 22 giờ/ngày bị vượt tải ({estimatedSchedule.under22hOverflowDates.join(', ')}) — Vui lòng chọn phương án xếp lịch:
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label
+                      className={cn(
+                        "flex items-start gap-3 p-3 rounded-xl border-2 cursor-pointer transition-all select-none",
+                        capacityOverflowMode === 'OVERTIME_SAME_DAY'
+                          ? "bg-white border-indigo-600 shadow-sm"
+                          : "bg-white/70 border-indigo-100 hover:border-indigo-300"
+                      )}
+                    >
+                      <input
+                        type="radio"
+                        name="capacityOverflowMode"
+                        value="OVERTIME_SAME_DAY"
+                        checked={capacityOverflowMode === 'OVERTIME_SAME_DAY'}
+                        onChange={() => setCapacityOverflowMode('OVERTIME_SAME_DAY')}
+                        className="mt-0.5 w-4 h-4 accent-indigo-600 cursor-pointer shrink-0"
+                      />
+                      <div className="space-y-0.5">
+                        <div className="text-xs font-extrabold text-indigo-950">
+                          1. Tăng ca (giữ trong ngày)
+                        </div>
+                        <div className="text-[11px] font-medium text-gray-600 leading-snug">
+                          Giữ phần vượt quá trong chính ngày đó (tải vượt 100%), không đẩy sang ngày hôm sau và tính nối tiếp mốc DỰ KIẾN trong ngày.
+                        </div>
+                      </div>
+                    </label>
+                    <label
+                      className={cn(
+                        "flex items-start gap-3 p-3 rounded-xl border-2 cursor-pointer transition-all select-none",
+                        capacityOverflowMode === 'ROLLOVER_NEXT_DAY'
+                          ? "bg-white border-orange-500 shadow-sm"
+                          : "bg-white/70 border-indigo-100 hover:border-orange-300"
+                      )}
+                    >
+                      <input
+                        type="radio"
+                        name="capacityOverflowMode"
+                        value="ROLLOVER_NEXT_DAY"
+                        checked={capacityOverflowMode === 'ROLLOVER_NEXT_DAY'}
+                        onChange={() => setCapacityOverflowMode('ROLLOVER_NEXT_DAY')}
+                        className="mt-0.5 w-4 h-4 accent-orange-600 cursor-pointer shrink-0"
+                      />
+                      <div className="space-y-0.5">
+                        <div className="text-xs font-extrabold text-orange-950">
+                          2. Qua ngày sau (lấp đầy 100% rồi chuyển phần dư)
+                        </div>
+                        <div className="text-[11px] font-medium text-gray-600 leading-snug">
+                          Lấp đầy 100% quỹ giờ ngày hiện tại, phần dư đẩy sang ngày làm việc hợp lệ kế tiếp (bỏ qua Chủ Nhật nếu tắt Làm Chủ Nhật).
+                        </div>
+                      </div>
+                    </label>
+                  </div>
+                </div>
+              )}
+              {estimatedSchedule && estimatedSchedule.overtimeDates.length > 0 && (
+                <div className="flex items-start gap-2 text-xs font-bold text-indigo-800 bg-indigo-50 border border-indigo-200 px-3 py-2 rounded-xl">
+                  <Clock size={14} className="text-indigo-600 shrink-0 mt-0.5" />
+                  <span>
+                    Đang áp dụng Tăng ca (giữ trong ngày) cho các ngày ({estimatedSchedule.overtimeDates.join(', ')}), giữ nguyên tải vượt 100% và nối tiếp mốc DỰ KIẾN trong ngày.
+                  </span>
+                </div>
+              )}
               {estimatedSchedule && estimatedSchedule.capacityOverflowDates.length > 0 && (
                 <div className="flex items-start gap-2 text-xs font-bold text-orange-800 bg-orange-50 border border-orange-200 px-3 py-2 rounded-xl">
                   <Clock size={14} className="text-orange-600 shrink-0 mt-0.5" />
                   <span>
-                    Vượt quỹ thời gian ngày ({estimatedSchedule.capacityOverflowDates.join(', ')}), hệ thống đã tự động dời phần vượt sang ngày làm việc kế tiếp.
+                    Vượt quỹ thời gian ngày ({estimatedSchedule.capacityOverflowDates.join(', ')}), hệ thống đã dời phần vượt sang ngày làm việc kế tiếp.
                   </span>
                 </div>
               )}
@@ -3637,12 +3748,21 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
           </div>
         </form>
       </div>
+      )}
 
       {/* PO List */}
       <div className="bg-white rounded-3xl border border-gray-200 shadow-sm overflow-hidden">
         <div className="p-8 border-b border-gray-100 flex flex-col md:flex-row justify-between items-center gap-6">
           <div className="flex flex-col gap-4">
-            <h2 className="text-2xl font-bold">Danh sách Lệnh Sản Xuất</h2>
+            <div className="flex items-center gap-3 flex-wrap">
+              <h2 className="text-2xl font-bold">Danh sách Lệnh Sản Xuất</h2>
+              {!canManagePO && (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                  <Lock size={13} className="text-amber-600" />
+                  Chế độ chỉ xem (Chỉ Admin &amp; Tổ trưởng được tạo / sửa / xóa)
+                </span>
+              )}
+            </div>
             <div className="flex bg-gray-100 p-1 rounded-xl w-full sm:w-fit overflow-x-auto no-scrollbar whitespace-nowrap gap-1">
               <button
                 onClick={() => setActiveTab('STANDARD')}
@@ -3740,7 +3860,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
             </div>
           </div>
         </div>
-        {(globalMachineWarningSummary.brokenSubCount > 0 || globalMachineWarningSummary.redirectedSubCount > 0 || globalMachineWarningSummary.overflowSubCount > 0) && (
+        {(globalMachineWarningSummary.brokenSubCount > 0 || globalMachineWarningSummary.redirectedSubCount > 0 || globalMachineWarningSummary.overflowSubCount > 0 || globalMachineWarningSummary.overtimeSubCount > 0) && (
           <div className="mx-8 mb-4 p-4 rounded-2xl border bg-amber-50/80 border-amber-200 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3 text-xs font-bold">
               {globalMachineWarningSummary.brokenSubCount > 0 && (
@@ -3753,6 +3873,12 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                 <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-100 text-blue-800 border border-blue-200">
                   <RefreshCw size={13} />
                   {globalMachineWarningSummary.redirectedSubCount} PO con đã tự động chuyển sang máy thay thế
+                </span>
+              )}
+              {globalMachineWarningSummary.overtimeSubCount > 0 && (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-100 text-indigo-800 border border-indigo-200">
+                  <Clock size={13} />
+                  {globalMachineWarningSummary.overtimeSubCount} PO con tăng ca giữ trong ngày (&gt;100% tải)
                 </span>
               )}
               {globalMachineWarningSummary.overflowSubCount > 0 && (
@@ -3778,7 +3904,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                 <th className="px-8 py-5">Bắt đầu</th>
                 <th className="px-8 py-5">Dự kiến</th>
                 <th className="px-8 py-5">Trạng thái</th>
-                <th className="px-8 py-5 text-center">Thao tác</th>
+                {canManagePO && <th className="px-8 py-5 text-center">Thao tác</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
@@ -3792,7 +3918,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                       className="bg-gray-50 hover:bg-gray-100 cursor-pointer transition-colors group border-b-2 border-gray-200"
                       onClick={() => toggleExpandModel(group.partId)}
                     >
-                      <td colSpan={11} className="px-8 py-4">
+                      <td colSpan={canManagePO ? 11 : 10} className="px-8 py-4">
                         <div className="flex items-center gap-4">
                           <div className={cn("transition-transform duration-200", isModelExpanded ? "rotate-90" : "rotate-0")}>
                             <ChevronRight size={20} className="text-gray-400" />
@@ -3839,6 +3965,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                       const masterBrokenCount = subOrders.filter(s => (subPoDiagnosticsMap.get(s.id)?.unresolvedBrokenMachines.length || 0) > 0).length;
                       const masterRedirectCount = subOrders.filter(s => (subPoDiagnosticsMap.get(s.id)?.redirectedMachines.length || 0) > 0).length;
                       const masterOverflowCount = subOrders.filter(s => (s.capacityOverflowDates || []).length > 0).length;
+                      const masterOvertimeCount = subOrders.filter(s => (s.overtimeDates || []).length > 0).length;
 
                       return (
                         <React.Fragment key={`${master.id}-${idx}`}>
@@ -3860,7 +3987,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                             <span className="bg-red-100 text-red-600 px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-tighter shadow-sm animate-pulse">REPAIR</span>
                           )}
                         </div>
-                        {(masterBrokenCount > 0 || masterRedirectCount > 0 || masterOverflowCount > 0) && (
+                        {(masterBrokenCount > 0 || masterRedirectCount > 0 || masterOverflowCount > 0 || masterOvertimeCount > 0) && (
                           <div className="flex flex-wrap gap-1 mt-1.5 pl-7 font-sans">
                             {masterBrokenCount > 0 && (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-600 text-white text-[10px] font-extrabold">
@@ -3870,6 +3997,11 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                             {masterRedirectCount > 0 && (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200 text-[10px] font-bold">
                                 <RefreshCw size={10} /> {masterRedirectCount} CĐ đổi máy
+                              </span>
+                            )}
+                            {masterOvertimeCount > 0 && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 border border-indigo-200 text-[10px] font-bold">
+                                <Clock size={10} /> {masterOvertimeCount} CĐ tăng ca trong ngày
                               </span>
                             )}
                             {masterOverflowCount > 0 && (
@@ -3925,7 +4057,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                                   {format(new Date(master.expectedCompletionTime), 'dd/MM')}
                                 </span>
                               </div>
-                              {canEditMasterTime && (
+                              {canManagePO && canEditMasterTime && (
                                 <button
                                   type="button"
                                   onClick={(e) => {
@@ -3946,7 +4078,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                           ) : (
                             <div className="inline-flex items-center gap-2">
                               <span className="text-xs font-mono opacity-50 uppercase tracking-tighter">-</span>
-                              {canEditMasterTime && (
+                              {canManagePO && canEditMasterTime && (
                                 <button
                                   type="button"
                                   onClick={(e) => {
@@ -3975,36 +4107,38 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                           {displayStatusText}
                         </span>
                       </td>
-                      <td className="px-8 py-5 text-center flex items-center justify-center gap-2">
-                        <button 
-                          onClick={async (e) => {
-                            e.stopPropagation();
-                            const pwd = await customPrompt("Nhập mật khẩu để hoàn thành PO tổng này:", "", true);
-                            if (storageService.verifyAdminPassword(pwd, currentUser)) {
-                              if (await customConfirm("Bạn có muốn hoàn thành kế hoạch này không?")) {
-                                handleCompleteMasterPO(master.id);
+                      {canManagePO && (
+                        <td className="px-8 py-5 text-center flex items-center justify-center gap-2">
+                          <button 
+                            onClick={async (e) => {
+                              e.stopPropagation();
+                              const pwd = await customPrompt("Nhập mật khẩu để hoàn thành PO tổng này:", "", true);
+                              if (storageService.verifyAdminPassword(pwd, currentUser)) {
+                                if (await customConfirm("Bạn có muốn hoàn thành kế hoạch này không?")) {
+                                  handleCompleteMasterPO(master.id);
+                                }
+                              } else if (pwd !== null) {
+                                await customAlert("Mật khẩu không đúng");
                               }
-                            } else if (pwd !== null) {
-                              await customAlert("Mật khẩu không đúng");
-                            }
-                          }}
-                          className="p-2 text-green-600 hover:text-green-800 hover:bg-green-50 rounded-lg transition-all"
-                          title="Hoàn thành PO"
-                        >
-                          <Check size={18} />
-                        </button>
-                        <button 
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setShowDeleteModal(master.id);
-                          }}
-                          className="p-2 text-red-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all"
-                        >
-                          <Trash2 size={18} />
-                        </button>
-                      </td>
+                            }}
+                            className="p-2 text-green-600 hover:text-green-800 hover:bg-green-50 rounded-lg transition-all"
+                            title="Hoàn thành PO"
+                          >
+                            <Check size={18} />
+                          </button>
+                          <button 
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setShowDeleteModal(master.id);
+                            }}
+                            className="p-2 text-red-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all"
+                          >
+                            <Trash2 size={18} />
+                          </button>
+                        </td>
+                      )}
                     </tr>
-                    {isExpanded && subOrders.length > 0 && (() => {
+                    {canManagePO && isExpanded && subOrders.length > 0 && (() => {
                       const allSubSelected = subOrders.every(s => selectedSubPoIds.has(s.id));
                       const selectedInMaster = subOrders.filter(s => selectedSubPoIds.has(s.id)).length;
                       return (
@@ -4073,6 +4207,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                       const hasBrokenUnresolved = Boolean(diag && diag.unresolvedBrokenMachines.length > 0);
                       const hasRedirected = Boolean(diag && diag.redirectedMachines.length > 0);
                       const hasOverflow = Boolean((sub.capacityOverflowDates || []).length > 0);
+                      const hasOvertime = Boolean((sub.overtimeDates || []).length > 0);
                       return (
                         <tr
                           key={`${sub.id}-${subIdx}`}
@@ -4089,14 +4224,16 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                         >
                           <td className="px-8 py-4 pl-16 font-mono text-sm">
                             <div className="flex items-center gap-3">
-                              <input
-                                type="checkbox"
-                                checked={isSubSelected}
-                                onChange={() => toggleSubPoSelect(sub.id)}
-                                onClick={(e) => e.stopPropagation()}
-                                className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0"
-                                title="Tick chọn PO con này để sửa ngày dự kiến hàng loạt"
-                              />
+                              {canManagePO && (
+                                <input
+                                  type="checkbox"
+                                  checked={isSubSelected}
+                                  onChange={() => toggleSubPoSelect(sub.id)}
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0"
+                                  title="Tick chọn PO con này để sửa ngày dự kiến hàng loạt"
+                                />
+                              )}
                               <span className="opacity-60">{sub.id}</span>
                             </div>
                           </td>
@@ -4104,7 +4241,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                             <div>
                               {getProcessValue(parts.find(p => p.id === sub.partId)?.name, parts.find(p => p.id === sub.partId), sub.stageId as StageId, 'OUT')}
                             </div>
-                            {diag && (diag.assignedMachines.length > 0 || hasBrokenUnresolved || hasRedirected || hasOverflow) && (
+                            {diag && (diag.assignedMachines.length > 0 || hasBrokenUnresolved || hasRedirected || hasOverflow || hasOvertime) && (
                               <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
                                 {diag.assignedMachines.map((mName, mIdx) => (
                                   <span key={mIdx} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-semibold">
@@ -4121,6 +4258,11 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                                     ⚠️ Máy {ub.name} HƯ{ub.reason ? ` (${ub.reason})` : ''} — chưa có máy thay thế
                                   </span>
                                 ))}
+                                {hasOvertime && (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 border border-indigo-200 text-[11px] font-bold">
+                                    🕒 Tăng ca trong ngày ({sub.overtimeDates!.join(', ')})
+                                  </span>
+                                )}
                                 {hasOverflow && (
                                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-orange-100 text-orange-800 border border-orange-200 text-[11px] font-bold">
                                     ⚡ Vượt tải ngày ({sub.capacityOverflowDates!.join(', ')})
@@ -4212,13 +4354,15 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                                 <span className="text-xs opacity-50">
                                   {format(new Date(sub.expectedCompletionTime), 'dd/MM')}
                                 </span>
-                                <button
-                                  onClick={() => setShowEditTimeModal({ id: sub.id, timeStr: format(new Date(sub.expectedCompletionTime!), "yyyy-MM-dd'T'HH:mm") })}
-                                  className="absolute -right-2 top-1/2 -translate-y-1/2 p-1.5 bg-blue-100 text-blue-600 rounded opacity-0 group-hover:opacity-100 transition-opacity"
-                                  title="Chỉnh sửa ngày giờ hoàn thành"
-                                >
-                                  <Edit2 size={12} />
-                                </button>
+                                {canManagePO && (
+                                  <button
+                                    onClick={() => setShowEditTimeModal({ id: sub.id, timeStr: format(new Date(sub.expectedCompletionTime!), "yyyy-MM-dd'T'HH:mm") })}
+                                    className="absolute -right-2 top-1/2 -translate-y-1/2 p-1.5 bg-blue-100 text-blue-600 rounded opacity-0 group-hover:opacity-100 transition-opacity"
+                                    title="Chỉnh sửa ngày giờ hoàn thành"
+                                  >
+                                    <Edit2 size={12} />
+                                  </button>
+                                )}
                               </div>
                             ) : (
                               <span className="text-[10px] opacity-30 italic">Chưa có ĐM</span>
@@ -4232,15 +4376,17 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                                 {sub.status === 'COMPLETED' ? 'HOÀN THÀNH' : sub.status === 'PENDING' ? 'CHỜ SX' : sub.status === 'PAUSED' ? 'TẠM DỪNG' : 'ĐANG CHẠY'}
                               </span>
                             </td>
-                            <td className="px-8 py-4 text-center">
-                              <button
-                                  onClick={() => setShowEditModal({ id: sub.id, qty: sub.targetQuantity })}
-                                  className="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition-all"
-                                  title="Điều chỉnh số lượng"
-                                >
-                                <Edit2 size={16} />
-                              </button>
-                            </td>
+                            {canManagePO && (
+                              <td className="px-8 py-4 text-center">
+                                <button
+                                    onClick={() => setShowEditModal({ id: sub.id, qty: sub.targetQuantity })}
+                                    className="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition-all"
+                                    title="Điều chỉnh số lượng"
+                                  >
+                                  <Edit2 size={16} />
+                                </button>
+                              </td>
+                            )}
                           </tr>
                         );
                       })}
@@ -4253,7 +4399,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
           
           {groupedOrders.length === 0 && (
             <tr>
-              <td colSpan={11} className="px-8 py-20 text-center text-gray-400 italic font-bold">Chưa có lệnh sản xuất nào phù hợp với bộ lọc.</td>
+              <td colSpan={canManagePO ? 11 : 10} className="px-8 py-20 text-center text-gray-400 italic font-bold">Chưa có lệnh sản xuất nào phù hợp với bộ lọc.</td>
             </tr>
           )}
             </tbody>
@@ -4263,7 +4409,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
 
       {/* Floating Batch Action Bar when multiple sub-POs selected */}
       <AnimatePresence>
-        {selectedSubPoIds.size > 0 && (
+        {canManagePO && selectedSubPoIds.size > 0 && (
           <motion.div
             initial={{ y: 40, opacity: 0 }}
             animate={{ y: 0, opacity: 1 }}
@@ -4297,7 +4443,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
 
       {/* Delete Confirmation Modal */}
       <AnimatePresence>
-        {showDeleteModal && (
+        {canManagePO && showDeleteModal && (
           <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
             <motion.div 
               initial={{ scale: 0.9, opacity: 0 }}
@@ -4344,7 +4490,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
 
       {/* Edit PO Time Modal */}
       <AnimatePresence>
-        {showEditTimeModal && (() => {
+        {canManagePO && showEditTimeModal && (() => {
           const activeUser = currentUser || storageService.getCurrentUser();
           const canEditTime = activeUser?.role === 'ADMIN' || activeUser?.username?.toLowerCase() === 'totruong' || Boolean(activeUser?.canEditPOTime);
           return (
@@ -4421,7 +4567,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
 
       {/* Batch Edit PO Time Modal */}
       <AnimatePresence>
-        {showBatchEditTimeModal && (() => {
+        {canManagePO && showBatchEditTimeModal && (() => {
           const activeUser = currentUser || storageService.getCurrentUser();
           const canEditTime = activeUser?.role === 'ADMIN' || activeUser?.username?.toLowerCase() === 'totruong' || Boolean(activeUser?.canEditPOTime);
           const isValidInput = showBatchEditTimeModal.mode === 'DATE_ONLY'
@@ -4557,7 +4703,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
 
       {/* Edit PO Quantity Modal */}
       <AnimatePresence>
-        {showEditModal && (
+        {canManagePO && showEditModal && (
           <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
             <motion.div 
               initial={{ scale: 0.9, opacity: 0 }}
@@ -4784,7 +4930,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
         )}
 
         {/* Modal Import Excel Kế Hoạch PO */}
-        {excelImportList && (
+        {canManagePO && excelImportList && (
           <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
             <motion.div 
               initial={{ scale: 0.95, opacity: 0 }}
@@ -5039,7 +5185,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
 
       {/* PO Rollback & Recycle Bin Modal */}
       <AnimatePresence>
-        {showRollbackModal && (
+        {canManagePO && showRollbackModal && (
           <PORollbackModal
             parts={parts}
             currentUser={currentUser}
