@@ -180,6 +180,74 @@ export function resolveEffectiveMachine(
   };
 }
 
+export function expandParallelMachineNames(machineName?: string): string[] {
+  const clean = normalizeMachineDisplay(machineName);
+  if (!clean) return [];
+
+  // Pattern 1: Common prefix + trailing parallel numbers, e.g. "Máy hàn Mig 1 và 2", "Máy hàn Mig 1, 2", "Máy hàn Mig 1 & 2"
+  const trailingMatch = clean.match(/^(.*?\S)\s+(\d+(?:\s*(?:,|và|&|\+|\/)\s*(?:số\s*)?\d+)+)$/i);
+  if (trailingMatch) {
+    const prefix = trailingMatch[1].trim();
+    const nums = trailingMatch[2]
+      .split(/\s*(?:,|và|&|\+|\/)\s*/i)
+      .map(s => s.replace(/^số\s*/i, '').trim())
+      .filter(Boolean);
+    if (prefix.length >= 2 && nums.length > 1) {
+      const out: string[] = [];
+      const seen = new Set<string>();
+      nums.forEach(num => {
+        const item = normalizeMachineDisplay(`${prefix} ${num}`);
+        const k = normalizeMachineKey(item);
+        if (k && !seen.has(k)) {
+          seen.add(k);
+          out.push(item);
+        }
+      });
+      if (out.length > 0) return out;
+    }
+  }
+
+  // Pattern 2: Multiple full machine names separated by ",", "và", "&", "+"
+  const rawParts = clean
+    .split(/\s*(?:,|\bvà\b|&|\+)\s*/i)
+    .map(p => normalizeMachineDisplay(p))
+    .filter(Boolean);
+  if (rawParts.length > 1) {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    rawParts.forEach(part => {
+      const k = normalizeMachineKey(part);
+      if (k && !seen.has(k)) {
+        seen.add(k);
+        out.push(part);
+      }
+    });
+    if (out.length > 1) return out;
+  }
+
+  // Pattern 3: Slash-separated distinct machine names like "Máy hàn 1 / Máy hàn 2"
+  if (clean.includes('/')) {
+    const slashParts = clean.split(/\s*\/\s*/).map(p => normalizeMachineDisplay(p)).filter(Boolean);
+    if (
+      slashParts.length > 1 &&
+      slashParts.every(p => /\d/.test(p) || /^(máy|may|súng|sung|bàn|ban|lò|lo|chuyền|chuyen)/i.test(p))
+    ) {
+      const out: string[] = [];
+      const seen = new Set<string>();
+      slashParts.forEach(part => {
+        const k = normalizeMachineKey(part);
+        if (k && !seen.has(k)) {
+          seen.add(k);
+          out.push(part);
+        }
+      });
+      if (out.length > 1) return out;
+    }
+  }
+
+  return [clean];
+}
+
 export function calculateStageStepDuration(
   steps: ProductivityNorm[],
   quantityNeeded: number,
@@ -190,28 +258,82 @@ export function calculateStageStepDuration(
   machineKeys: string[];
   assignedMachines: string[];
   blocks: { machineKey: string; machineDisplay: string; timeSec: number }[];
+  machineWorkloads: { machineKey: string; machineDisplay: string; timeSecPerUnit: number }[];
   redirectedMachines: { from: string; to: string; reason?: string }[];
   unresolvedBrokenMachines: { name: string; reason?: string }[];
 } {
   const qty = Math.max(0, Number(quantityNeeded) || 0);
   if (!steps || steps.length === 0) {
-    return { durationSec: 0, machineKeys: [], assignedMachines: [], blocks: [], redirectedMachines: [], unresolvedBrokenMachines: [] };
+    return {
+      durationSec: 0,
+      machineKeys: [],
+      assignedMachines: [],
+      blocks: [],
+      machineWorkloads: [],
+      redirectedMachines: [],
+      unresolvedBrokenMachines: []
+    };
   }
 
   const ordered = [...steps].sort((a, b) => (a.stepOrder ?? 0) - (b.stepOrder ?? 0));
   const blocks: { machineKey: string; machineDisplay: string; timeSec: number }[] = [];
+  const stations: { sig: string; rawSec: number; effectiveSec: number }[] = [];
+  const machineWorkloadMap = new Map<string, { machineKey: string; machineDisplay: string; timeSecPerUnit: number }>();
   const redirectedMap = new Map<string, { from: string; to: string; reason?: string }>();
   const unresolvedMap = new Map<string, { name: string; reason?: string }>();
+
+  const findExactStatus = (keyToFind: string): MachineStatusConfig | undefined => {
+    if (!stageId || !machineStatuses || machineStatuses.length === 0 || !keyToFind) return undefined;
+    return machineStatuses.find(
+      ms => ms.stageId === stageId && (ms.machineKey === keyToFind || normalizeMachineKey(ms.machineName) === keyToFind)
+    );
+  };
 
   for (const step of ordered) {
     const sec = Math.max(0, Number(step.secondsPerUnit) || 0);
     if (sec <= 0) continue;
 
-    let mKey = normalizeMachineKey(step.machineName);
-    let mDisplay = normalizeMachineDisplay(step.machineName);
+    const rawExpanded = expandParallelMachineNames(step.machineName);
+    const rawNames = rawExpanded.length > 0 ? rawExpanded : [''];
 
-    if (stageId && machineStatuses && machineStatuses.length > 0 && mKey) {
-      const resolved = resolveEffectiveMachine(stageId, step.machineName, machineStatuses);
+    // Check if an explicit BROKEN status with replacement was configured on the combined raw name
+    let resolvedList: ResolvedMachineResult[] = [];
+    const combinedRawKey = normalizeMachineKey(step.machineName);
+    const combinedStatus = rawNames.length > 1 ? findExactStatus(combinedRawKey) : undefined;
+    if (combinedStatus && combinedStatus.status === 'BROKEN') {
+      const combinedResolved = resolveEffectiveMachine(stageId!, step.machineName, machineStatuses);
+      if (combinedResolved.isRedirected) {
+        const repNames = expandParallelMachineNames(combinedResolved.effectiveDisplay);
+        resolvedList = (repNames.length > 0 ? repNames : [combinedResolved.effectiveDisplay]).map(rn => ({
+          effectiveKey: normalizeMachineKey(rn),
+          effectiveDisplay: normalizeMachineDisplay(rn) || normalizeMachineKey(rn),
+          originalDisplay: combinedResolved.originalDisplay,
+          isBroken: true,
+          isRedirected: true,
+          isUnresolvedBroken: false,
+          brokenReason: combinedResolved.brokenReason
+        }));
+      } else {
+        resolvedList = [combinedResolved];
+      }
+    } else if (stageId && machineStatuses && machineStatuses.length > 0) {
+      resolvedList = rawNames.map(rn => resolveEffectiveMachine(stageId, rn, machineStatuses));
+    } else {
+      resolvedList = rawNames.map(rn => {
+        const disp = normalizeMachineDisplay(rn);
+        const k = normalizeMachineKey(rn);
+        return {
+          effectiveKey: k,
+          effectiveDisplay: disp || k,
+          originalDisplay: disp,
+          isBroken: false,
+          isRedirected: false,
+          isUnresolvedBroken: false
+        };
+      });
+    }
+
+    resolvedList.forEach(resolved => {
       if (resolved.isRedirected) {
         const rk = `${normalizeMachineKey(resolved.originalDisplay)}->${resolved.effectiveKey}`;
         if (!redirectedMap.has(rk)) {
@@ -231,45 +353,83 @@ export function calculateStageStepDuration(
           });
         }
       }
-      mKey = resolved.effectiveKey;
-      mDisplay = resolved.effectiveDisplay;
+    });
+
+    // Deduplicate machines within this step
+    const uniqueResolved: ResolvedMachineResult[] = [];
+    const seenKeys = new Set<string>();
+    resolvedList.forEach(r => {
+      if (!seenKeys.has(r.effectiveKey)) {
+        seenKeys.add(r.effectiveKey);
+        uniqueResolved.push(r);
+      }
+    });
+
+    const workingUnique = uniqueResolved.filter(r => !r.isUnresolvedBroken);
+    const activeMachines = workingUnique.length > 0 ? workingUnique : uniqueResolved;
+    const machineCount = Math.max(1, activeMachines.length);
+    const effectivePerMachineSec = sec / machineCount;
+
+    const stationSig = activeMachines.map(r => r.effectiveKey).sort().join('|');
+    const prevStation = stations[stations.length - 1];
+    if (prevStation && prevStation.sig === stationSig) {
+      prevStation.rawSec += sec;
+      prevStation.effectiveSec += effectivePerMachineSec;
+    } else {
+      stations.push({ sig: stationSig, rawSec: sec, effectiveSec: effectivePerMachineSec });
     }
 
-    const prev = blocks[blocks.length - 1];
-    if (prev && prev.machineKey === mKey) {
-      prev.timeSec += sec;
-    } else {
-      blocks.push({ machineKey: mKey, machineDisplay: mDisplay || mKey, timeSec: sec });
-    }
+    activeMachines.forEach(m => {
+      const mKey = m.effectiveKey;
+      const mDisplay = m.effectiveDisplay || mKey;
+      const prevBlock = blocks[blocks.length - 1];
+      if (activeMachines.length === 1 && prevBlock && prevBlock.machineKey === mKey) {
+        prevBlock.timeSec += effectivePerMachineSec;
+      } else {
+        blocks.push({ machineKey: mKey, machineDisplay: mDisplay, timeSec: effectivePerMachineSec });
+      }
+      if (mKey) {
+        const prevW = machineWorkloadMap.get(mKey);
+        if (prevW) {
+          prevW.timeSecPerUnit += effectivePerMachineSec;
+        } else {
+          machineWorkloadMap.set(mKey, {
+            machineKey: mKey,
+            machineDisplay: mDisplay,
+            timeSecPerUnit: effectivePerMachineSec
+          });
+        }
+      }
+    });
   }
 
-  const machineKeys: string[] = [];
-  const assignedMachines: string[] = [];
-  blocks.forEach(b => {
-    if (b.machineKey && !machineKeys.includes(b.machineKey)) {
-      machineKeys.push(b.machineKey);
-      assignedMachines.push(b.machineDisplay || b.machineKey);
-    }
-  });
+  const machineWorkloads = Array.from(machineWorkloadMap.values());
+  const machineKeys = machineWorkloads.map(w => w.machineKey);
+  const assignedMachines = machineWorkloads.map(w => w.machineDisplay || w.machineKey);
 
-  if (blocks.length === 0 || qty <= 0) {
+  if (stations.length === 0 || qty <= 0) {
     return {
       durationSec: 0,
       machineKeys,
       assignedMachines,
       blocks: qty <= 0 ? blocks : [],
+      machineWorkloads: qty <= 0 ? machineWorkloads : [],
       redirectedMachines: Array.from(redirectedMap.values()),
       unresolvedBrokenMachines: Array.from(unresolvedMap.values())
     };
   }
 
   let durationSec = 0;
-  const sumBlocks = blocks.reduce((acc, b) => acc + b.timeSec, 0);
-  if (blocks.length === 1 || qty <= 1) {
-    durationSec = qty * sumBlocks;
+  const sumStepSec = stations.reduce((acc, st) => acc + st.rawSec, 0);
+  if (qty <= 1) {
+    durationSec = sumStepSec;
   } else {
-    const maxBlock = Math.max(...blocks.map(b => b.timeSec));
-    durationSec = sumBlocks + (qty - 1) * maxBlock;
+    const maxStationEffective = Math.max(...stations.map(st => st.effectiveSec));
+    const maxMachineEffective = machineWorkloads.length > 0
+      ? Math.max(...machineWorkloads.map(w => w.timeSecPerUnit))
+      : maxStationEffective;
+    const bottleneckSec = Math.max(maxStationEffective, maxMachineEffective);
+    durationSec = sumStepSec + (qty - 1) * bottleneckSec;
   }
 
   return {
@@ -277,6 +437,7 @@ export function calculateStageStepDuration(
     machineKeys,
     assignedMachines,
     blocks,
+    machineWorkloads,
     redirectedMachines: Array.from(redirectedMap.values()),
     unresolvedBrokenMachines: Array.from(unresolvedMap.values())
   };
@@ -1529,28 +1690,35 @@ export const storageService = {
     }>();
 
     norms.forEach(n => {
-      const mDisplay = normalizeMachineDisplay(n.machineName);
-      const mKey = normalizeMachineKey(mDisplay);
-      if (!mKey || !n.stageId) return;
-      const mapKey = `${n.stageId}::${mKey}`;
-      const existing = discovered.get(mapKey);
-      if (!existing) {
-        discovered.set(mapKey, {
-          stageId: n.stageId,
-          machineKey: mKey,
-          machineName: mDisplay,
-          stepCount: 1,
-          partIds: new Set([n.partId])
-        });
-      } else {
-        existing.stepCount += 1;
-        existing.partIds.add(n.partId);
-      }
+      if (!n.stageId) return;
+      const expandedNames = expandParallelMachineNames(n.machineName);
+      expandedNames.forEach(mDisplay => {
+        const mKey = normalizeMachineKey(mDisplay);
+        if (!mKey) return;
+        const mapKey = `${n.stageId}::${mKey}`;
+        const existing = discovered.get(mapKey);
+        if (!existing) {
+          discovered.set(mapKey, {
+            stageId: n.stageId,
+            machineKey: mKey,
+            machineName: mDisplay,
+            stepCount: 1,
+            partIds: new Set([n.partId])
+          });
+        } else {
+          existing.stepCount += 1;
+          existing.partIds.add(n.partId);
+        }
+      });
     });
 
     savedStatuses.forEach(s => {
       const mKey = normalizeMachineKey(s.machineKey || s.machineName);
       if (!mKey || !s.stageId) return;
+      // Bỏ qua các tên gộp cũ nếu không phải đang báo hư
+      if (s.status !== 'BROKEN' && expandParallelMachineNames(s.machineName || s.machineKey).length > 1) {
+        return;
+      }
       const mapKey = `${s.stageId}::${mKey}`;
       if (!discovered.has(mapKey)) {
         discovered.set(mapKey, {
@@ -4978,6 +5146,79 @@ export const storageService = {
     return out;
   },
 
+  sumIntervalsOverlapMs(
+    busyIntervals: { start: number; end: number }[],
+    windowIntervals: { start: number; end: number }[]
+  ): number {
+    if (!busyIntervals || busyIntervals.length === 0 || !windowIntervals || windowIntervals.length === 0) {
+      return 0;
+    }
+    const sorted = busyIntervals
+      .filter(b => b.end > b.start)
+      .sort((a, b) => a.start - b.start);
+    if (sorted.length === 0) return 0;
+
+    const merged: { start: number; end: number }[] = [{ ...sorted[0] }];
+    for (let i = 1; i < sorted.length; i++) {
+      const last = merged[merged.length - 1];
+      if (sorted[i].start <= last.end) {
+        last.end = Math.max(last.end, sorted[i].end);
+      } else {
+        merged.push({ ...sorted[i] });
+      }
+    }
+
+    let total = 0;
+    for (const w of windowIntervals) {
+      for (const b of merged) {
+        const s = Math.max(w.start, b.start);
+        const e = Math.min(w.end, b.end);
+        if (e > s) total += (e - s);
+      }
+    }
+    return total;
+  },
+
+  reserveMachineSegments(
+    occupiedMap: Map<string, { start: number; end: number }[]>,
+    stageId: StageId,
+    segments: { start: number; end: number }[],
+    machineWorkloads: { machineKey: string; timeSecPerUnit: number }[],
+    qty: number,
+    fallbackKeys: string[]
+  ) {
+    if (!segments || segments.length === 0) return;
+    if (machineWorkloads && machineWorkloads.length > 1) {
+      machineWorkloads.forEach((w, idx) => {
+        if (!w.machineKey) return;
+        const blockMs = Math.max(1000, w.timeSecPerUnit * Math.max(1, qty) * 1000);
+        const trimmed = this.trimSegmentsToDuration(segments, blockMs, idx === machineWorkloads.length - 1);
+        if (trimmed.length === 0) return;
+        const mapKey = `${stageId}::${w.machineKey}`;
+        const arr = occupiedMap.get(mapKey) || [];
+        arr.push(...trimmed);
+        occupiedMap.set(mapKey, arr);
+      });
+      return;
+    }
+
+    let finalSegments = segments;
+    if (machineWorkloads && machineWorkloads.length === 1 && machineWorkloads[0].timeSecPerUnit > 0) {
+      const blockMs = Math.max(1000, machineWorkloads[0].timeSecPerUnit * Math.max(1, qty) * 1000);
+      finalSegments = this.trimSegmentsToDuration(segments, blockMs, false);
+    }
+    if (finalSegments.length === 0) return;
+    const keys = (machineWorkloads && machineWorkloads.length === 1 && machineWorkloads[0].machineKey)
+      ? [machineWorkloads[0].machineKey]
+      : fallbackKeys;
+    keys.forEach(k => {
+      const mapKey = `${stageId}::${k}`;
+      const arr = occupiedMap.get(mapKey) || [];
+      arr.push(...finalSegments);
+      occupiedMap.set(mapKey, arr);
+    });
+  },
+
   scheduleTaskWithMachineQueue(
     readyTime: number,
     durationMs: number,
@@ -4985,7 +5226,8 @@ export const storageService = {
     machineKeys: string[],
     shiftConfigs: ShiftConfig[],
     occupiedMap: Map<string, { start: number; end: number }[]>,
-    overflowMode: 'ROLLOVER_NEXT_DAY' | 'OVERTIME_SAME_DAY' = 'ROLLOVER_NEXT_DAY'
+    overflowMode: 'ROLLOVER_NEXT_DAY' | 'OVERTIME_SAME_DAY' = 'ROLLOVER_NEXT_DAY',
+    machineWorkloadsMs?: { machineKey: string; timeMs: number }[]
   ): {
     start: number;
     end: number;
@@ -4996,12 +5238,18 @@ export const storageService = {
     otMsByDate: Record<string, number>;
   } {
     const keys = machineKeys && machineKeys.length > 0 ? machineKeys : ['__default__'];
+    const workloads = (machineWorkloadsMs && machineWorkloadsMs.length > 0)
+      ? machineWorkloadsMs
+      : keys.map(k => ({ machineKey: k, timeMs: Math.max(0, durationMs) }));
+    const isMultiMachinePipeline = workloads.length > 1;
+
     const config = shiftConfigs.find(c => c.stageId === stageId);
     const busyCombined: { start: number; end: number }[] = [];
-    keys.forEach(k => {
-      const list = occupiedMap.get(`${stageId}::${k}`);
+    if (!isMultiMachinePipeline) {
+      const singleKey = workloads[0]?.machineKey || keys[0];
+      const list = occupiedMap.get(`${stageId}::${singleKey}`);
       if (list && list.length > 0) busyCombined.push(...list);
-    });
+    }
 
     if (!config || !config.shifts || config.shifts.length === 0) {
       let s = readyTime;
@@ -5059,33 +5307,107 @@ export const storageService = {
       const dayEndCap = startOfDay(addDays(currentDay, 1)).getTime() - 1000;
       const initialCursorOnDay = cursor;
 
-      const freeSlots = this.subtractBusyIntervals(dayWork, busyCombined);
       let usedToday = false;
+      let allocatedMsToday = 0;
+      let isCapacityFullToday = false;
+      let otBusyList: { start: number; end: number }[] = busyCombined;
 
-      for (const slot of freeSlots) {
-        if (cursor >= slot.end) continue;
-        const segStart = Math.max(cursor, slot.start);
-        const avail = slot.end - segStart;
-        if (avail <= 0) continue;
-        const take = Math.min(remaining, avail);
-        const segEnd = segStart + take;
-        allocatedSegments.push({ start: segStart, end: segEnd });
-        if (firstStart === null) firstStart = segStart;
-        lastEnd = segEnd;
-        remaining -= take;
-        cursor = segEnd;
-        usedToday = true;
-        if (remaining <= 0) break;
+      if (!isMultiMachinePipeline) {
+        const alreadyBusyMsOnDay = this.sumIntervalsOverlapMs(busyCombined, dayWork);
+        const freeSlots = this.subtractBusyIntervals(dayWork, busyCombined);
+
+        for (const slot of freeSlots) {
+          if (cursor >= slot.end) continue;
+          const segStart = Math.max(cursor, slot.start);
+          const avail = slot.end - segStart;
+          if (avail <= 0) continue;
+          const take = Math.min(remaining, avail);
+          const segEnd = segStart + take;
+          allocatedSegments.push({ start: segStart, end: segEnd });
+          if (firstStart === null) firstStart = segStart;
+          lastEnd = segEnd;
+          remaining -= take;
+          allocatedMsToday += take;
+          cursor = segEnd;
+          usedToday = true;
+          if (remaining <= 0) break;
+        }
+
+        if (remaining > 0) {
+          const totalUsedOnDay = alreadyBusyMsOnDay + allocatedMsToday;
+          isCapacityFullToday = totalUsedOnDay >= (dayAvailMs - 1000) && (usedToday || initialCursorOnDay < lastWorkEnd);
+        }
+      } else {
+        // Multi-machine pipeline: kiểm tra năng lực thực tế trên từng máy riêng biệt thay vì gộp union chặn chéo các máy
+        const remFraction = durationMs > 0 ? Math.min(1, remaining / durationMs) : 0;
+        const machineStats = workloads.map(w => {
+          const mBusy = occupiedMap.get(`${stageId}::${w.machineKey}`) || [];
+          const alreadyBusyMs = this.sumIntervalsOverlapMs(mBusy, dayWork);
+          const remCapMs = Math.max(0, dayAvailMs - alreadyBusyMs);
+          const needMs = w.timeMs * remFraction;
+          const ratio = needMs > 0 ? Math.min(1, remCapMs / needMs) : 1;
+          return { ...w, mBusy, alreadyBusyMs, remCapMs, needMs, ratio };
+        });
+
+        let fitFractionByCap = 1;
+        let bnMachine = machineStats[0];
+        machineStats.forEach(ms => {
+          if (ms.ratio < fitFractionByCap) {
+            fitFractionByCap = ms.ratio;
+          }
+          if (
+            ms.ratio < bnMachine.ratio ||
+            (Math.abs(ms.ratio - bnMachine.ratio) < 1e-6 && ms.timeMs > bnMachine.timeMs)
+          ) {
+            bnMachine = ms;
+          }
+        });
+
+        otBusyList = bnMachine.mBusy;
+        const maxDurationAllowedToday = fitFractionByCap >= 0.9999
+          ? remaining
+          : Math.max(0, Math.floor(remaining * fitFractionByCap));
+
+        let remainingToAllocToday = maxDurationAllowedToday;
+        const freeSlots = this.subtractBusyIntervals(dayWork, bnMachine.mBusy);
+
+        for (const slot of freeSlots) {
+          if (remainingToAllocToday <= 0) break;
+          if (cursor >= slot.end) continue;
+          const segStart = Math.max(cursor, slot.start);
+          const avail = slot.end - segStart;
+          if (avail <= 0) continue;
+          const take = Math.min(remainingToAllocToday, avail);
+          const segEnd = segStart + take;
+          allocatedSegments.push({ start: segStart, end: segEnd });
+          if (firstStart === null) firstStart = segStart;
+          lastEnd = segEnd;
+          remaining -= take;
+          remainingToAllocToday -= take;
+          allocatedMsToday += take;
+          cursor = segEnd;
+          usedToday = true;
+        }
+
+        if (remaining > 0) {
+          const allocFractionOfWholePO = durationMs > 0 ? (allocatedMsToday / durationMs) : 0;
+          const anyMachineReachedFull = machineStats.some(ms => {
+            if (ms.timeMs <= 0) return false;
+            const totalW = ms.alreadyBusyMs + allocFractionOfWholePO * ms.timeMs;
+            return totalW >= (dayAvailMs - 1000);
+          });
+          const anyMachineAlreadyFullAndBlocked = fitFractionByCap < 0.9999 && machineStats.some(ms => ms.timeMs > 0 && ms.remCapMs <= 1000);
+          isCapacityFullToday = (anyMachineReachedFull || anyMachineAlreadyFullAndBlocked) && (usedToday || initialCursorOnDay < lastWorkEnd);
+        }
       }
 
       if (remaining > 0) {
         const dLabel = format(currentDay, 'dd/MM');
-        const hitCapacityToday = usedToday || initialCursorOnDay < lastWorkEnd;
-        if (hitCapacityToday && isUnder22h && !under22hOverflowDates.includes(dLabel)) {
+        if (isCapacityFullToday && isUnder22h && !under22hOverflowDates.includes(dLabel)) {
           under22hOverflowDates.push(dLabel);
         }
 
-        if (overflowMode === 'OVERTIME_SAME_DAY' && isUnder22h && hitCapacityToday) {
+        if (overflowMode === 'OVERTIME_SAME_DAY' && isUnder22h && isCapacityFullToday) {
           if (!overtimeDates.includes(dLabel)) overtimeDates.push(dLabel);
           otMsByDate[dLabel] = (otMsByDate[dLabel] || 0) + remaining;
 
@@ -5093,7 +5415,7 @@ export const storageService = {
           if (otWindowStart < dayEndCap) {
             const otFreeSlots = this.subtractBusyIntervals(
               [{ start: otWindowStart, end: dayEndCap }],
-              busyCombined
+              otBusyList
             );
             for (const slot of otFreeSlots) {
               const segStart = Math.max(otWindowStart, slot.start);
@@ -5122,7 +5444,7 @@ export const storageService = {
           break;
         }
 
-        if (usedToday && !overflowDates.includes(dLabel)) {
+        if (usedToday && isCapacityFullToday && !overflowDates.includes(dLabel)) {
           overflowDates.push(dLabel);
         }
         currentDay = addDays(currentDay, 1);
@@ -6105,9 +6427,14 @@ export const storageService = {
         durationMs: number,
         stageId: StageId,
         machineKeys: string[],
-        skipReserve: boolean = false
+        skipReserve: boolean = false,
+        machineWorkloads: { machineKey: string; timeSecPerUnit: number }[] = [],
+        qtyForWorkloads: number = 1
       ): { start: number; end: number; overflowDates: string[]; overtimeDates: string[] } => {
         const keys = machineKeys.length > 0 ? machineKeys : ['__default__'];
+        const machineWorkloadsMs = machineWorkloads.length > 0
+          ? machineWorkloads.map(w => ({ machineKey: w.machineKey, timeMs: Math.max(0, w.timeSecPerUnit * Math.max(1, qtyForWorkloads) * 1000) }))
+          : undefined;
         const res = this.scheduleTaskWithMachineQueue(
           readyTime,
           durationMs,
@@ -6115,19 +6442,15 @@ export const storageService = {
           keys,
           shiftConfigs,
           passOccupied,
-          capacityOverflowMode
+          capacityOverflowMode,
+          machineWorkloadsMs
         );
         res.under22hOverflowDates.forEach(d => passUnder22hDates.add(d));
         Object.keys(res.otMsByDate).forEach(d => {
           passOtMsByDate[d] = (passOtMsByDate[d] || 0) + (res.otMsByDate[d] || 0);
         });
         if (!skipReserve && res.allocatedSegments.length > 0) {
-          keys.forEach(k => {
-            const mapKey = `${stageId}::${k}`;
-            const arr = passOccupied.get(mapKey) || [];
-            arr.push(...res.allocatedSegments);
-            passOccupied.set(mapKey, arr);
-          });
+          this.reserveMachineSegments(passOccupied, stageId, res.allocatedSegments, machineWorkloads, qtyForWorkloads, keys);
         }
         return { start: res.start, end: res.end, overflowDates: res.overflowDates, overtimeDates: res.overtimeDates };
       };
@@ -6174,6 +6497,7 @@ export const storageService = {
         const steps = findNormStepsByPart(p.partId, 'LASER');
         let durationMs = 0;
         let machineKeys: string[] = ['__laser__'];
+        let machineWorkloads: { machineKey: string; timeSecPerUnit: number }[] = [];
         let calcMeta: {
           assignedMachines: string[];
           redirectedMachines: { from: string; to: string; reason?: string }[];
@@ -6184,6 +6508,7 @@ export const storageService = {
           const calc = calculateStageStepDuration(steps, qtyNeeded, 'LASER', machineStatuses);
           durationMs = calc.durationSec * 1000;
           if (calc.machineKeys.length > 0) machineKeys = calc.machineKeys;
+          machineWorkloads = calc.machineWorkloads;
           calcMeta = calc;
         } else {
           const secsPerUnit = getIndividualLaserSecs(p.partId);
@@ -6194,7 +6519,9 @@ export const storageService = {
           durationMs,
           'LASER',
           machineKeys,
-          calcMeta.unresolvedBrokenMachines.length > 0
+          calcMeta.unresolvedBrokenMachines.length > 0,
+          machineWorkloads,
+          qtyNeeded
         );
         p.plannedStartTime = start;
         p.expectedCompletionTime = end;
@@ -6218,7 +6545,9 @@ export const storageService = {
           calc.durationSec * 1000,
           'BENDING',
           calc.machineKeys,
-          calc.unresolvedBrokenMachines.length > 0
+          calc.unresolvedBrokenMachines.length > 0,
+          calc.machineWorkloads,
+          qtyNeeded
         );
         p.plannedStartTime = start;
         p.expectedCompletionTime = end;
@@ -6276,7 +6605,9 @@ export const storageService = {
             calc.durationSec * 1000,
             'WELDING',
             calc.machineKeys,
-            calc.unresolvedBrokenMachines.length > 0
+            calc.unresolvedBrokenMachines.length > 0,
+            calc.machineWorkloads,
+            qtyNeeded
           );
           p.plannedStartTime = start;
           p.expectedCompletionTime = end;
@@ -6332,7 +6663,9 @@ export const storageService = {
           calc.durationSec * 1000,
           'PAINTING',
           calc.machineKeys,
-          calc.unresolvedBrokenMachines.length > 0
+          calc.unresolvedBrokenMachines.length > 0,
+          calc.machineWorkloads,
+          qtyNeeded
         );
         p.plannedStartTime = start;
         p.expectedCompletionTime = end;
@@ -6578,12 +6911,156 @@ export const storageService = {
     return masterPo;
   },
 
+  buildDailyMachineOverloadMap(
+    ordersArg?: ProductionOrder[],
+    context?: {
+      norms?: ProductivityNorm[];
+      partsList?: Part[];
+      machineStatuses?: MachineStatusConfig[];
+      shiftConfigs?: ShiftConfig[];
+    }
+  ): Map<string, Set<string>> {
+    // Trả về map `${stageId}::${machineKey}` -> Set các ngày 'dd/MM' thực sự có tổng tải >= 100% quỹ giờ của máy trong ngày đó
+    const overloadMap = new Map<string, Set<string>>();
+    const orders = ordersArg || this.getProductionOrders();
+    const norms = context?.norms || this.getNorms();
+    const partsList = context?.partsList || this.getParts();
+    const machineStatuses = context?.machineStatuses || this.getMachineStatuses();
+    const shiftConfigs = context?.shiftConfigs || this.getShiftConfigs();
+    const partsMap = new Map<string, Part>(partsList.map(p => [p.id.trim().toUpperCase(), p]));
+
+    const masterStatusMap = new Map<string, string>();
+    orders.forEach(o => {
+      if (!o.masterPoId) masterStatusMap.set(o.id, o.status);
+    });
+
+    const normalizeLookup = (s: any): string => {
+      if (!s) return '';
+      return String(s)
+        .replace(/\u00A0/g, ' ')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/đ/g, 'd')
+        .replace(/Đ/g, 'd')
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '');
+    };
+    const sortSteps = (list: ProductivityNorm[]) => [...list].sort((a, b) => (a.stepOrder ?? 0) - (b.stepOrder ?? 0));
+    const getSteps = (partId: string, stageId: StageId): ProductivityNorm[] => {
+      let matches = norms.filter(n => n.stageId === stageId && n.partId === partId);
+      if (matches.length > 0) return sortSteps(matches);
+      const upper = partId.trim().toUpperCase();
+      matches = norms.filter(n => n.stageId === stageId && n.partId.trim().toUpperCase() === upper);
+      if (matches.length > 0) return sortSteps(matches);
+      const partObj = partsMap.get(upper);
+      if (partObj?.name) {
+        const cleanName = normalizeLookup(partObj.name);
+        matches = norms.filter(n => n.stageId === stageId && (
+          normalizeLookup(n.partId) === cleanName ||
+          (n.partName && normalizeLookup(n.partName) === cleanName)
+        ));
+        if (matches.length > 0) return sortSteps(matches);
+      }
+      const cleanId = normalizeLookup(partId);
+      return sortSteps(norms.filter(n => n.stageId === stageId && normalizeLookup(n.partId) === cleanId));
+    };
+
+    const occupied = this.buildOccupiedMachineIntervals(undefined, orders, {
+      shiftConfigs,
+      norms,
+      partsList,
+      machineStatuses
+    });
+
+    // Kiểm tra thêm theo ngày dự kiến (như bảng tải Excel) và theo khung giờ thực tế đã đặt lịch
+    const dayUsedSecByMachine = new Map<string, { stageId: StageId; mKey: string; dateObj: Date; ddMM: string; usedSec: number }>();
+
+    occupied.forEach((segs, stageMachineKey) => {
+      const sepIdx = stageMachineKey.indexOf('::');
+      if (sepIdx === -1) return;
+      const stageId = stageMachineKey.slice(0, sepIdx) as StageId;
+      const mKey = stageMachineKey.slice(sepIdx + 2);
+      const config = shiftConfigs.find(c => c.stageId === stageId);
+
+      // Nhóm các segment theo từng ngày làm việc
+      const daysSeen = new Set<number>();
+      segs.forEach(s => {
+        let cur = startOfDay(new Date(s.start));
+        const endDay = startOfDay(new Date(s.end)).getTime();
+        for (let g = 0; g < 180 && cur.getTime() <= endDay; g++) {
+          daysSeen.add(cur.getTime());
+          cur = addDays(cur, 1);
+        }
+      });
+
+      daysSeen.forEach(dayTs => {
+        const dayObj = new Date(dayTs);
+        const dayWork = config ? this.getDayWorkingIntervals(dayObj, config) : [];
+        if (dayWork.length === 0) return;
+        const usedMs = this.sumIntervalsOverlapMs(segs, dayWork);
+        const ddMM = format(dayObj, 'dd/MM');
+        const k = `${stageId}::${mKey}::${ddMM}`;
+        const prev = dayUsedSecByMachine.get(k);
+        const secVal = usedMs / 1000;
+        if (prev) prev.usedSec += secVal;
+        else dayUsedSecByMachine.set(k, { stageId, mKey, dateObj: dayObj, ddMM, usedSec: secVal });
+      });
+    });
+
+    // Đồng thời kiểm tra cộng dồn sản lượng theo ngày dự kiến (chuẩn Excel KHSX)
+    const excelBucketSecByMachine = new Map<string, { stageId: StageId; mKey: string; dateObj: Date; ddMM: string; usedSec: number }>();
+    orders.forEach(po => {
+      if (!po.stageId || po.status === 'COMPLETED' || po.status === 'REJECTED') return;
+      if (po.masterPoId) {
+        const ms = masterStatusMap.get(po.masterPoId);
+        if (!ms || ms === 'COMPLETED' || ms === 'REJECTED') return;
+      }
+      const remQty = Math.max(0, (po.targetQuantity || 0) - (po.producedQuantity || 0));
+      if (remQty <= 0) return;
+      const ts = po.expectedCompletionTime || po.plannedStartTime;
+      if (!ts) return;
+      const dObj = startOfDay(new Date(ts));
+      const ddMM = format(dObj, 'dd/MM');
+      const steps = getSteps(po.partId, po.stageId);
+      const calc = calculateStageStepDuration(steps, remQty, po.stageId, machineStatuses);
+      if (calc.unresolvedBrokenMachines.length > 0) return;
+      if (calc.machineWorkloads.length > 0) {
+        calc.machineWorkloads.forEach(w => {
+          const k = `${po.stageId}::${w.machineKey}::${ddMM}`;
+          const prev = excelBucketSecByMachine.get(k);
+          const secVal = remQty * w.timeSecPerUnit;
+          if (prev) prev.usedSec += secVal;
+          else excelBucketSecByMachine.set(k, { stageId: po.stageId!, mKey: w.machineKey, dateObj: dObj, ddMM, usedSec: secVal });
+        });
+      }
+    });
+
+    const markIfFull = (entry: { stageId: StageId; mKey: string; dateObj: Date; ddMM: string; usedSec: number }, thresholdOffsetSec: number) => {
+      const avail = this.getMachineDailyAvailableSeconds(entry.stageId, entry.mKey, entry.dateObj, shiftConfigs, machineStatuses);
+      if (avail > 0 && entry.usedSec >= avail - thresholdOffsetSec) {
+        const smKey = `${entry.stageId}::${entry.mKey}`;
+        let set = overloadMap.get(smKey);
+        if (!set) {
+          set = new Set<string>();
+          overloadMap.set(smKey, set);
+        }
+        set.add(entry.ddMM);
+      }
+    };
+
+    dayUsedSecByMachine.forEach(e => markIfFull(e, 60));
+    excelBucketSecByMachine.forEach(e => markIfFull(e, -1));
+
+    return overloadMap;
+  },
+
   getSubPOMachineDiagnostics(
     po: ProductionOrder,
     context?: {
       norms?: ProductivityNorm[];
       partsList?: Part[];
       machineStatuses?: MachineStatusConfig[];
+      dailyOverloadMap?: Map<string, Set<string>>;
     }
   ): {
     assignedMachines: string[];
@@ -6643,11 +7120,21 @@ export const storageService = {
     const qtyNeeded = Math.max(1, po.targetQuantity - (po.producedQuantity || 0));
     const calc = calculateStageStepDuration(steps, qtyNeeded, po.stageId, machineStatuses);
 
+    let validatedOverflowDates = po.capacityOverflowDates || [];
+    if (validatedOverflowDates.length > 0 && context?.dailyOverloadMap) {
+      const keysToCheck = calc.machineKeys.length > 0
+        ? calc.machineKeys
+        : [po.stageId === 'LASER' ? '__laser__' : '__default__'];
+      validatedOverflowDates = validatedOverflowDates.filter(dLabel =>
+        keysToCheck.some(k => context.dailyOverloadMap!.get(`${po.stageId}::${k}`)?.has(dLabel))
+      );
+    }
+
     return {
       assignedMachines: calc.assignedMachines.length > 0 ? calc.assignedMachines : (po.assignedMachines || []),
       redirectedMachines: calc.redirectedMachines,
       unresolvedBrokenMachines: calc.unresolvedBrokenMachines,
-      capacityOverflowDates: po.capacityOverflowDates || [],
+      capacityOverflowDates: validatedOverflowDates,
       overtimeDates: po.overtimeDates || []
     };
   },
@@ -6906,6 +7393,7 @@ export const storageService = {
           const steps = findNormStepsByPart(c.partId, stageId);
           let durationMs = 0;
           let machineKeys: string[] = stageId === 'LASER' ? ['__laser__'] : ['__default__'];
+          let machineWorkloads: { machineKey: string; timeSecPerUnit: number }[] = [];
           let calcMeta: {
             assignedMachines: string[];
             redirectedMachines: { from: string; to: string; reason?: string }[];
@@ -6916,6 +7404,7 @@ export const storageService = {
             const calc = calculateStageStepDuration(steps, qtyNeeded, stageId, machineStatuses);
             durationMs = calc.durationSec * 1000;
             if (calc.machineKeys.length > 0) machineKeys = calc.machineKeys;
+            machineWorkloads = calc.machineWorkloads;
             calcMeta = calc;
           } else if (stageId === 'LASER') {
             durationMs = qtyNeeded * getIndividualLaserSecs(c.partId) * 1000;
@@ -6923,14 +7412,12 @@ export const storageService = {
 
           const skipReserve = calcMeta.unresolvedBrokenMachines.length > 0;
           const childMode = c.capacityOverflowMode || masterOverflowMode;
-          const res = this.scheduleTaskWithMachineQueue(readyTime, durationMs, stageId, machineKeys, shiftConfigs, passOccupied, childMode);
+          const machineWorkloadsMs = machineWorkloads.length > 0
+            ? machineWorkloads.map(w => ({ machineKey: w.machineKey, timeMs: Math.max(0, w.timeSecPerUnit * Math.max(1, qtyNeeded) * 1000) }))
+            : undefined;
+          const res = this.scheduleTaskWithMachineQueue(readyTime, durationMs, stageId, machineKeys, shiftConfigs, passOccupied, childMode, machineWorkloadsMs);
           if (!skipReserve && res.allocatedSegments.length > 0) {
-            machineKeys.forEach(k => {
-              const mapKey = `${stageId}::${k}`;
-              const arr = passOccupied.get(mapKey) || [];
-              arr.push(...res.allocatedSegments);
-              passOccupied.set(mapKey, arr);
-            });
+            this.reserveMachineSegments(passOccupied, stageId, res.allocatedSegments, machineWorkloads, qtyNeeded, machineKeys);
           }
 
           const warning = calcMeta.unresolvedBrokenMachines.length > 0

@@ -3419,7 +3419,12 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
 
   const subPoDiagnosticsMap = useMemo(() => {
     const map = new Map<string, ReturnType<typeof storageService.getSubPOMachineDiagnostics>>();
-    const ctx = { norms: allNormsList, partsList: parts, machineStatuses: machineStatusesList };
+    const dailyOverloadMap = storageService.buildDailyMachineOverloadMap(orders, {
+      norms: allNormsList,
+      partsList: parts,
+      machineStatuses: machineStatusesList
+    });
+    const ctx = { norms: allNormsList, partsList: parts, machineStatuses: machineStatusesList, dailyOverloadMap };
     orders.forEach(o => {
       if (o.stageId && o.status !== 'COMPLETED' && o.status !== 'REJECTED') {
         map.set(o.id, storageService.getSubPOMachineDiagnostics(o, ctx));
@@ -3964,7 +3969,11 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
 
                       const masterBrokenCount = subOrders.filter(s => (subPoDiagnosticsMap.get(s.id)?.unresolvedBrokenMachines.length || 0) > 0).length;
                       const masterRedirectCount = subOrders.filter(s => (subPoDiagnosticsMap.get(s.id)?.redirectedMachines.length || 0) > 0).length;
-                      const masterOverflowCount = subOrders.filter(s => (s.capacityOverflowDates || []).length > 0).length;
+                      const masterOverflowCount = subOrders.filter(s => {
+                        if (s.status === 'COMPLETED' || s.status === 'REJECTED') return false;
+                        const dates = subPoDiagnosticsMap.get(s.id)?.capacityOverflowDates ?? s.capacityOverflowDates ?? [];
+                        return dates.length > 0;
+                      }).length;
                       const masterOvertimeCount = subOrders.filter(s => (s.overtimeDates || []).length > 0).length;
 
                       return (
@@ -4206,7 +4215,10 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                       const diag = sub.status !== 'COMPLETED' ? subPoDiagnosticsMap.get(sub.id) : undefined;
                       const hasBrokenUnresolved = Boolean(diag && diag.unresolvedBrokenMachines.length > 0);
                       const hasRedirected = Boolean(diag && diag.redirectedMachines.length > 0);
-                      const hasOverflow = Boolean((sub.capacityOverflowDates || []).length > 0);
+                      const effectiveOverflowDates = diag
+                        ? diag.capacityOverflowDates
+                        : (sub.status !== 'COMPLETED' && sub.status !== 'REJECTED' ? (sub.capacityOverflowDates || []) : []);
+                      const hasOverflow = effectiveOverflowDates.length > 0;
                       const hasOvertime = Boolean((sub.overtimeDates || []).length > 0);
                       return (
                         <tr
@@ -4265,7 +4277,7 @@ function ProductionOrderView({ parts, onUpdate, productionOrders, onNavigateToOd
                                 )}
                                 {hasOverflow && (
                                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-orange-100 text-orange-800 border border-orange-200 text-[11px] font-bold">
-                                    ⚡ Vượt tải ngày ({sub.capacityOverflowDates!.join(', ')})
+                                    ⚡ Vượt tải ngày ({effectiveOverflowDates.join(', ')})
                                   </span>
                                 )}
                               </div>

@@ -1032,7 +1032,7 @@ export const exportDetailedProductionPlan = (
             let maxFit = remToAlloc;
             const fitByBlock = machineDemandBlocks.map(b => {
               const remSec = getMachineRemainingSec(b.machineKey, targetDate);
-              const fitOnMachine = b.timeSec > 0 ? Math.floor(remSec / b.timeSec) : remToAlloc;
+              const fitOnMachine = b.timeSec > 0 ? Math.floor((remSec / b.timeSec) + 1e-6) : remToAlloc;
               return {
                 machineName: b.machineDisplay || b.machineKey,
                 fitOnMachine
