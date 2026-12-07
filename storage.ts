@@ -611,7 +611,8 @@ async function flushPendingInventorySaves() {
       original_part_id: item.originalPartId || '',
       stage_id: item.stageId,
       location: item.location,
-      quantity: Math.round(Number(item.quantity || 0) * 10000) / 10000
+      quantity: Math.round(Number(item.quantity || 0) * 10000) / 10000,
+      updated_at: new Date(item.lastUpdated || Date.now()).toISOString()
     }));
     for (let i = 0; i < dbRows.length; i += 150) {
       const chunk = dbRows.slice(i, i + 150);
@@ -638,7 +639,8 @@ async function persistInventoryToSupabase(inventory: InventoryItem[]) {
       original_part_id: item.originalPartId || '',
       stage_id: item.stageId,
       location: item.location,
-      quantity: Math.round(Number(item.quantity || 0) * 10000) / 10000
+      quantity: Math.round(Number(item.quantity || 0) * 10000) / 10000,
+      updated_at: new Date(item.lastUpdated || Date.now()).toISOString()
     }));
     for (let i = 0; i < dbRows.length; i += 150) {
       const chunk = dbRows.slice(i, i + 150);
@@ -1124,6 +1126,7 @@ export function clearCache(key?: string) {
     lastIncrementalQrMs = null;
     todayTransactionsSynced = false;
     stageXntSessionCache.clear();
+    stageAgeTxSessionCache.clear();
   }
 }
 
@@ -1177,6 +1180,7 @@ export function isGlazingPlanFullyCompleted(
 const singleDayTxCache = new Map<string, { data: { transactions: Transaction[]; glazingLabels: Transaction[] }; expiry: number }>();
 const rangeTxCache = new Map<string, { data: { transactions: Transaction[]; glazingLabels: Transaction[] }; expiry: number }>();
 const stageXntSessionCache = new Map<string, { transactions: Transaction[]; startDate: string; endDate: string; fetchedAt: number }>();
+const stageAgeTxSessionCache = new Map<StageId, Transaction[]>();
 
 export function clearReportCache(dateStr?: string, clearAllXnt: boolean = true) {
   if (dateStr) {
@@ -1187,6 +1191,7 @@ export function clearReportCache(dateStr?: string, clearAllXnt: boolean = true) 
   rangeTxCache.clear();
   if (clearAllXnt) {
     stageXntSessionCache.clear();
+    stageAgeTxSessionCache.clear();
   } else {
     const todayStr = getLocalTodayDateStr();
     Array.from(stageXntSessionCache.entries()).forEach(([k, v]) => {
@@ -3425,6 +3430,94 @@ export const storageService = {
         endDate: bounds.endDate,
         fromCache: false,
       };
+    }
+  },
+
+  /**
+   * 4. TRUY VẤN GỌN TUỔI TỒN LINH KIỆN THEO TỪNG CÔNG ĐOẠN (36 NGÀY, CACHE THEO PHIÊN)
+   * - Chỉ tải 8 cột nhẹ (không kéo qr_data, po_id, part_name, ghi chú) cho đúng 1 công đoạn đang mở.
+   * - Giúp tính chính xác FIFO tuổi tồn kho IN / OUT / KHO_NG / Phế liệu mà không làm nặng nút đồng bộ header.
+   */
+  async fetchStageInventoryAgeTransactions(stageId: StageId, forceRefresh: boolean = false): Promise<Transaction[]> {
+    if (!forceRefresh) {
+      const cachedAge = stageAgeTxSessionCache.get(stageId);
+      if (cachedAge) return cachedAge;
+
+      // Nếu XNT đã tải dải >= 35 ngày cho công đoạn này thì tận dụng luôn (0 query)
+      const past34 = getPastDateStrVN(34);
+      const todayStr = getLocalTodayDateStr();
+      for (const entry of stageXntSessionCache.values()) {
+        if (
+          entry.transactions.length > 0 &&
+          entry.startDate <= past34 &&
+          entry.endDate >= todayStr &&
+          entry.transactions.some(t => t.stageId === stageId)
+        ) {
+          const reused = entry.transactions.filter(
+            t => t.stageId === stageId && (t.type === 'STAGE_IN' || t.type === 'STAGE_OUT' || t.type === 'DEFECT')
+          );
+          stageAgeTxSessionCache.set(stageId, reused);
+          return reused;
+        }
+      }
+    }
+
+    const cutoffMs = Date.now() - 36 * 24 * 60 * 60 * 1000;
+    const localStageTxs = this.getTransactions().filter(
+      t => t && t.stageId === stageId && t.timestamp >= cutoffMs && (t.type === 'STAGE_IN' || t.type === 'STAGE_OUT' || t.type === 'DEFECT')
+    );
+
+    if (!isSupabaseConfigured) {
+      stageAgeTxSessionCache.set(stageId, localStageTxs);
+      return localStageTxs;
+    }
+
+    try {
+      const AGE_COLUMNS = 'id, type, part_id, original_part_id, quantity, stage_id, location, timestamp';
+      const PAGE_SIZE = 1000;
+      let from = 0;
+      const fetched: Transaction[] = [];
+
+      while (true) {
+        const { data, error } = await supabase
+          .from('wip_transactions')
+          .select(AGE_COLUMNS)
+          .eq('stage_id', stageId)
+          .in('type', ['STAGE_IN', 'STAGE_OUT', 'DEFECT'])
+          .gte('timestamp', cutoffMs)
+          .order('timestamp', { ascending: false })
+          .range(from, from + PAGE_SIZE - 1);
+
+        if (error) throw error;
+        if (!data || data.length === 0) break;
+
+        for (const r of data as any[]) {
+          fetched.push({
+            id: r.id,
+            type: r.type,
+            partId: r.part_id,
+            originalPartId: r.original_part_id || undefined,
+            quantity: Number(r.quantity) || 0,
+            stageId: r.stage_id,
+            location: r.location || undefined,
+            timestamp: Number(r.timestamp),
+          });
+        }
+
+        if (data.length < PAGE_SIZE) break;
+        from += PAGE_SIZE;
+        if (from >= 20000) break;
+      }
+
+      const txMap = new Map<string, Transaction>();
+      fetched.forEach(t => txMap.set(t.id, t));
+      localStageTxs.forEach(t => { if (!txMap.has(t.id)) txMap.set(t.id, t); });
+      const merged = Array.from(txMap.values()).sort((a, b) => b.timestamp - a.timestamp);
+      stageAgeTxSessionCache.set(stageId, merged);
+      return merged;
+    } catch (err: any) {
+      console.warn('[Supabase Age] fetchStageInventoryAgeTransactions fallback to local:', err?.message || err);
+      return localStageTxs;
     }
   },
 
@@ -9236,7 +9329,7 @@ export const storageService = {
           while (true) {
             const { data, error } = await supabase
               .from('wip_inventory')
-              .select('part_id, original_part_id, stage_id, location, quantity')
+              .select('part_id, original_part_id, stage_id, location, quantity, updated_at')
               .range(from, from + invPageSize - 1);
             if (error || !data || data.length === 0) break;
             rows.push(...data);
@@ -9378,7 +9471,8 @@ export const storageService = {
           originalPartId: r.original_part_id || undefined,
           stageId: r.stage_id,
           location: r.location,
-          quantity: Number(r.quantity) || 0
+          quantity: Number(r.quantity) || 0,
+          lastUpdated: r.updated_at ? new Date(r.updated_at).getTime() : undefined
         }));
         cache[STORAGE_KEYS.INVENTORY] = inv;
         try {
@@ -9579,7 +9673,7 @@ export const storageService = {
       while (true) {
         const { data, error } = await supabase
           .from('wip_inventory')
-          .select('part_id, original_part_id, stage_id, location, quantity')
+          .select('part_id, original_part_id, stage_id, location, quantity, updated_at')
           .range(invFrom, invFrom + 999);
         if (error) throw error;
         if (!data || data.length === 0) break;
@@ -9592,7 +9686,8 @@ export const storageService = {
         originalPartId: r.original_part_id || undefined,
         stageId: r.stage_id,
         location: r.location,
-        quantity: Number(r.quantity) || 0
+        quantity: Number(r.quantity) || 0,
+        lastUpdated: r.updated_at ? new Date(r.updated_at).getTime() : undefined
       }));
       cache[STORAGE_KEYS.INVENTORY] = inv;
       try {

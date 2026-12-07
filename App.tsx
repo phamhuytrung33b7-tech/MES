@@ -1959,6 +1959,7 @@ export default function App() {
                   labels={labels}
                   onPrint={handlePrint}
                   aggregatedGlazingOut={aggregatedGlazingOut}
+                  currentUser={currentUser}
                 />
               )}
               {currentView === 'odd_po' && (
@@ -8883,6 +8884,13 @@ function exportStageXntToExcel(report: StageXntReport) {
 function DashboardView({ inventory, parts, transactions, labels, refreshData, setDefectModal, dclrNorms, dclrNormsMap, glazingHSQD, currentUser }: any) {
   const activeUser = currentUser || storageService.getCurrentUser();
   const isAdmin = activeUser?.role === 'ADMIN';
+  const canViewStageXntReports = Boolean(
+    activeUser && (
+      activeUser.role === 'ADMIN' ||
+      (activeUser.username || '').trim().toLowerCase() === 'admin' ||
+      (activeUser.username || '').trim().toLowerCase() === 'totruong'
+    )
+  );
   const canAddInventory = isAdmin || Boolean(activeUser?.canAddInventory);
   const [selectedStageDetail, setSelectedStageDetail] = useState<StageId | null>(null);
   const [expandedInventoryKeys, setExpandedInventoryKeys] = useState<Set<string>>(new Set());
@@ -9664,16 +9672,37 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     }
   }, []);
 
-  // Khi mở chi tiết công đoạn: luôn khởi tạo mặc định chế độ "Trong ngày" (Hôm nay) cực nhanh
+  const [stageAgeTxs, setStageAgeTxs] = useState<Transaction[]>([]);
+  const ageReqSeqRef = useRef<number>(0);
+
+  // Khi mở chi tiết công đoạn: tải tuổi tồn linh kiện (36 ngày, cache theo phiên cho mọi user);
+  // chỉ admin và totruong mới tải & hiển thị báo cáo XNT / Yield & Scrap.
   useEffect(() => {
-    if (!selectedStageDetail) return;
+    if (!selectedStageDetail) {
+      setStageAgeTxs([]);
+      return;
+    }
+    const ageSeq = ++ageReqSeqRef.current;
+    storageService.fetchStageInventoryAgeTransactions(selectedStageDetail)
+      .then(ageRows => {
+        if (ageSeq === ageReqSeqRef.current) {
+          setStageAgeTxs(ageRows);
+        }
+      })
+      .catch(() => {
+        if (ageSeq === ageReqSeqRef.current) {
+          setStageAgeTxs([]);
+        }
+      });
+
+    if (!canViewStageXntReports) return;
     const todayStr = getLocalTodayDateStr();
     if (selectedStageDetail === 'LASER') {
       loadLaserXntRange(todayStr, todayStr);
     } else {
       loadStageXntRange(selectedStageDetail, todayStr, todayStr);
     }
-  }, [selectedStageDetail, loadLaserXntRange, loadStageXntRange]);
+  }, [selectedStageDetail, canViewStageXntReports, loadLaserXntRange, loadStageXntRange]);
 
   const effectiveLaserTxs = useMemo(() => {
     const todayStr = getLocalTodayDateStr();
@@ -9708,8 +9737,29 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     return Array.from(mergedMap.values());
   }, [selectedStageDetail, stageXntLoadedTxs, transactions, stageXntActiveFromDate, stageXntActiveToDate]);
 
+  const effectiveStageAgeTxs = useMemo(() => {
+    if (!selectedStageDetail) return transactions || [];
+    const mergedMap = new Map<string, Transaction>();
+    const appendList = (list: Transaction[] | null | undefined) => {
+      if (!Array.isArray(list)) return;
+      for (const t of list) {
+        if (!t) continue;
+        if (t.stageId === selectedStageDetail || t.sourceStageId === selectedStageDetail) {
+          mergedMap.set(t.id, t);
+        }
+      }
+    };
+    appendList(stageAgeTxs);
+    if (canViewStageXntReports) {
+      appendList(selectedStageDetail === 'LASER' ? effectiveLaserTxs : effectiveStageXntTxs);
+    }
+    appendList(transactions);
+    return Array.from(mergedMap.values());
+  }, [selectedStageDetail, stageAgeTxs, canViewStageXntReports, effectiveLaserTxs, effectiveStageXntTxs, transactions]);
+
   // Tính toán Tỷ lệ cắt tôn & Tỷ lệ phế liệu (Yield & Scrap Calculation) theo quãng ngày đang tải
   const laserYieldReport = useMemo(() => {
+    if (!canViewStageXntReports) return null;
     const bom = storageService.getBOM();
     const bomV2 = storageService.getBOMV2();
     const modelBom = storageService.getModelBOM();
@@ -10336,10 +10386,10 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       totalOutQty: filteredOutDetails.reduce((sum, d) => sum + d.quantity, 0),
       totalDefectQty: filteredDefectDetails.reduce((sum, d) => sum + d.quantity, 0),
     };
-  }, [inventory, parts, laserScrapItems, laserYieldPoFilter, effectiveLaserTxs, laserActiveFromDate, laserActiveToDate]);
+  }, [canViewStageXntReports, inventory, parts, laserScrapItems, laserYieldPoFilter, effectiveLaserTxs, laserActiveFromDate, laserActiveToDate]);
 
   const stageXntReport = useMemo(() => {
-    if (!selectedStageDetail) return null;
+    if (!selectedStageDetail || !canViewStageXntReports) return null;
     const isLaser = selectedStageDetail === 'LASER';
     return computeStageXntReport({
       stageId: selectedStageDetail,
@@ -10353,10 +10403,11 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       bomV2: storageService.getBOMV2(),
       productionOrders: storageService.getProductionOrders(),
     });
-  }, [selectedStageDetail, laserActiveFromDate, laserActiveToDate, stageXntActiveFromDate, stageXntActiveToDate, inventory, effectiveLaserTxs, effectiveStageXntTxs, parts, hiddenInventoryItems]);
+  }, [selectedStageDetail, canViewStageXntReports, laserActiveFromDate, laserActiveToDate, stageXntActiveFromDate, stageXntActiveToDate, inventory, effectiveLaserTxs, effectiveStageXntTxs, parts, hiddenInventoryItems]);
 
   useEffect(() => {
     if (
+      canViewStageXntReports &&
       selectedStageDetail === 'LASER' &&
       !isLoadingLaserXnt &&
       laserYieldReport &&
@@ -10370,9 +10421,10 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
         refreshData();
       }
     }
-  }, [selectedStageDetail, isLoadingLaserXnt, laserYieldReport, laserYieldPoFilter, inventory, refreshData]);
+  }, [canViewStageXntReports, selectedStageDetail, isLoadingLaserXnt, laserYieldReport, laserYieldPoFilter, inventory, refreshData]);
 
   const exportLaserYieldReportExcel = () => {
+    if (!laserYieldReport) return;
     const wb = XLSX.utils.book_new();
     const title = `BÁO CÁO HIỆU SUẤT CẮT TÔN & TỶ LỆ PHẾ LIỆU (YIELD & SCRAP) - ${laserYieldReport.dayCount} NGÀY (${laserYieldReport.thirtyFiveDaysAgoStr} ➔ ${laserYieldReport.todayStr})`;
     const dateStrFormatted = format(new Date(), 'dd/MM/yyyy HH:mm');
@@ -11528,9 +11580,11 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                 const isLaser7D = laserActiveFromDate === getPastDateStrVN(6) && laserActiveToDate === todayVN;
                 const isLaser30D = laserActiveFromDate === getPastDateStrVN(29) && laserActiveToDate === todayVN;
                 const isLaser35D = laserActiveFromDate === getPastDateStrVN(34) && laserActiveToDate === todayVN;
+                const totalScrapInStockKg = laserScrapItems.reduce((sum, item) => sum + item.quantity, 0);
                 return (
                 <>
-                  {/* WIDGET: HIỆU SUẤT CẮT TÔN & TỶ LỆ PHẾ LIỆU (YIELD & SCRAP) */}
+                  {/* WIDGET: HIỆU SUẤT CẮT TÔN & TỶ LỆ PHẾ LIỆU (YIELD & SCRAP) - CHỈ ADMIN & TOTRUONG */}
+                  {canViewStageXntReports && laserYieldReport && (
                   <div 
                     style={{ fontFamily: '"Times New Roman", Times, Georgia, serif' }}
                     className="mb-4 sm:mb-6 p-4 sm:p-6 bg-gradient-to-br from-white via-indigo-50/25 to-blue-50/35 border-2 border-indigo-300 rounded-xl sm:rounded-2xl shadow-sm text-gray-900"
@@ -12016,6 +12070,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                       </div>
                     )}
                   </div>
+                  )}
 
                   <div className="mb-4 sm:mb-8 p-4 sm:p-6 bg-gradient-to-r from-amber-50/90 via-amber-50/40 to-orange-50/60 border-2 border-amber-300 rounded-xl sm:rounded-2xl shadow-sm">
                   <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
@@ -12043,7 +12098,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                         <div className="text-[10px] font-bold font-mono uppercase text-amber-700 tracking-wider">Tổng khối lượng phế liệu</div>
                         <div className="flex items-baseline gap-1.5 justify-end">
                           <span className="text-2xl sm:text-3xl font-black font-mono text-amber-600">
-                            {laserYieldReport.scrapInStock.toFixed(4)}
+                            {totalScrapInStockKg.toFixed(4)}
                           </span>
                           <span className="text-xs font-bold font-mono uppercase text-amber-800">KG</span>
                         </div>
@@ -12056,7 +12111,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                     {laserScrapItems.length > 0 ? (
                       laserScrapItems.map((item, idx) => {
                         const part = parts.find(p => p.id === item.partId || p.name === item.partId);
-                        const ageBatches = getInventoryBatches(item, transactions);
+                        const ageBatches = getInventoryBatches(item, effectiveStageAgeTxs);
                         const ageInfo = ageBatches.length > 0 ? ageBatches[0].ageInfo : null;
                         const itemDisplayQty = item.quantity;
 
@@ -12137,7 +12192,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                 );
               })()}
 
-              {selectedStageDetail !== 'LASER' && stageXntReport && (() => {
+              {canViewStageXntReports && selectedStageDetail !== 'LASER' && stageXntReport && (() => {
                 const todayVN = getLocalTodayDateStr();
                 const isStageTodayMode = stageXntActiveFromDate === todayVN && stageXntActiveToDate === todayVN;
                 const hasStageDraftDiff = stageXntDraftFromDate !== stageXntActiveFromDate || stageXntDraftToDate !== stageXntActiveToDate;
@@ -12425,7 +12480,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                             const qty = item.quantity;
                             const displayQty = (part?.level === 3 || originalPart?.level === 3) ? qty.toFixed(4) : qty;
                             const displayUnit = part?.unit || originalPart?.unit || 'Bộ';
-                            const ageBatches = getInventoryBatches(item, transactions);
+                            const ageBatches = getInventoryBatches(item, effectiveStageAgeTxs);
                             const ageInfo = ageBatches.length > 0 ? ageBatches[0].ageInfo : null;
                             const itemKey = `IN-${item.partId}-${item.originalPartId}`;
                             const isExpanded = expandedInventoryKeys.has(itemKey);
@@ -12649,7 +12704,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                             const qty = item.quantity;
                             const displayQty = (part?.level === 3 || originalPart?.level === 3) ? qty.toFixed(4) : qty;
                             const displayUnit = part?.unit || originalPart?.unit || 'Bộ';
-                            const ageBatches = getInventoryBatches(item, transactions);
+                            const ageBatches = getInventoryBatches(item, effectiveStageAgeTxs);
                             const ageInfo = ageBatches.length > 0 ? ageBatches[0].ageInfo : null;
                             const itemKey = `OUT-${item.partId}-${item.originalPartId}`;
                             const isExpanded = expandedInventoryKeys.has(itemKey);
@@ -12849,7 +12904,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                             const qty = item.quantity;
                             const displayQty = (part?.level === 3 || originalPart?.level === 3) ? qty.toFixed(4) : qty;
                             const displayUnit = part?.unit || originalPart?.unit || 'Bộ';
-                            const ageBatches = getInventoryBatches(item, transactions);
+                            const ageBatches = getInventoryBatches(item, effectiveStageAgeTxs);
                             const ageInfo = ageBatches.length > 0 ? ageBatches[0].ageInfo : null;
                             const itemKey = `DEFECT-${item.partId}-${item.originalPartId}`;
                             const isExpanded = expandedInventoryKeys.has(itemKey);
@@ -17006,9 +17061,16 @@ function GlazingComponentPrintCard({ norm, plan, idx, onPrint, onRecordProductio
   );
 }
 
-function GlazingView({ parts, inventory: globalInventory, transactions, onManualInbound, setDefectModal, refreshData, labels, onPrint, aggregatedGlazingOut }: any) {
+function GlazingView({ parts, inventory: globalInventory, transactions, onManualInbound, setDefectModal, refreshData, labels, onPrint, aggregatedGlazingOut, currentUser: propCurrentUser }: any) {
   const inventory = globalInventory || [];
-  const currentUser = storageService.getCurrentUser();
+  const currentUser = propCurrentUser || storageService.getCurrentUser();
+  const canViewStageXntReports = Boolean(
+    currentUser && (
+      currentUser.role === 'ADMIN' ||
+      (currentUser.username || '').trim().toLowerCase() === 'admin' ||
+      (currentUser.username || '').trim().toLowerCase() === 'totruong'
+    )
+  );
   const canAddInventory = currentUser?.role === 'ADMIN' || Boolean(currentUser?.canAddInventory);
   const [activeTab, setActiveTab] = useState<'INVENTORY' | 'INBOUND' | 'OUTBOUND' | 'QUICK_PRINT' | 'PLANNING' | 'CONFIG'>('INVENTORY');
   const [glazingDraftFromDate, setGlazingDraftFromDate] = useState(() => getLocalTodayDateStr());
@@ -17045,11 +17107,11 @@ function GlazingView({ parts, inventory: globalInventory, transactions, onManual
   }, []);
 
   useEffect(() => {
-    if (activeTab === 'INVENTORY') {
+    if (activeTab === 'INVENTORY' && canViewStageXntReports) {
       const todayStr = getLocalTodayDateStr();
       loadGlazingXntRange(todayStr, todayStr);
     }
-  }, [activeTab, loadGlazingXntRange]);
+  }, [activeTab, canViewStageXntReports, loadGlazingXntRange]);
 
   const effectiveGlazingTxs = useMemo(() => {
     const todayStr = getLocalTodayDateStr();
@@ -17068,6 +17130,7 @@ function GlazingView({ parts, inventory: globalInventory, transactions, onManual
   }, [glazingLoadedTxs, transactions, glazingActiveFromDate, glazingActiveToDate]);
 
   const glazingXntReport = useMemo(() => {
+    if (!canViewStageXntReports) return null;
     return computeStageXntReport({
       stageId: 'GLAZING',
       fromDate: glazingActiveFromDate,
@@ -17080,7 +17143,7 @@ function GlazingView({ parts, inventory: globalInventory, transactions, onManual
       bomV2: storageService.getBOMV2(),
       productionOrders: storageService.getProductionOrders(),
     });
-  }, [glazingActiveFromDate, glazingActiveToDate, inventory, effectiveGlazingTxs, parts]);
+  }, [canViewStageXntReports, glazingActiveFromDate, glazingActiveToDate, inventory, effectiveGlazingTxs, parts]);
   const [showEditInventoryModal, setShowEditInventoryModal] = useState<{ partId: string, quantity: number, stageId: any, location: any } | null>(null);
   const [showGlazingAddModal, setShowGlazingAddModal] = useState(false);
   const [glazingAddPartId, setGlazingAddPartId] = useState('');
@@ -18494,7 +18557,8 @@ function GlazingView({ parts, inventory: globalInventory, transactions, onManual
           const isGlazing30D = glazingActiveFromDate === getPastDateStrVN(29) && glazingActiveToDate === todayVN;
           return (
           <div className="space-y-5">
-            {/* Khối thống kê Xuất - Nhập - Tồn (XNT) Dán Kính giống Cắt Laser */}
+            {/* Khối thống kê Xuất - Nhập - Tồn (XNT) Dán Kính giống Cắt Laser - CHỈ ADMIN & TOTRUONG */}
+            {canViewStageXntReports && glazingXntReport && (
             <div className="p-4 sm:p-5 bg-gradient-to-br from-white via-indigo-50/25 to-blue-50/30 border-2 border-indigo-200 rounded-xl sm:rounded-2xl shadow-sm text-gray-900">
               <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-3 pb-4 border-b border-indigo-200">
                 <div className="flex items-center gap-3">
@@ -18707,6 +18771,7 @@ function GlazingView({ parts, inventory: globalInventory, transactions, onManual
                 </div>
               )}
             </div>
+            )}
 
             <div className="flex items-center justify-between mb-3 sm:mb-4">
               <h3 className="text-sm sm:text-base md:text-lg font-bold uppercase flex items-center gap-2">
