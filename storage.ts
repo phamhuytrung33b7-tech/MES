@@ -62,6 +62,10 @@ let isSyncing = false;
 let lastSyncTime: number | null = null;
 let syncError: string | null = null;
 let isRemoteHydrated = false; // CHẶN ĐẨY DỮ LIỆU CŨ: Tuyệt đối chỉ cho phép write-through sau khi đã PULL thành công từ Cloud
+let lastIncrementalTxSyncMs: number | null = null;
+let lastIncrementalConfigIso: string | null = null;
+let lastIncrementalQrMs: number | null = null;
+let todayTransactionsSynced = false;
 
 export function setRemoteHydrated(val: boolean = true) {
   isRemoteHydrated = val;
@@ -903,7 +907,7 @@ let txSaveTimer: any = null;
 function queueTransactionInsert(tx: Transaction) {
   if (!isSupabaseConfigured || !tx || !tx.id) return;
   isRemoteHydrated = true;
-  clearReportCache();
+  clearReportCache(undefined, false);
   pendingTxs.push(tx);
   if (!txSaveTimer) {
     txSaveTimer = setTimeout(flushPendingTransactions, 600);
@@ -1059,6 +1063,53 @@ function getCached<T>(key: string, fetchFn: () => T): T {
   return data;
 }
 
+export function getLocalTodayDateStr(): string {
+  const vnMs = Date.now() + 7 * 60 * 60 * 1000;
+  const d = new Date(vnMs);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export function getPastDateStrVN(days: number): string {
+  const vnMs = Date.now() + 7 * 60 * 60 * 1000 - days * 24 * 60 * 60 * 1000;
+  const d = new Date(vnMs);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export function getVNDateRangeBounds(startDateStr: string, endDateStr: string): {
+  startDate: string;
+  endDate: string;
+  startMs: number;
+  endMs: number;
+  startIso: string;
+  endIso: string;
+} {
+  const fallbackToday = getLocalTodayDateStr();
+  const isValid = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test((s || '').trim());
+  let f = isValid(startDateStr) ? startDateStr.trim() : fallbackToday;
+  let t = isValid(endDateStr) ? endDateStr.trim() : fallbackToday;
+  if (f > t) {
+    const tmp = f;
+    f = t;
+    t = tmp;
+  }
+  const startDateObj = new Date(`${f}T00:00:00.000+07:00`);
+  const endDateObj = new Date(`${t}T23:59:59.999+07:00`);
+  return {
+    startDate: f,
+    endDate: t,
+    startMs: startDateObj.getTime(),
+    endMs: endDateObj.getTime(),
+    startIso: startDateObj.toISOString(),
+    endIso: endDateObj.toISOString(),
+  };
+}
+
 export function clearCache(key?: string) {
   if (key) {
     delete cache[key];
@@ -1068,6 +1119,11 @@ export function clearCache(key?: string) {
   } else {
     Object.keys(cache).forEach(k => delete cache[k]);
     effectivePartIdCache.clear();
+    lastIncrementalTxSyncMs = null;
+    lastIncrementalConfigIso = null;
+    lastIncrementalQrMs = null;
+    todayTransactionsSynced = false;
+    stageXntSessionCache.clear();
   }
 }
 
@@ -1120,14 +1176,25 @@ export function isGlazingPlanFullyCompleted(
 // IN-MEMORY TTL CACHE: Giảm tải Log Ingestion cho Supabase Free Tier bằng cách lưu đệm kết quả query báo cáo
 const singleDayTxCache = new Map<string, { data: { transactions: Transaction[]; glazingLabels: Transaction[] }; expiry: number }>();
 const rangeTxCache = new Map<string, { data: { transactions: Transaction[]; glazingLabels: Transaction[] }; expiry: number }>();
+const stageXntSessionCache = new Map<string, { transactions: Transaction[]; startDate: string; endDate: string; fetchedAt: number }>();
 
-export function clearReportCache(dateStr?: string) {
+export function clearReportCache(dateStr?: string, clearAllXnt: boolean = true) {
   if (dateStr) {
     singleDayTxCache.delete(dateStr);
   } else {
     singleDayTxCache.clear();
   }
   rangeTxCache.clear();
+  if (clearAllXnt) {
+    stageXntSessionCache.clear();
+  } else {
+    const todayStr = getLocalTodayDateStr();
+    Array.from(stageXntSessionCache.entries()).forEach(([k, v]) => {
+      if (v.endDate >= todayStr) {
+        stageXntSessionCache.delete(k);
+      }
+    });
+  }
 }
 
 export const DEFAULT_SYSTEM_USERS: UserAccount[] = [
@@ -2914,10 +2981,14 @@ export const storageService = {
     }
 
     const [y, m, d] = dateStr.split('-').map(Number);
-    const startMs = new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
+    const startDateObj = new Date(`${dateStr}T00:00:00.000+07:00`);
+    const nextDayUtc = new Date(Date.UTC(y, m - 1, d + 1));
+    const nextDayStr = nextDayUtc.toISOString().slice(0, 10);
     // Ca Đêm của ngày dateStr kéo dài từ 19:00 ngày dateStr đến 06:00 sáng ngày hôm sau (d + 1)
-    // Lấy đến 12:00 trưa ngày hôm sau để bao gồm trọn vẹn Ca Đêm
-    const endMs = new Date(y, m - 1, d + 1, 12, 0, 0, 0).getTime();
+    // Lấy đến 12:00 trưa ngày hôm sau theo giờ +07:00 để bao gồm trọn vẹn Ca Đêm
+    const endDateObj = new Date(`${nextDayStr}T12:00:00.000+07:00`);
+    const startMs = startDateObj.getTime();
+    const endMs = endDateObj.getTime();
 
     if (!isSupabaseConfigured) {
       const localTxs = this.getTransactions().filter(t => t.timestamp >= startMs && t.timestamp <= endMs);
@@ -3041,26 +3112,22 @@ export const storageService = {
       return cached.data;
     }
 
-    const [sY, sM, sD] = startDateStr.split('-').map(Number);
-    const start = new Date(sY, sM - 1, sD, 0, 0, 0, 0);
-    const [eY, eM, eD] = endDateStr.split('-').map(Number);
-    const end = new Date(eY, eM - 1, eD, 23, 59, 59, 999);
+    const bounds = getVNDateRangeBounds(startDateStr, endDateStr);
+    const startMs = bounds.startMs;
+    const endMs = bounds.endMs;
 
-    if (isNaN(start.getTime()) || isNaN(end.getTime())) {
+    if (isNaN(startMs) || isNaN(endMs)) {
       throw new Error('Ngày chọn không hợp lệ!');
     }
-    if (start.getTime() > end.getTime()) {
+    if (startDateStr > endDateStr) {
       throw new Error('Từ ngày không được lớn hơn Đến ngày!');
     }
 
     // Validate khoảng cách tối đa 35 ngày gần nhất
-    const diffDays = Math.ceil((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24));
+    const diffDays = Math.ceil((endMs - startMs) / (1000 * 60 * 60 * 24));
     if (diffDays > 35) {
       throw new Error(`Khoảng thời gian đã chọn là ${diffDays} ngày. Hệ thống chỉ cho phép báo cáo tối đa 35 ngày gần nhất!`);
     }
-
-    const startMs = start.getTime();
-    const endMs = end.getTime();
 
     if (!isSupabaseConfigured) {
       const localTxs = this.getTransactions().filter(t => t.timestamp >= startMs && t.timestamp <= endMs);
@@ -3176,6 +3243,188 @@ export const storageService = {
       );
       const localLabels = this.getLabels().filter(l => l.timestamp >= startMs && l.timestamp <= endMs && l.type === 'STAGE_OUT' && l.stageId === 'GLAZING');
       return { transactions: localTxs, glazingLabels: localLabels };
+    }
+  },
+
+  isTodayTransactionsSynced(): boolean {
+    return todayTransactionsSynced;
+  },
+
+  /**
+   * 3. TRUY VẤN GIAO DỊCH XNT THEO TỪNG CÔNG ĐOẠN & QUÃNG NGÀY (+07:00)
+   * - Tách biệt hoàn toàn khỏi luồng đồng bộ header.
+   * - Chỉ lọc đúng công đoạn (stage_id hoặc source_stage_id) trong khoảng [00:00:00.000+07:00, 23:59:59.999+07:00].
+   * - Nếu endDate < hôm nay, kéo thêm đến cuối ngày hôm nay (chỉ công đoạn đó) để đối soát Tồn cuối kỳ từ wip_inventory.
+   * - Lưu cache theo cặp (stageId + startDate + endDate) suốt phiên làm việc.
+   */
+  async fetchStageXntTransactions(
+    stageId: StageId,
+    startDateStr: string,
+    endDateStr: string,
+    options?: { forceRefresh?: boolean }
+  ): Promise<{ transactions: Transaction[]; startDate: string; endDate: string; fromCache: boolean }> {
+    const bounds = getVNDateRangeBounds(startDateStr, endDateStr);
+    const todayStr = getLocalTodayDateStr();
+    const todayBounds = getVNDateRangeBounds(todayStr, todayStr);
+    const cacheKey = `${stageId}__${bounds.startDate}__${bounds.endDate}`;
+
+    if (!options?.forceRefresh) {
+      const cached = stageXntSessionCache.get(cacheKey);
+      if (cached) {
+        return {
+          transactions: cached.transactions,
+          startDate: cached.startDate,
+          endDate: cached.endDate,
+          fromCache: true,
+        };
+      }
+
+      // Nếu đang ở chế độ Trong ngày (Hôm nay) và vừa đồng bộ hôm nay về RAM -> dùng ngay không gọi thêm API
+      if (bounds.startDate === todayStr && bounds.endDate === todayStr && todayTransactionsSynced) {
+        const localToday = this.getTransactions().filter(t =>
+          t &&
+          t.timestamp >= bounds.startMs &&
+          t.timestamp <= bounds.endMs &&
+          (t.stageId === stageId || t.sourceStageId === stageId)
+        );
+        stageXntSessionCache.set(cacheKey, {
+          transactions: localToday,
+          startDate: bounds.startDate,
+          endDate: bounds.endDate,
+          fetchedAt: Date.now(),
+        });
+        return {
+          transactions: localToday,
+          startDate: bounds.startDate,
+          endDate: bounds.endDate,
+          fromCache: true,
+        };
+      }
+    }
+
+    const fetchEndMs = bounds.endDate < todayStr ? todayBounds.endMs : bounds.endMs;
+
+    if (!isSupabaseConfigured) {
+      const localFiltered = this.getTransactions().filter(t =>
+        t &&
+        t.timestamp >= bounds.startMs &&
+        t.timestamp <= fetchEndMs &&
+        (t.stageId === stageId || t.sourceStageId === stageId)
+      );
+      stageXntSessionCache.set(cacheKey, {
+        transactions: localFiltered,
+        startDate: bounds.startDate,
+        endDate: bounds.endDate,
+        fetchedAt: Date.now(),
+      });
+      return {
+        transactions: localFiltered,
+        startDate: bounds.startDate,
+        endDate: bounds.endDate,
+        fromCache: false,
+      };
+    }
+
+    try {
+      const XNT_TX_COLUMNS = 'id, type, part_id, part_name, original_part_id, quantity, stage_id, location, timestamp, qr_data, source_stage_id, target_stage_id, po_id, defect_reason, defect_category';
+      const PAGE_SIZE = 1000;
+      let from = 0;
+      const allTxs: Transaction[] = [];
+
+      while (true) {
+        const { data, error } = await supabase
+          .from('wip_transactions')
+          .select(XNT_TX_COLUMNS)
+          .or(`stage_id.eq.${stageId},source_stage_id.eq.${stageId}`)
+          .gte('timestamp', bounds.startMs)
+          .lte('timestamp', fetchEndMs)
+          .order('timestamp', { ascending: false })
+          .range(from, from + PAGE_SIZE - 1);
+
+        if (error) throw error;
+        if (!data || data.length === 0) break;
+
+        for (const r of data as any[]) {
+          allTxs.push({
+            id: r.id,
+            type: r.type,
+            partId: r.part_id,
+            partName: r.part_name || undefined,
+            originalPartId: r.original_part_id || undefined,
+            quantity: Number(r.quantity) || 0,
+            stageId: r.stage_id,
+            location: r.location || undefined,
+            timestamp: Number(r.timestamp),
+            qrData: r.qr_data || undefined,
+            sourceStageId: r.source_stage_id || undefined,
+            targetStageId: r.target_stage_id || undefined,
+            poId: r.po_id || undefined,
+            defectReason: r.defect_reason || undefined,
+            defectCategory: r.defect_category || undefined,
+          });
+        }
+
+        if (data.length < PAGE_SIZE) break;
+        from += PAGE_SIZE;
+        if (from >= 50000) break;
+      }
+
+      // Gộp thêm giao dịch nội bộ vừa phát sinh tại máy trạm chưa kịp đẩy nếu cùng quãng ngày hôm nay
+      if (bounds.endDate >= todayStr) {
+        const txMap = new Map<string, Transaction>();
+        allTxs.forEach(t => txMap.set(t.id, t));
+        this.getTransactions().forEach(t => {
+          if (
+            t &&
+            t.timestamp >= bounds.startMs &&
+            t.timestamp <= fetchEndMs &&
+            (t.stageId === stageId || t.sourceStageId === stageId) &&
+            !txMap.has(t.id)
+          ) {
+            txMap.set(t.id, t);
+          }
+        });
+        const merged = Array.from(txMap.values()).sort((a, b) => b.timestamp - a.timestamp);
+        stageXntSessionCache.set(cacheKey, {
+          transactions: merged,
+          startDate: bounds.startDate,
+          endDate: bounds.endDate,
+          fetchedAt: Date.now(),
+        });
+        return {
+          transactions: merged,
+          startDate: bounds.startDate,
+          endDate: bounds.endDate,
+          fromCache: false,
+        };
+      }
+
+      stageXntSessionCache.set(cacheKey, {
+        transactions: allTxs,
+        startDate: bounds.startDate,
+        endDate: bounds.endDate,
+        fetchedAt: Date.now(),
+      });
+      return {
+        transactions: allTxs,
+        startDate: bounds.startDate,
+        endDate: bounds.endDate,
+        fromCache: false,
+      };
+    } catch (err: any) {
+      console.warn('[Supabase XNT] fetchStageXntTransactions fallback to local:', err?.message || err);
+      const localFiltered = this.getTransactions().filter(t =>
+        t &&
+        t.timestamp >= bounds.startMs &&
+        t.timestamp <= fetchEndMs &&
+        (t.stageId === stageId || t.sourceStageId === stageId)
+      );
+      return {
+        transactions: localFiltered,
+        startDate: bounds.startDate,
+        endDate: bounds.endDate,
+        fromCache: false,
+      };
     }
   },
 
@@ -8945,14 +9194,19 @@ export const storageService = {
         return true;
       }
 
-      // Tải song song tất cả các bảng dữ liệu để tối đa hóa tốc độ đồng bộ
-      const cutoff35d = Date.now() - 35 * 24 * 60 * 60 * 1000;
+      // Tải song song tối ưu băng thông Egress: chỉ đồng bộ wip_inventory, danh mục tăng dần và giao dịch PHÁT SINH HÔM NAY (+07:00)
+      const todayStr = getLocalTodayDateStr();
+      const todayBounds = getVNDateRangeBounds(todayStr, todayStr);
+      const todayStartMs = todayBounds.startMs;
       const cutoff3d = Date.now() - LABEL_RETENTION_MS;
 
-      // 1. Fetch system_configs
-      const fetchConfigs = supabase
-        .from('system_configs')
-        .select('key, value');
+      const isIncrementalConfigFetch = Boolean(!resetOccurred && lastIncrementalConfigIso && hasData);
+      const configFetchStartedAtIso = new Date(Date.now() - 60000).toISOString();
+
+      // 1. Fetch system_configs (chỉ tải toàn bộ lần đầu; các lần bấm tiếp theo chỉ lấy mục có updated_at mới hơn)
+      const fetchConfigs = isIncrementalConfigFetch
+        ? supabase.from('system_configs').select('key, value').gte('updated_at', lastIncrementalConfigIso!)
+        : supabase.from('system_configs').select('key, value');
 
       // 2. Fetch active production_orders theo trang (không dùng count (*) gây tốn log Supabase)
       const fetchPOs = (async () => {
@@ -8973,7 +9227,7 @@ export const storageService = {
         return rows;
       })();
 
-      // 3. Fetch wip_inventory theo trang (không dùng count (*) gây tốn log Supabase)
+      // 3. Fetch wip_inventory theo trang (tồn kho hiện hành)
       const fetchInv = (async () => {
         try {
           const invPageSize = 1000;
@@ -8996,7 +9250,13 @@ export const storageService = {
         }
       })();
 
-      // 4. Fetch wip_transactions (35 ngày gần nhất) theo trang (không dùng count (*) gây tốn log Supabase)
+      // 4. Fetch wip_transactions CHỈ TRONG NGÀY HÔM NAY (từ 00:00:00 +07:00) hoặc tăng dần từ lần đồng bộ trước
+      const isIncrementalTxFetch = Boolean(!resetOccurred && todayTransactionsSynced && lastIncrementalTxSyncMs && lastIncrementalTxSyncMs >= todayStartMs);
+      const txSinceMs = isIncrementalTxFetch
+        ? Math.max(todayStartMs, lastIncrementalTxSyncMs! - 10000)
+        : todayStartMs;
+      const txSyncStartedAt = Date.now();
+
       const fetchTxs = (async () => {
         try {
           const txPageSize = 1000;
@@ -9006,7 +9266,7 @@ export const storageService = {
             const { data, error } = await supabase
               .from('wip_transactions')
               .select('id, type, part_id, part_name, original_part_id, quantity, stage_id, location, timestamp, qr_data, source_stage_id, target_stage_id, po_id, plan_id, printed, defect_reason, defect_category, kpi_recorded')
-              .gte('timestamp', cutoff35d)
+              .gte('timestamp', txSinceMs)
               .order('timestamp', { ascending: false })
               .range(from, from + txPageSize - 1);
             if (error || !data || data.length === 0) break;
@@ -9028,11 +9288,14 @@ export const storageService = {
         .select('id, model_id, target_quantity, target_completion_time, planned_start_time, expected_completion_time, created_at, status, produced_quantities, note, excel_required_date')
         .order('created_at', { ascending: false });
 
-      // 6. Fetch qr_labels (3 ngày gần nhất)
+      // 6. Fetch qr_labels (tăng dần nếu đã đồng bộ trong phiên, tối đa 3 ngày)
+      const isIncrementalQrFetch = Boolean(!resetOccurred && lastIncrementalQrMs && lastIncrementalQrMs > cutoff3d);
+      const qrSinceMs = isIncrementalQrFetch ? Math.max(cutoff3d, lastIncrementalQrMs! - 10000) : cutoff3d;
+      const qrSyncStartedAt = Date.now();
       const fetchQr = supabase
         .from('qr_labels')
         .select('id, part_id, stage_id, quantity, timestamp, qr_data, metadata')
-        .gte('timestamp', cutoff3d)
+        .gte('timestamp', qrSinceMs)
         .order('timestamp', { ascending: false });
 
       const [configRes, poRows, invRows, txRows, gpRes, qrRes] = await Promise.all([
@@ -9054,6 +9317,8 @@ export const storageService = {
         throw configRes.error;
       }
 
+      lastIncrementalConfigIso = configFetchStartedAtIso;
+
       if (configRes.data && configRes.data.length > 0) {
         configRes.data.forEach((row: any) => {
           if (row && row.key) {
@@ -9074,8 +9339,8 @@ export const storageService = {
           }
         });
       }
-      // Đảm bảo nếu Supabase chưa có wip_users thì khởi tạo và đẩy 8 tài khoản mặc định lên
-      if (!configRes.data?.some((r: any) => r.key === STORAGE_KEYS.USERS)) {
+      // Chỉ khởi tạo 8 tài khoản mặc định nếu là lần kéo toàn bộ và Supabase chưa có wip_users
+      if (!isIncrementalConfigFetch && !configRes.data?.some((r: any) => r.key === STORAGE_KEYS.USERS)) {
         const defaultUsers = this.getUsers();
         persistUsersToSupabaseNow(defaultUsers);
       }
@@ -9122,7 +9387,7 @@ export const storageService = {
       }
 
       if (txRows && txRows.length >= 0) {
-        const txs: Transaction[] = txRows.map((r: any) => ({
+        const fetchedTxs: Transaction[] = txRows.map((r: any) => ({
           id: r.id,
           type: r.type,
           partId: r.part_id,
@@ -9142,12 +9407,29 @@ export const storageService = {
           defectCategory: r.defect_category || undefined,
           kpiRecorded: Boolean(r.kpi_recorded)
         }));
-        cache[STORAGE_KEYS.TRANSACTIONS] = txs;
+
+        let finalTodayTxs = fetchedTxs;
+        if (isIncrementalTxFetch) {
+          const mergedMap = new Map<string, Transaction>();
+          const prevTxs: Transaction[] = Array.isArray(cache[STORAGE_KEYS.TRANSACTIONS]) ? cache[STORAGE_KEYS.TRANSACTIONS] : [];
+          prevTxs.forEach(t => {
+            if (t && t.timestamp >= todayStartMs) {
+              mergedMap.set(t.id, t);
+            }
+          });
+          fetchedTxs.forEach(t => mergedMap.set(t.id, t));
+          finalTodayTxs = Array.from(mergedMap.values()).sort((a, b) => b.timestamp - a.timestamp);
+        }
+
+        cache[STORAGE_KEYS.TRANSACTIONS] = finalTodayTxs;
+        lastIncrementalTxSyncMs = txSyncStartedAt;
+        todayTransactionsSynced = true;
+        clearReportCache(undefined, false);
         try {
           localStorage.removeItem(STORAGE_KEYS.TRANSACTIONS);
           localStorage.removeItem('wip_transactions');
         } catch {}
-        this.rebuild35DaySummary(txs);
+        this.rebuild35DaySummary(finalTodayTxs);
       }
 
       if (!gpRes.error && gpRes.data) {
@@ -9201,7 +9483,7 @@ export const storageService = {
           if (l.printed) printedIds.add(l.id);
         });
 
-        const labels: Transaction[] = qrRes.data.map((r: any) => {
+        const fetchedLabels: Transaction[] = qrRes.data.map((r: any) => {
           let item: Transaction;
           if (r.metadata && typeof r.metadata === 'object' && r.metadata.id) {
             item = { ...r.metadata };
@@ -9227,12 +9509,24 @@ export const storageService = {
           }
           return item;
         });
-        cache['wip_labels'] = labels;
+
+        let finalLabels = fetchedLabels;
+        if (isIncrementalQrFetch) {
+          const lMap = new Map<string, Transaction>();
+          currentLabels.forEach(l => {
+            if (l && l.timestamp >= cutoff3d) lMap.set(l.id, l);
+          });
+          fetchedLabels.forEach(l => lMap.set(l.id, l));
+          finalLabels = Array.from(lMap.values()).sort((a, b) => b.timestamp - a.timestamp);
+        }
+        lastIncrementalQrMs = qrSyncStartedAt;
+
+        cache['wip_labels'] = finalLabels;
         try {
-          localStorage.setItem('wip_labels', JSON.stringify(labels));
+          localStorage.setItem('wip_labels', JSON.stringify(finalLabels));
         } catch {
           try {
-            localStorage.setItem('wip_labels', JSON.stringify(labels.slice(0, 300)));
+            localStorage.setItem('wip_labels', JSON.stringify(finalLabels.slice(0, 300)));
           } catch {}
         }
       }
@@ -9264,7 +9558,7 @@ export const storageService = {
   },
 
   /**
-   * Kéo dữ liệu mới nhất từ wip_inventory và wip_transactions từ Supabase về cập nhật tồn kho chi tiết
+   * Kéo dữ liệu mới nhất từ wip_inventory và wip_transactions (CHỈ TRONG NGÀY HÔM NAY +07:00) từ Supabase về cập nhật tồn kho chi tiết
    */
   async pullInventoryAndTransactionsFromSupabase(): Promise<{ inventoryCount: number; txCount: number }> {
     if (!isSupabaseConfigured) {
@@ -9275,24 +9569,24 @@ export const storageService = {
     notifySyncChange();
 
     try {
-      const cutoff35d = Date.now() - 35 * 24 * 60 * 60 * 1000;
+      const todayStr = getLocalTodayDateStr();
+      const todayBounds = getVNDateRangeBounds(todayStr, todayStr);
+      const todayStartMs = todayBounds.startMs;
 
-      // 1. Fetch wip_inventory song song theo khối 1000 dòng
-      const { count: totalInvCount } = await supabase
-        .from('wip_inventory')
-        .select('*', { count: 'exact', head: true });
-      const invTotal = totalInvCount || 0;
-      const invPages = [];
-      for (let from = 0; from < Math.max(invTotal, 1); from += 1000) {
-        invPages.push(
-          supabase
-            .from('wip_inventory')
-            .select('part_id, original_part_id, stage_id, location, quantity')
-            .range(from, from + 999)
-        );
+      // 1. Fetch wip_inventory theo trang
+      const rawInvRows: any[] = [];
+      let invFrom = 0;
+      while (true) {
+        const { data, error } = await supabase
+          .from('wip_inventory')
+          .select('part_id, original_part_id, stage_id, location, quantity')
+          .range(invFrom, invFrom + 999);
+        if (error) throw error;
+        if (!data || data.length === 0) break;
+        rawInvRows.push(...data);
+        if (data.length < 1000) break;
+        invFrom += 1000;
       }
-      const invRes = await Promise.all(invPages);
-      const rawInvRows = invRes.flatMap(r => r.data || []);
       const inv: InventoryItem[] = rawInvRows.map((r: any) => ({
         partId: r.part_id,
         originalPartId: r.original_part_id || undefined,
@@ -9305,25 +9599,22 @@ export const storageService = {
         localStorage.setItem(STORAGE_KEYS.INVENTORY, JSON.stringify(inv));
       } catch {}
 
-      // 2. Fetch wip_transactions song song 35 ngày gần nhất
-      const { count: totalTxCount } = await supabase
-        .from('wip_transactions')
-        .select('*', { count: 'exact', head: true })
-        .gte('timestamp', cutoff35d);
-      const txTotal = totalTxCount || 0;
-      const txPages = [];
-      for (let from = 0; from < Math.max(txTotal, 1); from += 1000) {
-        txPages.push(
-          supabase
-            .from('wip_transactions')
-            .select('id, type, part_id, part_name, original_part_id, quantity, stage_id, location, timestamp, qr_data, source_stage_id, target_stage_id, po_id, plan_id, printed, defect_reason, defect_category, kpi_recorded')
-            .gte('timestamp', cutoff35d)
-            .order('timestamp', { ascending: false })
-            .range(from, from + 999)
-        );
+      // 2. Fetch wip_transactions CHỈ TRONG NGÀY HÔM NAY (+07:00)
+      const rawTxRows: any[] = [];
+      let txFrom = 0;
+      while (true) {
+        const { data, error } = await supabase
+          .from('wip_transactions')
+          .select('id, type, part_id, part_name, original_part_id, quantity, stage_id, location, timestamp, qr_data, source_stage_id, target_stage_id, po_id, plan_id, printed, defect_reason, defect_category, kpi_recorded')
+          .gte('timestamp', todayStartMs)
+          .order('timestamp', { ascending: false })
+          .range(txFrom, txFrom + 999);
+        if (error) throw error;
+        if (!data || data.length === 0) break;
+        rawTxRows.push(...data);
+        if (data.length < 1000) break;
+        txFrom += 1000;
       }
-      const txRes = await Promise.all(txPages);
-      const rawTxRows = txRes.flatMap(r => r.data || []);
       const txs: Transaction[] = rawTxRows.map((r: any) => ({
         id: r.id,
         type: r.type,
@@ -9345,6 +9636,9 @@ export const storageService = {
         kpiRecorded: Boolean(r.kpi_recorded)
       }));
       cache[STORAGE_KEYS.TRANSACTIONS] = txs;
+      lastIncrementalTxSyncMs = Date.now();
+      todayTransactionsSynced = true;
+      clearReportCache(undefined, false);
       try {
         localStorage.removeItem(STORAGE_KEYS.TRANSACTIONS);
         localStorage.removeItem('wip_transactions');

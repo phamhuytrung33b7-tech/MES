@@ -88,7 +88,7 @@ import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
 import { STAGES, INITIAL_PARTS, StageId, Part, InventoryItem, Transaction, BOMDefinition, BOMDefinitionV2, ProductionOrder, ModelBOMDefinition, ProductivityNorm, LaserNesting, ShiftConfig, MachineStatusConfig, PartTransformation, DEFECT_REASONS, StagePlannedWorkers, UserAccount, View, getUserDefaultStage, DeletedPOBackup, POSnapshot } from './types';
-import { storageService, HOURLY_DAY_SLOTS, HOURLY_NIGHT_SLOTS, ALL_HOURLY_TIME_SLOTS, normalizeMachineDisplay, normalizeMachineKey, formatHoursMinutes } from './storage';
+import { storageService, HOURLY_DAY_SLOTS, HOURLY_NIGHT_SLOTS, ALL_HOURLY_TIME_SLOTS, normalizeMachineDisplay, normalizeMachineKey, formatHoursMinutes, getLocalTodayDateStr, getPastDateStrVN, getVNDateRangeBounds } from './storage';
 import { supabase, SUPABASE_URL, SUPABASE_SQL_SCHEMA, testSupabaseConnection, isSupabaseConfigured } from './supabaseClient';
 import { exportPreparationReport } from './exportPreparationReport';
 import { exportDetailedProductionPlan } from './exportDetailedPlan';
@@ -1952,6 +1952,7 @@ export default function App() {
                   key="glazing"
                   parts={parts}
                   inventory={inventory}
+                  transactions={transactions}
                   onManualInbound={handleManualInbound}
                   setDefectModal={setDefectModal}
                   refreshData={refreshData}
@@ -7957,6 +7958,928 @@ const STAGE_CHART_CONFIGS: Record<string, {
   },
 };
 
+interface StageXntRow {
+  partId: string;
+  partName: string;
+  unit: string;
+  openingQty: number;
+  inQty: number;
+  outQty: number;
+  ngQty: number;
+  adjustQty: number;
+  closingQty: number;
+  internalProdQty: number;
+  currInQty: number;
+  currOutQty: number;
+  currTotalQty: number;
+}
+
+interface StageXntTxRow {
+  timestamp: number;
+  timeStr: string;
+  actionLabel: string;
+  kind: 'IN' | 'OUT' | 'NG' | 'INTERNAL' | 'DISPOSAL';
+  locationLabel: string;
+  partId: string;
+  partName: string;
+  quantity: number;
+  unit: string;
+  relatedStage: string;
+  poId: string;
+  note: string;
+}
+
+interface StageXntReport {
+  stageId: StageId;
+  stageName: string;
+  stageSlug: string;
+  fromDate: string;
+  toDate: string;
+  fromLabel: string;
+  toLabel: string;
+  dayCount: number;
+  rows: StageXntRow[];
+  transactions: StageXntTxRow[];
+  totals: {
+    openingQty: number;
+    inQty: number;
+    outQty: number;
+    ngQty: number;
+    adjustQty: number;
+    closingQty: number;
+    currInQty: number;
+    currOutQty: number;
+    currTotalQty: number;
+  };
+}
+
+const STAGE_FILE_SLUGS: Record<string, string> = {
+  LASER: 'CatLaser',
+  BENDING: 'ChanDap',
+  WELDING: 'Han',
+  PAINTING: 'Son',
+  DCLR: 'LapRap_DCLR',
+  GLAZING: 'DanKinh',
+};
+
+function toVNDateKey(ts: number): string {
+  const d = new Date(ts + 7 * 60 * 60 * 1000);
+  const yy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
+function formatVNDateTime(ts: number): string {
+  const d = new Date(ts + 7 * 60 * 60 * 1000);
+  const yy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const min = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${dd}/${mm}/${yy} ${hh}:${min}`;
+}
+
+function normalizeDateRangePair(rawFrom: string, rawTo: string): {
+  fromDate: string;
+  toDate: string;
+  fromStartMs: number;
+  toEndMs: number;
+  fromLabel: string;
+  toLabel: string;
+  dayCount: number;
+  dateKeys: string[];
+} {
+  const bounds = getVNDateRangeBounds(rawFrom, rawTo);
+  const f = bounds.startDate;
+  const t = bounds.endDate;
+  const [fy, fm, fd] = f.split('-').map(Number);
+  const [ty, tm, td] = t.split('-').map(Number);
+
+  const dateKeys: string[] = [];
+  let cursorMs = Date.UTC(fy, fm - 1, fd, 12, 0, 0, 0);
+  const endCursorMs = Date.UTC(ty, tm - 1, td, 12, 0, 0, 0);
+  let guard = 0;
+  while (cursorMs <= endCursorMs && guard < 366) {
+    const cd = new Date(cursorMs);
+    const yy = cd.getUTCFullYear();
+    const mm = String(cd.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(cd.getUTCDate()).padStart(2, '0');
+    dateKeys.push(`${yy}-${mm}-${dd}`);
+    cursorMs += 24 * 60 * 60 * 1000;
+    guard++;
+  }
+
+  return {
+    fromDate: f,
+    toDate: t,
+    fromStartMs: bounds.startMs,
+    toEndMs: bounds.endMs,
+    fromLabel: `${String(fd).padStart(2, '0')}/${String(fm).padStart(2, '0')}/${fy}`,
+    toLabel: `${String(td).padStart(2, '0')}/${String(tm).padStart(2, '0')}/${ty}`,
+    dayCount: Math.max(1, dateKeys.length),
+    dateKeys,
+  };
+}
+
+function computeStageXntReport({
+  stageId,
+  fromDate,
+  toDate,
+  inventory,
+  transactions,
+  parts,
+  hiddenInventoryItems = [],
+  bom = [],
+  bomV2 = [],
+  productionOrders = [],
+}: {
+  stageId: StageId;
+  fromDate: string;
+  toDate: string;
+  inventory: InventoryItem[];
+  transactions: Transaction[];
+  parts: Part[];
+  hiddenInventoryItems?: any[];
+  bom?: BOMDefinition[];
+  bomV2?: BOMDefinitionV2[];
+  productionOrders?: ProductionOrder[];
+}): StageXntReport {
+  const range = normalizeDateRangePair(fromDate, toDate);
+  const stageName = STAGES.find(s => s.id === stageId)?.name || stageId;
+  const stageSlug = STAGE_FILE_SLUGS[stageId] || stageId;
+
+  const cleanKey = (s: string) => {
+    if (!s) return '';
+    let str = s.normalize('NFC').trim().toUpperCase();
+    str = str.replace(/^(LSR|BND|WLD|PNT|GLZ)-OUT-/i, '');
+    str = str.replace(/\s*-\s*(CẮT LASER|LASER|CHẤN\/DẬP|CHẤN|DẬP|HÀN|SƠN|DÁN KÍNH|H|CD|S|C|GLZ|OUT|IN)$/i, '');
+    str = str.replace(/-(CẮT LASER|LASER|CHẤN\/DẬP|CHẤN|DẬP|HÀN|SƠN|DÁN KÍNH|H|CD|S|C|GLZ|OUT|IN)$/i, '');
+    return str.trim();
+  };
+
+  const isInvalidPoId = (pId: string) => {
+    const u = (pId || '').trim().toUpperCase();
+    return !u || u.startsWith('PO-') || u.startsWith('REPAIR-');
+  };
+
+  const findPart = (pId?: string, origId?: string): Part | undefined => {
+    for (const raw of [pId, origId]) {
+      if (!raw) continue;
+      const t = raw.trim();
+      const u = t.toUpperCase();
+      const c = cleanKey(t);
+      const hit =
+        parts.find(p => p.id === t || p.name === t) ||
+        parts.find(p => p.id.trim().toUpperCase() === u || p.name.trim().toUpperCase() === u) ||
+        parts.find(p => cleanKey(p.id) === c || cleanKey(p.name) === c);
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+
+  const resolveCanon = (pId: string, origId?: string) => {
+    const pObj = findPart(pId, origId);
+    if (pObj) return pObj.id;
+    const trimmed = (pId || '').trim();
+    return trimmed || cleanKey(origId || '');
+  };
+
+  const round4 = (n: number) => Math.round((n + Number.EPSILON) * 10000) / 10000;
+  const poMap = new Map<string, ProductionOrder>(productionOrders.map(po => [po.id, po]));
+
+  const statsMap = new Map<string, {
+    partId: string;
+    partName: string;
+    unit: string;
+    currInQty: number;
+    currOutQty: number;
+    inQty: number;
+    outQty: number;
+    ngQty: number;
+    internalProdQty: number;
+    preNet: number;
+    afterNet: number;
+  }>();
+
+  const ensurePart = (canonId: string, fallbackName?: string) => {
+    if (!statsMap.has(canonId)) {
+      const pObj = findPart(canonId);
+      statsMap.set(canonId, {
+        partId: pObj?.id || canonId,
+        partName: pObj?.name || fallbackName || canonId,
+        unit: pObj?.unit || 'Cái',
+        currInQty: 0,
+        currOutQty: 0,
+        inQty: 0,
+        outQty: 0,
+        ngQty: 0,
+        internalProdQty: 0,
+        preNet: 0,
+        afterNet: 0,
+      });
+    }
+    return statsMap.get(canonId)!;
+  };
+
+  // 1. Tồn kho hiện tại tại công đoạn (KHO_IN + KHO_OUT, loại trừ ẩn và phế liệu cắt tôn)
+  (inventory || []).forEach(item => {
+    if (item.stageId !== stageId) return;
+    if (item.location !== 'IN' && item.location !== 'OUT') return;
+    if (storageService.isItemHidden(item, hiddenInventoryItems)) return;
+    if (isInvalidPoId(item.partId)) return;
+    const pObj = findPart(item.partId, item.originalPartId);
+    if (stageId === 'LASER' && isLaserScrapItem(item.partId, pObj?.name)) return;
+    const canonId = resolveCanon(item.partId, item.originalPartId);
+    const rec = ensurePart(canonId);
+    const q = Number(item.quantity || 0);
+    if (item.location === 'IN') rec.currInQty += q;
+    else rec.currOutQty += q;
+  });
+
+  const hiddenPartKeys = new Set<string>(
+    (hiddenInventoryItems || [])
+      .filter((h: any) => !h.stageId || h.stageId === stageId)
+      .map((h: any) => cleanKey(h.partId || ''))
+      .filter(Boolean)
+  );
+
+  const periodTxs: StageXntTxRow[] = [];
+
+  const applyFlow = (canonId: string, fallbackName: string | undefined, ts: number, field: 'inQty' | 'outQty' | 'ngQty', qty: number) => {
+    if (!canonId || isInvalidPoId(canonId) || qty === 0) return;
+    const rec = ensurePart(canonId, fallbackName);
+    if (ts < range.fromStartMs) {
+      rec.preNet += (field === 'inQty' ? qty : -qty);
+    } else if (ts <= range.toEndMs) {
+      rec[field] += qty;
+    } else {
+      rec.afterNet += (field === 'inQty' ? qty : -qty);
+    }
+  };
+
+  const getStageLabel = (sid?: string) => (sid ? (STAGES.find(s => s.id === sid)?.name || sid) : '');
+
+  // 2. Quét toàn bộ giao dịch công đoạn
+  (transactions || []).forEach(t => {
+    if (!t || !t.timestamp) return;
+    const q = Number(t.quantity || 0);
+    if (q <= 0) return;
+
+    // Xử lý riêng trường hợp phiếu rút trực tiếp từ KHO_OUT công đoạn nguồn (VD: GLZ-RCV- từ Sơn/Chấn/Hàn/Laser) không qua STAGE_OUT tại công đoạn nguồn
+    const isDirectSourcePull =
+      t.sourceStageId === stageId &&
+      t.type === 'STAGE_IN' &&
+      (
+        String(t.id || '').startsWith('GLZ-RCV-') ||
+        (stageId === 'LASER' && (!t.qrData || t.qrData === 'MANUAL_ENTRY'))
+      );
+
+    if (t.stageId !== stageId && !isDirectSourcePull) return;
+    if (isInvalidPoId(t.partId)) return;
+
+    const pObj = findPart(t.partId, t.originalPartId);
+    const pName = pObj?.name || t.partName || t.partId;
+    if (stageId === 'LASER' && isLaserScrapItem(t.partId, pName)) return;
+    if (hiddenPartKeys.has(cleanKey(t.partId))) return;
+
+    const canonId = resolveCanon(t.partId, t.originalPartId);
+    const unit = pObj?.unit || 'Cái';
+    const inPeriod = t.timestamp >= range.fromStartMs && t.timestamp <= range.toEndMs;
+
+    if (isDirectSourcePull) {
+      applyFlow(canonId, pName, t.timestamp, 'outQty', q);
+      if (inPeriod) {
+        periodTxs.push({
+          timestamp: t.timestamp,
+          timeStr: formatVNDateTime(t.timestamp),
+          actionLabel: 'Xuất trực tiếp sang CĐ sau',
+          kind: 'OUT',
+          locationLabel: 'OUT',
+          partId: canonId,
+          partName: pName,
+          quantity: q,
+          unit,
+          relatedStage: getStageLabel(t.stageId),
+          poId: t.poId || '',
+          note: String(t.id || '').startsWith('GLZ-RCV-') ? 'Phiếu rút trực tiếp' : '',
+        });
+      }
+      return;
+    }
+
+    if (t.type === 'STAGE_IN') {
+      const loc = t.location === 'OUT' ? 'OUT' : 'IN';
+      applyFlow(canonId, pName, t.timestamp, 'inQty', q);
+
+      // Tiêu hao BOM đầu vào nếu là công đoạn Hàn (BOM V2) hoặc Cắt Laser (BOM V1) khi nhập trực tiếp kho OUT
+      if (loc === 'OUT' && stageId === 'WELDING' && bomV2.length > 0) {
+        let currentModelId: string | undefined;
+        if (t.poId && poMap.has(t.poId)) {
+          const po = poMap.get(t.poId)!;
+          const mPo = po.masterPoId ? poMap.get(po.masterPoId) : po;
+          currentModelId = mPo?.partId;
+        }
+        const targetClean = cleanKey(t.partId);
+        let matched = bomV2.filter(b => cleanKey(b.resultPartId) === targetClean);
+        if (currentModelId && matched.length > 0) {
+          const modelClean = cleanKey(currentModelId);
+          const specific = matched.filter(b => b.applicableModel && cleanKey(b.applicableModel) === modelClean);
+          if (specific.length > 0) matched = specific;
+        }
+        const ingRatioMap = new Map<string, { ingName?: string; maxNeed: number }>();
+        matched.forEach(b => {
+          const ingCanon = resolveCanon(b.ingredientPartId);
+          const ingObj = findPart(ingCanon);
+          if (ingObj?.skipWelding) return;
+          const need = q * (Number(b.quantity) || 1);
+          const cur = ingRatioMap.get(ingCanon);
+          if (cur) cur.maxNeed = Math.max(cur.maxNeed, need);
+          else ingRatioMap.set(ingCanon, { ingName: ingObj?.name, maxNeed: need });
+        });
+        ingRatioMap.forEach((info, ingId) => {
+          applyFlow(ingId, info.ingName, t.timestamp, 'outQty', info.maxNeed);
+        });
+      } else if (loc === 'OUT' && stageId === 'LASER' && bom.length > 0) {
+        const targetClean = cleanKey(t.partId);
+        const bomDef = bom.find(b => b && b.childPartId && cleanKey(b.childPartId) === targetClean);
+        if (bomDef && bomDef.parentPartId) {
+          const parentCanon = resolveCanon(bomDef.parentPartId);
+          const parentObj = findPart(parentCanon);
+          const sheetConsumption = q * ((Number(bomDef.componentWeight) || 0) + (Number(bomDef.scrapWeight) || 0));
+          if (sheetConsumption > 0) {
+            applyFlow(parentCanon, parentObj?.name, t.timestamp, 'outQty', sheetConsumption);
+          }
+        }
+      }
+
+      if (inPeriod) {
+        periodTxs.push({
+          timestamp: t.timestamp,
+          timeStr: formatVNDateTime(t.timestamp),
+          actionLabel: loc === 'OUT' ? 'Nhập thành phẩm kho OUT' : 'Nhập kho IN',
+          kind: 'IN',
+          locationLabel: loc,
+          partId: canonId,
+          partName: pName,
+          quantity: q,
+          unit,
+          relatedStage: t.sourceStageId ? `Từ ${getStageLabel(t.sourceStageId)}` : (loc === 'OUT' ? 'Hoàn thành công đoạn' : 'Nhập thủ công'),
+          poId: t.poId || '',
+          note: '',
+        });
+      }
+    } else if (t.type === 'STAGE_OUT') {
+      const isGlazingExport = stageId === 'GLAZING' && t.targetStageId === 'DCLR';
+      if (t.location === 'OUT' || isGlazingExport) {
+        applyFlow(canonId, pName, t.timestamp, 'outQty', q);
+        if (inPeriod) {
+          periodTxs.push({
+            timestamp: t.timestamp,
+            timeStr: formatVNDateTime(t.timestamp),
+            actionLabel: 'Xuất chuyển công đoạn',
+            kind: 'OUT',
+            locationLabel: t.location || 'OUT',
+            partId: canonId,
+            partName: pName,
+            quantity: q,
+            unit,
+            relatedStage: t.targetStageId ? `Sang ${getStageLabel(t.targetStageId)}` : 'Xuất kho OUT',
+            poId: t.poId || '',
+            note: '',
+          });
+        }
+      } else {
+        // STAGE_OUT từ IN -> OUT nội bộ cùng công đoạn
+        if (inPeriod) {
+          const rec = ensurePart(canonId, pName);
+          rec.internalProdQty += q;
+          periodTxs.push({
+            timestamp: t.timestamp,
+            timeStr: formatVNDateTime(t.timestamp),
+            actionLabel: 'Gia công nội bộ (IN ➔ OUT)',
+            kind: 'INTERNAL',
+            locationLabel: 'IN ➔ OUT',
+            partId: canonId,
+            partName: pName,
+            quantity: q,
+            unit,
+            relatedStage: stageName,
+            poId: t.poId || '',
+            note: 'Chuyển kho nội bộ công đoạn',
+          });
+        }
+      }
+    } else if (t.type === 'DEFECT') {
+      applyFlow(canonId, pName, t.timestamp, 'ngQty', q);
+      if (inPeriod) {
+        periodTxs.push({
+          timestamp: t.timestamp,
+          timeStr: formatVNDateTime(t.timestamp),
+          actionLabel: 'Báo lỗi (NG)',
+          kind: 'NG',
+          locationLabel: t.location || 'KHO_NG',
+          partId: canonId,
+          partName: pName,
+          quantity: q,
+          unit,
+          relatedStage: 'KHO_NG',
+          poId: t.poId || '',
+          note: [t.defectCategory, t.defectReason].filter(Boolean).join(' - '),
+        });
+      }
+    } else if (t.type === 'DISPOSAL') {
+      if (inPeriod) {
+        ensurePart(canonId, pName);
+        periodTxs.push({
+          timestamp: t.timestamp,
+          timeStr: formatVNDateTime(t.timestamp),
+          actionLabel: 'Xuất hủy (từ KHO_NG)',
+          kind: 'DISPOSAL',
+          locationLabel: 'DEFECT',
+          partId: canonId,
+          partName: pName,
+          quantity: q,
+          unit,
+          relatedStage: 'Xuất hủy',
+          poId: t.poId || '',
+          note: [t.defectCategory, t.defectReason].filter(Boolean).join(' - '),
+        });
+      }
+    }
+  });
+
+  const rows: StageXntRow[] = [];
+  statsMap.forEach(s => {
+    const currTotalQty = round4(s.currInQty + s.currOutQty);
+    const inQty = round4(s.inQty);
+    const outQty = round4(s.outQty);
+    const ngQty = round4(s.ngQty);
+    const internalProdQty = round4(s.internalProdQty);
+    const closingQty = Math.max(0, round4(currTotalQty - s.afterNet));
+    const idealOpen = round4(closingQty - (inQty - outQty - ngQty));
+
+    let openingQty = idealOpen;
+    let adjustQty = 0;
+    if (idealOpen < -0.0001) {
+      openingQty = Math.max(0, round4(s.preNet));
+      adjustQty = round4(closingQty - (openingQty + inQty - outQty - ngQty));
+    } else {
+      openingQty = Math.max(0, idealOpen);
+    }
+
+    if (
+      openingQty === 0 &&
+      inQty === 0 &&
+      outQty === 0 &&
+      ngQty === 0 &&
+      closingQty === 0 &&
+      Math.abs(adjustQty) === 0 &&
+      currTotalQty === 0
+    ) {
+      return;
+    }
+
+    rows.push({
+      partId: s.partId,
+      partName: s.partName,
+      unit: s.unit,
+      openingQty,
+      inQty,
+      outQty,
+      ngQty,
+      adjustQty,
+      closingQty,
+      internalProdQty,
+      currInQty: round4(s.currInQty),
+      currOutQty: round4(s.currOutQty),
+      currTotalQty,
+    });
+  });
+
+  rows.sort((a, b) => {
+    const actDiff = (b.inQty + b.outQty + b.ngQty) - (a.inQty + a.outQty + a.ngQty);
+    if (Math.abs(actDiff) > 0.0001) return actDiff;
+    if (Math.abs(b.closingQty - a.closingQty) > 0.0001) return b.closingQty - a.closingQty;
+    return a.partId.localeCompare(b.partId);
+  });
+
+  periodTxs.sort((a, b) => b.timestamp - a.timestamp);
+
+  const totals = rows.reduce(
+    (acc, r) => ({
+      openingQty: round4(acc.openingQty + r.openingQty),
+      inQty: round4(acc.inQty + r.inQty),
+      outQty: round4(acc.outQty + r.outQty),
+      ngQty: round4(acc.ngQty + r.ngQty),
+      adjustQty: round4(acc.adjustQty + r.adjustQty),
+      closingQty: round4(acc.closingQty + r.closingQty),
+      currInQty: round4(acc.currInQty + r.currInQty),
+      currOutQty: round4(acc.currOutQty + r.currOutQty),
+      currTotalQty: round4(acc.currTotalQty + r.currTotalQty),
+    }),
+    { openingQty: 0, inQty: 0, outQty: 0, ngQty: 0, adjustQty: 0, closingQty: 0, currInQty: 0, currOutQty: 0, currTotalQty: 0 }
+  );
+
+  return {
+    stageId,
+    stageName,
+    stageSlug,
+    fromDate: range.fromDate,
+    toDate: range.toDate,
+    fromLabel: range.fromLabel,
+    toLabel: range.toLabel,
+    dayCount: range.dayCount,
+    rows,
+    transactions: periodTxs,
+    totals,
+  };
+}
+
+function exportStageXntToExcel(report: StageXntReport) {
+  const wb = XLSX.utils.book_new();
+  const exportTimeStr = format(new Date(), 'dd/MM/yyyy HH:mm');
+
+  const borderThin = {
+    top: { style: 'thin', color: { rgb: '94A3B8' } },
+    bottom: { style: 'thin', color: { rgb: '94A3B8' } },
+    left: { style: 'thin', color: { rgb: '94A3B8' } },
+    right: { style: 'thin', color: { rgb: '94A3B8' } },
+  };
+  const borderHeader = {
+    top: { style: 'thin', color: { rgb: '1E293B' } },
+    bottom: { style: 'medium', color: { rgb: '1E293B' } },
+    left: { style: 'thin', color: { rgb: '1E293B' } },
+    right: { style: 'thin', color: { rgb: '1E293B' } },
+  };
+  const borderTotal = {
+    top: { style: 'medium', color: { rgb: '1E3A8A' } },
+    bottom: { style: 'double', color: { rgb: '1E3A8A' } },
+    left: { style: 'thin', color: { rgb: '64748B' } },
+    right: { style: 'thin', color: { rgb: '64748B' } },
+  };
+
+  const pad12 = (arr: any[]) => {
+    const out = [...arr];
+    while (out.length < 12) out.push('');
+    return out.slice(0, 12);
+  };
+
+  // ===== SHEET 1: TỔNG HỢP XNT =====
+  const rows: any[][] = [];
+  const merges: XLSX.Range[] = [];
+  const rowHeights: { hpt: number }[] = [];
+
+  rows.push(pad12([`BÁO CÁO XUẤT - NHẬP - TỒN (XNT) CÔNG ĐOẠN: ${report.stageName.toUpperCase()}`]));
+  merges.push({ s: { r: 0, c: 0 }, e: { r: 0, c: 11 } });
+  rowHeights.push({ hpt: 34 });
+
+  const metaRows: [string, string][] = [
+    ['Công đoạn', report.stageName],
+    ['Quãng ngày thống kê', `Từ ${report.fromLabel} đến ${report.toLabel} (${report.dayCount} ngày)`],
+    ['Thời gian xuất báo cáo', exportTimeStr],
+    ['Công thức cân đối', 'Tồn cuối kỳ = Tồn đầu kỳ + Nhập trong kỳ - Xuất trong kỳ - Lỗi (NG) trong kỳ (có đối soát điều chỉnh kiểm kê nếu phát sinh sửa/xóa tồn thủ công)'],
+  ];
+  metaRows.forEach(([lbl, val], idx) => {
+    const rIdx = rows.length;
+    rows.push(pad12([lbl, '', val]));
+    merges.push({ s: { r: rIdx, c: 0 }, e: { r: rIdx, c: 1 } });
+    merges.push({ s: { r: rIdx, c: 2 }, e: { r: rIdx, c: 11 } });
+    rowHeights.push({ hpt: idx === 3 ? 24 : 20 });
+  });
+
+  rows.push(pad12([]));
+  rowHeights.push({ hpt: 10 });
+
+  const headerRow = rows.length;
+  rows.push([
+    'STT',
+    'Mã linh kiện / Thành phẩm',
+    'Tên linh kiện / Thành phẩm',
+    'Đơn vị',
+    'Tồn đầu kỳ',
+    'Nhập trong kỳ',
+    'Xuất trong kỳ',
+    'Lỗi / NG trong kỳ',
+    'Điều chỉnh',
+    'Tồn cuối kỳ',
+    'Tồn IN hiện tại',
+    'Tồn OUT hiện tại',
+  ]);
+  rowHeights.push({ hpt: 30 });
+
+  const dataStart = rows.length;
+  if (report.rows.length === 0) {
+    const rIdx = rows.length;
+    rows.push(pad12(['Không có dữ liệu Xuất - Nhập - Tồn trong quãng ngày đã chọn.']));
+    merges.push({ s: { r: rIdx, c: 0 }, e: { r: rIdx, c: 11 } });
+    rowHeights.push({ hpt: 24 });
+  } else {
+    report.rows.forEach((r, idx) => {
+      rows.push([
+        idx + 1,
+        r.partId,
+        r.partName,
+        r.unit,
+        r.openingQty,
+        r.inQty,
+        r.outQty,
+        r.ngQty,
+        r.adjustQty,
+        r.closingQty,
+        r.currInQty,
+        r.currOutQty,
+      ]);
+      rowHeights.push({ hpt: 22 });
+    });
+  }
+  const dataEnd = rows.length - 1;
+
+  const totalRow = rows.length;
+  rows.push([
+    `TỔNG CỘNG (${report.rows.length} mã)`,
+    '',
+    '',
+    '',
+    report.totals.openingQty,
+    report.totals.inQty,
+    report.totals.outQty,
+    report.totals.ngQty,
+    report.totals.adjustQty,
+    report.totals.closingQty,
+    report.totals.currInQty,
+    report.totals.currOutQty,
+  ]);
+  merges.push({ s: { r: totalRow, c: 0 }, e: { r: totalRow, c: 3 } });
+  rowHeights.push({ hpt: 25 });
+
+  const ws = XLSX.utils.aoa_to_sheet(rows);
+  ws['!merges'] = merges;
+  ws['!rows'] = rowHeights;
+  ws['!cols'] = [
+    { wch: 7 },  // A: STT
+    { wch: 28 }, // B: Mã LK
+    { wch: 40 }, // C: Tên LK
+    { wch: 10 }, // D: Đơn vị
+    { wch: 15 }, // E: Tồn đầu kỳ
+    { wch: 15 }, // F: Nhập trong kỳ
+    { wch: 15 }, // G: Xuất trong kỳ
+    { wch: 16 }, // H: Lỗi / NG
+    { wch: 14 }, // I: Điều chỉnh
+    { wch: 15 }, // J: Tồn cuối kỳ
+    { wch: 15 }, // K: Tồn IN hiện tại
+    { wch: 16 }, // L: Tồn OUT hiện tại
+  ];
+
+  const qtyFmt = (v: number) => (Math.abs(v - Math.round(v)) > 0.0001 ? '#,##0.####' : '#,##0');
+  const range = XLSX.utils.decode_range(ws['!ref'] || 'A1:L1');
+  for (let R = 0; R <= range.e.r; ++R) {
+    for (let C = 0; C <= 11; ++C) {
+      const addr = XLSX.utils.encode_cell({ r: R, c: C });
+      if (!ws[addr]) ws[addr] = { t: 's', v: '' };
+
+      if (R === 0) {
+        ws[addr].s = {
+          font: { name: 'Calibri', bold: true, sz: 14, color: { rgb: 'FFFFFF' } },
+          fill: { fgColor: { rgb: '1E3A8A' } },
+          alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+          border: borderHeader,
+        };
+      } else if (R >= 1 && R <= 4) {
+        const isLbl = C <= 1;
+        ws[addr].s = {
+          font: { name: 'Calibri', bold: isLbl, sz: 10, color: { rgb: isLbl ? '1E3A8A' : '0F172A' } },
+          fill: { fgColor: { rgb: isLbl ? 'EFF6FF' : 'F8FAFC' } },
+          alignment: { horizontal: 'left', vertical: 'center', wrapText: true },
+          border: borderThin,
+        };
+      } else if (R === headerRow) {
+        ws[addr].s = {
+          font: { name: 'Calibri', bold: true, sz: 10, color: { rgb: 'FFFFFF' } },
+          fill: { fgColor: { rgb: '0F766E' } },
+          alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+          border: borderHeader,
+        };
+      } else if (R >= dataStart && R <= dataEnd) {
+        if (report.rows.length === 0) {
+          ws[addr].s = {
+            font: { name: 'Calibri', italic: true, sz: 10, color: { rgb: '64748B' } },
+            fill: { fgColor: { rgb: 'F8FAFC' } },
+            alignment: { horizontal: 'center', vertical: 'center' },
+            border: borderThin,
+          };
+        } else {
+          const isEven = (R - dataStart) % 2 === 1;
+          let cellBg = isEven ? 'F8FAFC' : 'FFFFFF';
+          let cellFg = '0F172A';
+          let isBold = C === 1 || C === 9;
+
+          if (C === 5 && typeof ws[addr].v === 'number' && ws[addr].v > 0) {
+            cellBg = 'ECFDF5';
+            cellFg = '065F46';
+            isBold = true;
+          } else if (C === 6 && typeof ws[addr].v === 'number' && ws[addr].v > 0) {
+            cellBg = 'FFFBEB';
+            cellFg = '92400E';
+            isBold = true;
+          } else if (C === 7 && typeof ws[addr].v === 'number' && ws[addr].v > 0) {
+            cellBg = 'FFF1F2';
+            cellFg = '9F1239';
+            isBold = true;
+          } else if (C === 8 && typeof ws[addr].v === 'number' && ws[addr].v !== 0) {
+            cellBg = 'F5F3FF';
+            cellFg = '6D28D9';
+          } else if (C === 9) {
+            cellBg = 'EFF6FF';
+            cellFg = '1E3A8A';
+            isBold = true;
+          }
+
+          if (typeof ws[addr].v === 'number') {
+            ws[addr].z = C === 0 ? '#,##0' : qtyFmt(ws[addr].v);
+          }
+
+          ws[addr].s = {
+            font: { name: 'Calibri', bold: isBold, sz: 10, color: { rgb: cellFg } },
+            fill: { fgColor: { rgb: cellBg } },
+            alignment: {
+              horizontal: C === 0 || C === 3 ? 'center' : (C <= 2 ? 'left' : 'right'),
+              vertical: 'center',
+              wrapText: true,
+            },
+            border: borderThin,
+          };
+        }
+      } else if (R === totalRow) {
+        if (typeof ws[addr].v === 'number') {
+          ws[addr].z = qtyFmt(ws[addr].v);
+        }
+        ws[addr].s = {
+          font: { name: 'Calibri', bold: true, sz: 10, color: { rgb: '1E3A8A' } },
+          fill: { fgColor: { rgb: 'DBEAFE' } },
+          alignment: {
+            horizontal: C <= 3 ? 'left' : 'right',
+            vertical: 'center',
+            wrapText: true,
+          },
+          border: borderTotal,
+        };
+      }
+    }
+  }
+  XLSX.utils.book_append_sheet(wb, ws, `XNT_${report.stageSlug}`.slice(0, 31));
+
+  // ===== SHEET 2: CHI TIẾT GIAO DỊCH TRONG KỲ =====
+  const pad10 = (arr: any[]) => {
+    const out = [...arr];
+    while (out.length < 10) out.push('');
+    return out.slice(0, 10);
+  };
+  const txRows: any[][] = [];
+  const txMerges: XLSX.Range[] = [];
+  const txHeights: { hpt: number }[] = [];
+
+  txRows.push(pad10([`CHI TIẾT GIAO DỊCH TRONG KỲ - ${report.stageName.toUpperCase()} (${report.fromLabel} ➔ ${report.toLabel})`]));
+  txMerges.push({ s: { r: 0, c: 0 }, e: { r: 0, c: 9 } });
+  txHeights.push({ hpt: 32 });
+
+  txRows.push(pad10(['Phạm vi lọc', '', `${report.stageName} | Từ ${report.fromLabel} đến ${report.toLabel} | Tổng ${report.transactions.length} giao dịch`]));
+  txMerges.push({ s: { r: 1, c: 0 }, e: { r: 1, c: 1 } });
+  txMerges.push({ s: { r: 1, c: 2 }, e: { r: 1, c: 9 } });
+  txHeights.push({ hpt: 20 });
+
+  txRows.push(pad10([]));
+  txHeights.push({ hpt: 10 });
+
+  const txHeaderRow = txRows.length;
+  txRows.push([
+    'Thời gian',
+    'Loại giao dịch',
+    'Kho / Vị trí',
+    'Mã linh kiện',
+    'Tên linh kiện',
+    'Số lượng',
+    'Đơn vị',
+    'Từ / Đến công đoạn',
+    'Mã PO',
+    'Ghi chú / Lý do lỗi',
+  ]);
+  txHeights.push({ hpt: 28 });
+
+  const txDataStart = txRows.length;
+  if (report.transactions.length === 0) {
+    const rIdx = txRows.length;
+    txRows.push(pad10(['Không phát sinh giao dịch nào trong quãng ngày đã chọn.']));
+    txMerges.push({ s: { r: rIdx, c: 0 }, e: { r: rIdx, c: 9 } });
+    txHeights.push({ hpt: 24 });
+  } else {
+    report.transactions.forEach(t => {
+      txRows.push([
+        t.timeStr,
+        t.actionLabel,
+        t.locationLabel,
+        t.partId,
+        t.partName,
+        t.quantity,
+        t.unit,
+        t.relatedStage,
+        t.poId,
+        t.note,
+      ]);
+      txHeights.push({ hpt: 21 });
+    });
+  }
+  const txDataEnd = txRows.length - 1;
+
+  const wsTx = XLSX.utils.aoa_to_sheet(txRows);
+  wsTx['!merges'] = txMerges;
+  wsTx['!rows'] = txHeights;
+  wsTx['!cols'] = [
+    { wch: 18 }, // A: Thời gian
+    { wch: 24 }, // B: Loại giao dịch
+    { wch: 13 }, // C: Kho
+    { wch: 26 }, // D: Mã LK
+    { wch: 36 }, // E: Tên LK
+    { wch: 14 }, // F: Số lượng
+    { wch: 10 }, // G: Đơn vị
+    { wch: 22 }, // H: Từ / Đến
+    { wch: 26 }, // I: Mã PO
+    { wch: 28 }, // J: Ghi chú
+  ];
+
+  const txRange = XLSX.utils.decode_range(wsTx['!ref'] || 'A1:J1');
+  for (let R = 0; R <= txRange.e.r; ++R) {
+    for (let C = 0; C <= 9; ++C) {
+      const addr = XLSX.utils.encode_cell({ r: R, c: C });
+      if (!wsTx[addr]) wsTx[addr] = { t: 's', v: '' };
+
+      if (R === 0) {
+        wsTx[addr].s = {
+          font: { name: 'Calibri', bold: true, sz: 13, color: { rgb: 'FFFFFF' } },
+          fill: { fgColor: { rgb: '065F46' } },
+          alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+          border: borderHeader,
+        };
+      } else if (R === 1) {
+        const isLbl = C <= 1;
+        wsTx[addr].s = {
+          font: { name: 'Calibri', bold: isLbl, sz: 10, color: { rgb: isLbl ? '065F46' : '0F172A' } },
+          fill: { fgColor: { rgb: isLbl ? 'ECFDF5' : 'F8FAFC' } },
+          alignment: { horizontal: 'left', vertical: 'center', wrapText: true },
+          border: borderThin,
+        };
+      } else if (R === txHeaderRow) {
+        wsTx[addr].s = {
+          font: { name: 'Calibri', bold: true, sz: 10, color: { rgb: 'FFFFFF' } },
+          fill: { fgColor: { rgb: '0F766E' } },
+          alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
+          border: borderHeader,
+        };
+      } else if (R >= txDataStart && R <= txDataEnd) {
+        if (report.transactions.length === 0) {
+          wsTx[addr].s = {
+            font: { name: 'Calibri', italic: true, sz: 10, color: { rgb: '64748B' } },
+            fill: { fgColor: { rgb: 'F8FAFC' } },
+            alignment: { horizontal: 'center', vertical: 'center' },
+            border: borderThin,
+          };
+        } else {
+          const txItem = report.transactions[R - txDataStart];
+          const isEven = (R - txDataStart) % 2 === 1;
+          let cellBg = isEven ? 'F8FAFC' : 'FFFFFF';
+          let cellFg = '0F172A';
+          let isBold = C === 3 || C === 5;
+
+          if (C === 1) {
+            if (txItem.kind === 'IN') { cellBg = 'ECFDF5'; cellFg = '065F46'; isBold = true; }
+            else if (txItem.kind === 'OUT') { cellBg = 'FFFBEB'; cellFg = '92400E'; isBold = true; }
+            else if (txItem.kind === 'NG' || txItem.kind === 'DISPOSAL') { cellBg = 'FFF1F2'; cellFg = '9F1239'; isBold = true; }
+            else { cellBg = 'EFF6FF'; cellFg = '1D4ED8'; }
+          }
+
+          if (typeof wsTx[addr].v === 'number') {
+            wsTx[addr].z = qtyFmt(wsTx[addr].v);
+          }
+
+          wsTx[addr].s = {
+            font: { name: 'Calibri', bold: isBold, sz: 10, color: { rgb: cellFg } },
+            fill: { fgColor: { rgb: cellBg } },
+            alignment: {
+              horizontal: C === 0 || C === 2 || C === 6 ? 'center' : (C === 5 ? 'right' : 'left'),
+              vertical: 'center',
+              wrapText: true,
+            },
+            border: borderThin,
+          };
+        }
+      }
+    }
+  }
+  XLSX.utils.book_append_sheet(wb, wsTx, 'ChiTiet_GiaoDich');
+
+  XLSX.writeFile(wb, `XNT_${report.stageSlug}_${report.fromDate}_${report.toDate}.xlsx`);
+}
+
 function DashboardView({ inventory, parts, transactions, labels, refreshData, setDefectModal, dclrNorms, dclrNormsMap, glazingHSQD, currentUser }: any) {
   const activeUser = currentUser || storageService.getCurrentUser();
   const isAdmin = activeUser?.role === 'ADMIN';
@@ -8038,14 +8961,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     };
   }, [activeChartTab]);
 
-  const getPastDateStr = (days: number) => {
-    const d = new Date();
-    d.setDate(d.getDate() - days);
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${y}-${m}-${day}`;
-  };
+  const getPastDateStr = (days: number) => getPastDateStrVN(days);
 
   const getPastDateTimeStr = (days: number) => {
     const d = new Date();
@@ -8681,20 +9597,131 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
   const [laserYieldPoFilter, setLaserYieldPoFilter] = useState<string>('ALL');
   const [showLaserYieldDetails, setShowLaserYieldDetails] = useState<boolean>(false);
 
-  // Tính toán Tỷ lệ cắt tôn & Tỷ lệ phế liệu (Yield & Scrap Calculation) - Lịch sử 35 ngày qua
+  // Chế độ tải 2 bước cho Cắt Laser (Mặc định: Trong ngày hôm nay để tải cực nhanh & tiết kiệm Egress)
+  const [laserDraftFromDate, setLaserDraftFromDate] = useState<string>(() => getLocalTodayDateStr());
+  const [laserDraftToDate, setLaserDraftToDate] = useState<string>(() => getLocalTodayDateStr());
+  const [laserActiveFromDate, setLaserActiveFromDate] = useState<string>(() => getLocalTodayDateStr());
+  const [laserActiveToDate, setLaserActiveToDate] = useState<string>(() => getLocalTodayDateStr());
+  const [laserLoadedTxs, setLaserLoadedTxs] = useState<Transaction[] | null>(null);
+  const [isLoadingLaserXnt, setIsLoadingLaserXnt] = useState<boolean>(false);
+  const [laserXntError, setLaserXntError] = useState<string | null>(null);
+  const laserReqSeqRef = useRef<number>(0);
+
+  // Chế độ tải 2 bước cho các công đoạn khác (Mặc định: Trong ngày hôm nay)
+  const [stageXntDraftFromDate, setStageXntDraftFromDate] = useState<string>(() => getLocalTodayDateStr());
+  const [stageXntDraftToDate, setStageXntDraftToDate] = useState<string>(() => getLocalTodayDateStr());
+  const [stageXntActiveFromDate, setStageXntActiveFromDate] = useState<string>(() => getLocalTodayDateStr());
+  const [stageXntActiveToDate, setStageXntActiveToDate] = useState<string>(() => getLocalTodayDateStr());
+  const [stageXntLoadedTxs, setStageXntLoadedTxs] = useState<Transaction[] | null>(null);
+  const [isLoadingStageXnt, setIsLoadingStageXnt] = useState<boolean>(false);
+  const [stageXntError, setStageXntError] = useState<string | null>(null);
+  const [showStageXntDetails, setShowStageXntDetails] = useState<boolean>(false);
+  const stageXntReqSeqRef = useRef<number>(0);
+
+  const loadLaserXntRange = useCallback(async (fromDate: string, toDate: string, forceRefresh = false) => {
+    const seq = ++laserReqSeqRef.current;
+    const bounds = getVNDateRangeBounds(fromDate, toDate);
+    setLaserDraftFromDate(bounds.startDate);
+    setLaserDraftToDate(bounds.endDate);
+    setIsLoadingLaserXnt(true);
+    setLaserXntError(null);
+    try {
+      const res = await storageService.fetchStageXntTransactions('LASER', bounds.startDate, bounds.endDate, { forceRefresh });
+      if (seq !== laserReqSeqRef.current) return;
+      setLaserActiveFromDate(res.startDate);
+      setLaserActiveToDate(res.endDate);
+      setLaserLoadedTxs(res.transactions);
+    } catch (err: any) {
+      if (seq !== laserReqSeqRef.current) return;
+      setLaserXntError(err?.message || 'Không thể tải dữ liệu Cắt Laser');
+    } finally {
+      if (seq === laserReqSeqRef.current) {
+        setIsLoadingLaserXnt(false);
+      }
+    }
+  }, []);
+
+  const loadStageXntRange = useCallback(async (stageId: StageId, fromDate: string, toDate: string, forceRefresh = false) => {
+    const seq = ++stageXntReqSeqRef.current;
+    const bounds = getVNDateRangeBounds(fromDate, toDate);
+    setStageXntDraftFromDate(bounds.startDate);
+    setStageXntDraftToDate(bounds.endDate);
+    setIsLoadingStageXnt(true);
+    setStageXntError(null);
+    try {
+      const res = await storageService.fetchStageXntTransactions(stageId, bounds.startDate, bounds.endDate, { forceRefresh });
+      if (seq !== stageXntReqSeqRef.current) return;
+      setStageXntActiveFromDate(res.startDate);
+      setStageXntActiveToDate(res.endDate);
+      setStageXntLoadedTxs(res.transactions);
+    } catch (err: any) {
+      if (seq !== stageXntReqSeqRef.current) return;
+      setStageXntError(err?.message || 'Không thể tải dữ liệu XNT công đoạn');
+    } finally {
+      if (seq === stageXntReqSeqRef.current) {
+        setIsLoadingStageXnt(false);
+      }
+    }
+  }, []);
+
+  // Khi mở chi tiết công đoạn: luôn khởi tạo mặc định chế độ "Trong ngày" (Hôm nay) cực nhanh
+  useEffect(() => {
+    if (!selectedStageDetail) return;
+    const todayStr = getLocalTodayDateStr();
+    if (selectedStageDetail === 'LASER') {
+      loadLaserXntRange(todayStr, todayStr);
+    } else {
+      loadStageXntRange(selectedStageDetail, todayStr, todayStr);
+    }
+  }, [selectedStageDetail, loadLaserXntRange, loadStageXntRange]);
+
+  const effectiveLaserTxs = useMemo(() => {
+    const todayStr = getLocalTodayDateStr();
+    const todayBounds = getVNDateRangeBounds(todayStr, todayStr);
+    const localToday = (transactions || []).filter(
+      t => t && t.timestamp >= todayBounds.startMs && t.timestamp <= todayBounds.endMs && (t.stageId === 'LASER' || t.sourceStageId === 'LASER')
+    );
+    if (laserActiveFromDate === todayStr && laserActiveToDate === todayStr && storageService.isTodayTransactionsSynced()) {
+      return localToday;
+    }
+    const base = laserLoadedTxs !== null ? laserLoadedTxs : [];
+    const mergedMap = new Map<string, Transaction>();
+    base.forEach(t => { if (t) mergedMap.set(t.id, t); });
+    localToday.forEach(t => { if (t) mergedMap.set(t.id, t); });
+    return Array.from(mergedMap.values());
+  }, [laserLoadedTxs, transactions, laserActiveFromDate, laserActiveToDate]);
+
+  const effectiveStageXntTxs = useMemo(() => {
+    if (!selectedStageDetail || selectedStageDetail === 'LASER') return [];
+    const todayStr = getLocalTodayDateStr();
+    const todayBounds = getVNDateRangeBounds(todayStr, todayStr);
+    const localToday = (transactions || []).filter(
+      t => t && t.timestamp >= todayBounds.startMs && t.timestamp <= todayBounds.endMs && (t.stageId === selectedStageDetail || t.sourceStageId === selectedStageDetail)
+    );
+    if (stageXntActiveFromDate === todayStr && stageXntActiveToDate === todayStr && storageService.isTodayTransactionsSynced()) {
+      return localToday;
+    }
+    const base = stageXntLoadedTxs !== null ? stageXntLoadedTxs : [];
+    const mergedMap = new Map<string, Transaction>();
+    base.forEach(t => { if (t) mergedMap.set(t.id, t); });
+    localToday.forEach(t => { if (t) mergedMap.set(t.id, t); });
+    return Array.from(mergedMap.values());
+  }, [selectedStageDetail, stageXntLoadedTxs, transactions, stageXntActiveFromDate, stageXntActiveToDate]);
+
+  // Tính toán Tỷ lệ cắt tôn & Tỷ lệ phế liệu (Yield & Scrap Calculation) theo quãng ngày đang tải
   const laserYieldReport = useMemo(() => {
     const bom = storageService.getBOM();
     const bomV2 = storageService.getBOMV2();
     const modelBom = storageService.getModelBOM();
     
-    // Khoảng thời gian thống kê: 35 ngày qua (tương đồng lịch sử xuất nhập)
-    const thirtyFiveDaysAgoMs = Date.now() - (35 * 24 * 60 * 60 * 1000);
-    const thirtyFiveDaysAgoStr = getPastDateStr(35);
-    const todayStr = getPastDateStr(0);
-    const dateRangeStr = `${thirtyFiveDaysAgoStr} đến ${todayStr} (35 ngày)`;
+    const rangeNorm = normalizeDateRangePair(laserActiveFromDate, laserActiveToDate);
+    const thirtyFiveDaysAgoStr = rangeNorm.fromDate;
+    const todayStr = rangeNorm.toDate;
+    const dayCount = rangeNorm.dayCount;
+    const dateRangeStr = `${thirtyFiveDaysAgoStr} đến ${todayStr} (${dayCount} ngày)`;
 
-    // Lọc giao dịch trong 35 ngày qua
-    const recent35DaysTxs = transactions.filter(t => t.timestamp >= thirtyFiveDaysAgoMs);
+    // Lọc giao dịch trong khoảng ngày đang kích hoạt
+    const recent35DaysTxs = effectiveLaserTxs.filter(t => t.timestamp >= rangeNorm.fromStartMs && t.timestamp <= rangeNorm.toEndMs);
 
     const cleanPartKey = (s: string) => {
       if (!s) return '';
@@ -9095,8 +10122,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       partIds: Set<string>;
     }>();
 
-    for (let i = 35; i >= 0; i--) {
-      const dateKey = getPastDateStr(i);
+    rangeNorm.dateKeys.forEach(dateKey => {
       const [yy, mm, dd] = dateKey.split('-');
       dailyMap.set(dateKey, {
         dateKey,
@@ -9109,7 +10135,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
         W_ng: 0,
         partIds: new Set<string>(),
       });
-    }
+    });
 
     const dailyPartMap = new Map<string, {
       dateKey: string;
@@ -9129,12 +10155,9 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       if (!t.timestamp) return;
       if (activeFilterPoId && t.poId !== activeFilterPoId) return;
 
-      const dt = new Date(t.timestamp);
-      const y = dt.getFullYear();
-      const m = String(dt.getMonth() + 1).padStart(2, '0');
-      const dStr = String(dt.getDate()).padStart(2, '0');
-      const dateKey = `${y}-${m}-${dStr}`;
-      const dateLabel = `${dStr}/${m}/${y}`;
+      const dateKey = toVNDateKey(t.timestamp);
+      const [yStr, mStr, dStr] = dateKey.split('-');
+      const dateLabel = `${dStr}/${mStr}/${yStr}`;
 
       let dayBucket = dailyMap.get(dateKey);
       if (!dayBucket) {
@@ -9220,8 +10243,51 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       if (isExportedFromLaserOut) {
         dp.exportedQty += qty;
         dayBucket.exportedQty += qty;
+        if (qty > 0) dayBucket.partIds.add(canonicalPartId);
       }
     });
+
+    const stockByPartMap = new Map<string, number>();
+    filteredOutDetails.forEach(d => {
+      stockByPartMap.set(d.partId, (stockByPartMap.get(d.partId) || 0) + (d.currentStockQty || 0));
+    });
+
+    const activeDailyParts = Array.from(dailyPartMap.values())
+      .filter(dp => dp.producedQty > 0 || dp.exportedQty > 0);
+
+    const latestDateByPart = new Map<string, string>();
+    activeDailyParts.forEach(dp => {
+      const prev = latestDateByPart.get(dp.partId);
+      if (!prev || dp.dateKey > prev) {
+        latestDateByPart.set(dp.partId, dp.dateKey);
+      }
+    });
+
+    const stockByDateMap = new Map<string, number>();
+    const dailyPartDetails = activeDailyParts
+      .map(dp => {
+        const itemGoodWeight = dp.producedQty * dp.compWeightPerUnit;
+        const itemBomScrapWeight = dp.producedQty * dp.scrapWeightPerUnit;
+        const theoretical = itemGoodWeight + itemBomScrapWeight;
+        const isLatestDateForPart = latestDateByPart.get(dp.partId) === dp.dateKey;
+        const currentStockQty = isLatestDateForPart ? (stockByPartMap.get(dp.partId) || 0) : 0;
+        if (isLatestDateForPart) {
+          stockByDateMap.set(dp.dateKey, (stockByDateMap.get(dp.dateKey) || 0) + currentStockQty);
+        }
+        return {
+          ...dp,
+          currentStockQty,
+          isLatestDateForPart,
+          itemGoodWeight,
+          itemBomScrapWeight,
+          itemBomYield: theoretical > 0 ? (itemGoodWeight / theoretical) * 100 : 0,
+        };
+      })
+      .sort((a, b) => {
+        const cmpDate = a.dateKey.localeCompare(b.dateKey);
+        if (cmpDate !== 0) return cmpDate;
+        return (b.itemGoodWeight - a.itemGoodWeight) || a.partId.localeCompare(b.partId);
+      });
 
     const dailySummaries = Array.from(dailyMap.values())
       .sort((a, b) => a.dateKey.localeCompare(b.dateKey))
@@ -9234,6 +10300,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
           partsCount: day.partIds.size,
           producedQty: day.producedQty,
           exportedQty: day.exportedQty,
+          currentStockQty: stockByDateMap.get(day.dateKey) || 0,
           ngQty: day.ngQty,
           W_good: day.W_good,
           W_bom_scrap: day.W_bom_scrap,
@@ -9243,25 +10310,6 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
           actualYield: totalInput > 0 ? (day.W_good / totalInput) * 100 : 0,
           ngRate: totalInput > 0 ? (day.W_ng / totalInput) * 100 : 0,
         };
-      });
-
-    const dailyPartDetails = Array.from(dailyPartMap.values())
-      .filter(dp => dp.producedQty > 0 || dp.exportedQty > 0)
-      .map(dp => {
-        const itemGoodWeight = dp.producedQty * dp.compWeightPerUnit;
-        const itemBomScrapWeight = dp.producedQty * dp.scrapWeightPerUnit;
-        const theoretical = itemGoodWeight + itemBomScrapWeight;
-        return {
-          ...dp,
-          itemGoodWeight,
-          itemBomScrapWeight,
-          itemBomYield: theoretical > 0 ? (itemGoodWeight / theoretical) * 100 : 0,
-        };
-      })
-      .sort((a, b) => {
-        const cmpDate = a.dateKey.localeCompare(b.dateKey);
-        if (cmpDate !== 0) return cmpDate;
-        return (b.itemGoodWeight - a.itemGoodWeight) || a.partId.localeCompare(b.partId);
       });
 
     return {
@@ -9277,6 +10325,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       missingBomCount,
       totalPartsCount: filteredOutDetails.length,
       dateRangeStr,
+      dayCount,
       thirtyFiveDaysAgoStr,
       todayStr,
       outDetails: filteredOutDetails,
@@ -9287,21 +10336,45 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       totalOutQty: filteredOutDetails.reduce((sum, d) => sum + d.quantity, 0),
       totalDefectQty: filteredDefectDetails.reduce((sum, d) => sum + d.quantity, 0),
     };
-  }, [inventory, parts, laserScrapItems, laserYieldPoFilter, transactions]);
+  }, [inventory, parts, laserScrapItems, laserYieldPoFilter, effectiveLaserTxs, laserActiveFromDate, laserActiveToDate]);
+
+  const stageXntReport = useMemo(() => {
+    if (!selectedStageDetail) return null;
+    const isLaser = selectedStageDetail === 'LASER';
+    return computeStageXntReport({
+      stageId: selectedStageDetail,
+      fromDate: isLaser ? laserActiveFromDate : stageXntActiveFromDate,
+      toDate: isLaser ? laserActiveToDate : stageXntActiveToDate,
+      inventory,
+      transactions: isLaser ? effectiveLaserTxs : effectiveStageXntTxs,
+      parts,
+      hiddenInventoryItems,
+      bom: storageService.getBOM(),
+      bomV2: storageService.getBOMV2(),
+      productionOrders: storageService.getProductionOrders(),
+    });
+  }, [selectedStageDetail, laserActiveFromDate, laserActiveToDate, stageXntActiveFromDate, stageXntActiveToDate, inventory, effectiveLaserTxs, effectiveStageXntTxs, parts, hiddenInventoryItems]);
 
   useEffect(() => {
-    if (laserYieldReport && laserYieldReport.W_bom_scrap > 0 && laserYieldPoFilter === 'ALL') {
+    if (
+      selectedStageDetail === 'LASER' &&
+      !isLoadingLaserXnt &&
+      laserYieldReport &&
+      laserYieldReport.dayCount >= 35 &&
+      laserYieldReport.W_bom_scrap > 0 &&
+      laserYieldPoFilter === 'ALL'
+    ) {
       const plItem = inventory.find(i => i.stageId === 'LASER' && i.partId === 'PL-TON-SX');
       if (plItem && Math.abs(plItem.quantity - laserYieldReport.W_bom_scrap) > 0.001) {
         storageService.setInventoryQuantity('PL-TON-SX', 'LASER', plItem.location, laserYieldReport.W_bom_scrap, plItem.originalPartId);
         refreshData();
       }
     }
-  }, [laserYieldReport.W_bom_scrap, laserYieldPoFilter, refreshData]);
+  }, [selectedStageDetail, isLoadingLaserXnt, laserYieldReport, laserYieldPoFilter, inventory, refreshData]);
 
   const exportLaserYieldReportExcel = () => {
     const wb = XLSX.utils.book_new();
-    const title = `BÁO CÁO HIỆU SUẤT CẮT TÔN & TỶ LỆ PHẾ LIỆU (YIELD & SCRAP) - 35 NGÀY`;
+    const title = `BÁO CÁO HIỆU SUẤT CẮT TÔN & TỶ LỆ PHẾ LIỆU (YIELD & SCRAP) - ${laserYieldReport.dayCount} NGÀY (${laserYieldReport.thirtyFiveDaysAgoStr} ➔ ${laserYieldReport.todayStr})`;
     const dateStrFormatted = format(new Date(), 'dd/MM/yyyy HH:mm');
     const filterLabel = laserYieldPoFilter === 'ALL' ? 'Tất cả (Tổng công đoạn Cắt Laser - Linh kiện Bậc 2)' : `Lệnh sản xuất ${laserYieldPoFilter}`;
 
@@ -9343,7 +10416,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     const metaRows: [string, string][] = [
       ['Thời gian xuất báo cáo', dateStrFormatted],
       ['Khoảng thời gian thống kê', laserYieldReport.dateRangeStr],
-      ['Cơ chế tính toán', 'Thống kê linh kiện Bậc 2 gia công Cắt Laser tại kho OUT trong 35 ngày qua (đã loại bỏ bậc 1 và mã PO)'],
+      ['Cơ chế tính toán', `Thống kê linh kiện Bậc 2 gia công Cắt Laser tại kho OUT trong quãng ngày ${laserYieldReport.thirtyFiveDaysAgoStr} → ${laserYieldReport.todayStr} (đã loại bỏ bậc 1 và mã PO)`],
       ['Phạm vi lọc', filterLabel]
     ];
     metaRows.forEach(([lbl, val], idx) => {
@@ -9367,10 +10440,10 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     rowHeights.push({ hpt: 26 });
 
     const kpiItems: { label: string; value: number | string; unit: string; desc: string; kind: 'good' | 'scrap' | 'ng' | 'total' | 'yield' | 'info'; numFmt?: string }[] = [
-      { label: '1. Tổng khối lượng linh kiện tốt (W_good)', value: Number(laserYieldReport.W_good.toFixed(4)), unit: 'KG', desc: 'Tổng KL sản phẩm Bậc 2 đạt theo định mức linh kiện (Kg) trong 35 ngày', kind: 'good', numFmt: '#,##0.0000' },
+      { label: '1. Tổng khối lượng linh kiện tốt (W_good)', value: Number(laserYieldReport.W_good.toFixed(4)), unit: 'KG', desc: `Tổng KL sản phẩm Bậc 2 đạt theo định mức linh kiện (Kg) trong ${laserYieldReport.dayCount} ngày`, kind: 'good', numFmt: '#,##0.0000' },
       { label: '2. Tổng khối lượng phế định mức (W_bom_scrap)', value: Number(laserYieldReport.W_bom_scrap.toFixed(4)), unit: 'KG', desc: 'Tổng KL phế liệu tính theo định mức BOM từ chi tiết linh kiện sản xuất', kind: 'scrap', numFmt: '#,##0.0000' },
       { label: '   (Phế liệu hiện tồn kho PL-TON-SX)', value: Number(laserYieldReport.scrapInStock.toFixed(4)), unit: 'KG', desc: 'Khối lượng phế liệu thực tế ghi nhận tại Khu vực thu hồi phế liệu tôn (SX)', kind: 'scrap', numFmt: '#,##0.0000' },
-      { label: '3. Khối lượng phế NG / lỗi thực tế (W_ng)', value: Number(laserYieldReport.W_ng.toFixed(4)), unit: 'KG', desc: 'Tổng KL lỗi ghi nhận từ KHO_NG và Báo lỗi nhanh trong 35 ngày', kind: 'ng', numFmt: '#,##0.0000' },
+      { label: '3. Khối lượng phế NG / lỗi thực tế (W_ng)', value: Number(laserYieldReport.W_ng.toFixed(4)), unit: 'KG', desc: `Tổng KL lỗi ghi nhận từ KHO_NG và Báo lỗi nhanh trong ${laserYieldReport.dayCount} ngày`, kind: 'ng', numFmt: '#,##0.0000' },
       { label: '4. Tổng tôn cấp phát đầu vào (W_total_input)', value: Number(laserYieldReport.W_total_input.toFixed(4)), unit: 'KG', desc: 'W_good + W_bom_scrap + W_ng', kind: 'total', numFmt: '#,##0.0000' },
       { label: '5. Tỷ lệ cắt tôn chuẩn (BOM Yield %)', value: Number((laserYieldReport.bomYield / 100).toFixed(4)), unit: '%', desc: '[W_good / (W_good + W_bom_scrap)] * 100% (Thu hồi lý thuyết định mức)', kind: 'yield', numFmt: '0.00%' },
       { label: '6. Tỷ lệ cắt tôn thực tế (Actual Yield %)', value: Number((laserYieldReport.actualYield / 100).toFixed(4)), unit: '%', desc: '[W_good / W_total_input] * 100% (Thu hồi thực tế sau lỗi)', kind: 'yield', numFmt: '0.00%' },
@@ -9396,7 +10469,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
 
     // Section 1 Banner: Chi tiết linh kiện Bậc 2
     const outBannerRow = rows.length;
-    rows.push(pad12([`CHI TIẾT LINH KIỆN BẬC 2 ĐÃ SẢN XUẤT TẠI KHO OUT CẮT LASER (35 NGÀY QUA - ${laserYieldReport.outDetails.length} MÃ)`]));
+    rows.push(pad12([`CHI TIẾT LINH KIỆN BẬC 2 ĐÃ SẢN XUẤT TẠI KHO OUT CẮT LASER (${laserYieldReport.dateRangeStr} - ${laserYieldReport.outDetails.length} MÃ)`]));
     merges.push({ s: { r: outBannerRow, c: 0 }, e: { r: outBannerRow, c: 11 } });
     rowHeights.push({ hpt: 26 });
 
@@ -9406,7 +10479,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       'Mã linh kiện',
       'Tên linh kiện',
       'Mã tôn tấm (BOM)',
-      'SL Tích lũy (35 ngày)',
+      `SL Tích lũy (${laserYieldReport.dayCount} ngày)`,
       'Đã xuất kho',
       'Tồn OUT hiện tại',
       'Đơn vị',
@@ -9465,7 +10538,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
 
     // Section 2 Banner: Chi tiết hàng lỗi KHO_NG
     const ngBannerRow = rows.length;
-    rows.push(pad12([`CHI TIẾT HÀNG LỖI / PHẾ NG TẠI KHO_NG CẮT LASER (35 NGÀY QUA - ${laserYieldReport.defectDetails.length} MỤC)`]));
+    rows.push(pad12([`CHI TIẾT HÀNG LỖI / PHẾ NG TẠI KHO_NG CẮT LASER (${laserYieldReport.dateRangeStr} - ${laserYieldReport.defectDetails.length} MỤC)`]));
     merges.push({ s: { r: ngBannerRow, c: 0 }, e: { r: ngBannerRow, c: 11 } });
     rowHeights.push({ hpt: 26 });
 
@@ -9489,7 +10562,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     const ngDataStartRow = rows.length;
     if (laserYieldReport.defectDetails.length === 0) {
       const rIdx = rows.length;
-      rows.push(pad12(['Không có hàng lỗi / phế NG phát sinh trong 35 ngày qua.']));
+      rows.push(pad12([`Không có hàng lỗi / phế NG phát sinh trong ${laserYieldReport.dayCount} ngày (${laserYieldReport.thirtyFiveDaysAgoStr} → ${laserYieldReport.todayStr}).`]));
       merges.push({ s: { r: rIdx, c: 0 }, e: { r: rIdx, c: 11 } });
       rowHeights.push({ hpt: 24 });
     } else {
@@ -9739,33 +10812,40 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     XLSX.utils.book_append_sheet(wb, ws, "HieuSuat_CatTon_35Ngay");
 
     // ===== SHEET 2: TỔNG HỢP THEO TỪNG NGÀY (35 NGÀY QUA) =====
+    const pad13 = (arr: any[]) => {
+      const out = [...arr];
+      while (out.length < 13) out.push('');
+      return out.slice(0, 13);
+    };
+
     const dRows: any[][] = [];
     const dMerges: XLSX.Range[] = [];
     const dRowHeights: { hpt: number }[] = [];
 
-    dRows.push(pad12([`BÁO CÁO HIỆU SUẤT CẮT TÔN CHI TIẾT TỪNG NGÀY (${laserYieldReport.dateRangeStr})`]));
-    dMerges.push({ s: { r: 0, c: 0 }, e: { r: 0, c: 11 } });
+    dRows.push(pad13([`BÁO CÁO HIỆU SUẤT CẮT TÔN CHI TIẾT TỪNG NGÀY (${laserYieldReport.dateRangeStr})`]));
+    dMerges.push({ s: { r: 0, c: 0 }, e: { r: 0, c: 12 } });
     dRowHeights.push({ hpt: 32 });
 
-    dRows.push(pad12(['Phạm vi lọc', '', filterLabel]));
+    dRows.push(pad13(['Phạm vi lọc', '', `${filterLabel} | ${laserYieldReport.totalPartsCount} mã LK duy nhất (${laserYieldReport.dailyPartDetails.length} lượt/ngày)`]));
     dMerges.push({ s: { r: 1, c: 0 }, e: { r: 1, c: 1 } });
-    dMerges.push({ s: { r: 1, c: 2 }, e: { r: 1, c: 11 } });
+    dMerges.push({ s: { r: 1, c: 2 }, e: { r: 1, c: 12 } });
     dRowHeights.push({ hpt: 20 });
 
-    dRows.push(pad12(['Thời gian xuất', '', dateStrFormatted]));
+    dRows.push(pad13(['Thời gian xuất', '', dateStrFormatted]));
     dMerges.push({ s: { r: 2, c: 0 }, e: { r: 2, c: 1 } });
-    dMerges.push({ s: { r: 2, c: 2 }, e: { r: 2, c: 11 } });
+    dMerges.push({ s: { r: 2, c: 2 }, e: { r: 2, c: 12 } });
     dRowHeights.push({ hpt: 20 });
 
-    dRows.push(pad12([]));
+    dRows.push(pad13([]));
     dRowHeights.push({ hpt: 10 });
 
     const dHeaderRow = dRows.length;
     dRows.push([
       'Ngày',
-      'Số mã LK cắt',
+      'Số mã LK phát sinh',
       'SL Nhập OUT trong ngày',
       'Đã xuất kho trong ngày',
+      'Tồn OUT hiện tại',
       'SL Hàng lỗi (NG)',
       'W_good (kg)',
       'W_bom_scrap (kg)',
@@ -9784,6 +10864,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
         day.partsCount,
         day.producedQty,
         day.exportedQty,
+        day.currentStockQty || 0,
         day.ngQty,
         Number(day.W_good.toFixed(4)),
         Number(day.W_bom_scrap.toFixed(4)),
@@ -9798,8 +10879,10 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     const dDataEnd = dRows.length - 1;
 
     const dTotalRow = dRows.length;
+    const sumDParts = laserYieldReport.dailySummaries.reduce((s, d) => s + d.partsCount, 0);
     const sumDProd = laserYieldReport.dailySummaries.reduce((s, d) => s + d.producedQty, 0);
     const sumDExp = laserYieldReport.dailySummaries.reduce((s, d) => s + d.exportedQty, 0);
+    const sumDStock = laserYieldReport.dailySummaries.reduce((s, d) => s + (d.currentStockQty || 0), 0);
     const sumDNgQty = laserYieldReport.dailySummaries.reduce((s, d) => s + d.ngQty, 0);
     const sumDWGood = laserYieldReport.dailySummaries.reduce((s, d) => s + d.W_good, 0);
     const sumDWScrap = laserYieldReport.dailySummaries.reduce((s, d) => s + d.W_bom_scrap, 0);
@@ -9808,9 +10891,10 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     const sumDWInput = sumDWTheo + sumDWNg;
     dRows.push([
       `TỔNG CỘNG (${laserYieldReport.dailySummaries.length} ngày)`,
-      laserYieldReport.totalPartsCount,
+      sumDParts,
       sumDProd,
       sumDExp,
+      sumDStock,
       sumDNgQty,
       Number(sumDWGood.toFixed(4)),
       Number(sumDWScrap.toFixed(4)),
@@ -9827,22 +10911,23 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     wsDaily['!rows'] = dRowHeights;
     wsDaily['!cols'] = [
       { wch: 16 }, // A: Ngày
-      { wch: 15 }, // B: Số mã LK
+      { wch: 18 }, // B: Số mã LK phát sinh
       { wch: 22 }, // C: SL Nhập OUT
       { wch: 22 }, // D: Đã xuất kho
-      { wch: 17 }, // E: SL NG
-      { wch: 17 }, // F: W_good
-      { wch: 18 }, // G: W_bom_scrap
-      { wch: 15 }, // H: W_ng
-      { wch: 21 }, // I: W_input
-      { wch: 22 }, // J: BOM Yield
-      { wch: 20 }, // K: Actual Yield
-      { wch: 17 }, // L: NG Rate
+      { wch: 17 }, // E: Tồn OUT hiện tại
+      { wch: 17 }, // F: SL NG
+      { wch: 17 }, // G: W_good
+      { wch: 18 }, // H: W_bom_scrap
+      { wch: 15 }, // I: W_ng
+      { wch: 21 }, // J: W_input
+      { wch: 22 }, // K: BOM Yield
+      { wch: 20 }, // L: Actual Yield
+      { wch: 17 }, // M: NG Rate
     ];
 
-    const dRange = XLSX.utils.decode_range(wsDaily['!ref'] || 'A1:L1');
+    const dRange = XLSX.utils.decode_range(wsDaily['!ref'] || 'A1:M1');
     for (let R = 0; R <= dRange.e.r; ++R) {
-      for (let C = 0; C <= 11; ++C) {
+      for (let C = 0; C <= 12; ++C) {
         const addr = XLSX.utils.encode_cell({ r: R, c: C });
         if (!wsDaily[addr]) wsDaily[addr] = { t: 's', v: '' };
         if (R === 0) {
@@ -9869,47 +10954,48 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
           };
         } else if (R >= dDataStart && R <= dDataEnd) {
           const dayItem = laserYieldReport.dailySummaries[R - dDataStart];
-          const isIdleDay = dayItem && dayItem.producedQty === 0 && dayItem.exportedQty === 0 && dayItem.ngQty === 0;
+          const isIdleDay = dayItem && dayItem.producedQty === 0 && dayItem.exportedQty === 0 && (dayItem.currentStockQty || 0) === 0 && dayItem.ngQty === 0;
           const isEven = (R - dDataStart) % 2 === 1;
           let cellBg = isIdleDay ? 'F8FAFC' : (isEven ? 'F8FAFC' : 'FFFFFF');
           let cellFg = isIdleDay ? '94A3B8' : '0F172A';
-          let isBold = !isIdleDay && (C === 0 || C === 2 || C === 5 || C === 9 || C === 10);
+          let isBold = !isIdleDay && (C === 0 || C === 2 || C === 6 || C === 10 || C === 11);
 
           if (!isIdleDay) {
-            if (C === 5) { cellBg = 'ECFDF5'; cellFg = '065F46'; }
-            else if (C === 6) { cellBg = 'FFFBEB'; cellFg = '92400E'; }
-            else if (C === 7 && dayItem.W_ng > 0) { cellBg = 'FFF1F2'; cellFg = '9F1239'; isBold = true; }
-            else if (C === 8) { cellBg = 'EFF6FF'; cellFg = '1E3A8A'; }
-            else if (C === 9 || C === 10) { cellFg = '166534'; }
-            else if (C === 11 && dayItem.ngRate > 0) { cellFg = 'BE123C'; isBold = true; }
+            if (C === 4 && (dayItem.currentStockQty || 0) > 0) { cellBg = 'F0F9FF'; cellFg = '0369A1'; isBold = true; }
+            else if (C === 6) { cellBg = 'ECFDF5'; cellFg = '065F46'; }
+            else if (C === 7) { cellBg = 'FFFBEB'; cellFg = '92400E'; }
+            else if (C === 8 && dayItem.W_ng > 0) { cellBg = 'FFF1F2'; cellFg = '9F1239'; isBold = true; }
+            else if (C === 9) { cellBg = 'EFF6FF'; cellFg = '1E3A8A'; }
+            else if (C === 10 || C === 11) { cellFg = '166534'; }
+            else if (C === 12 && dayItem.ngRate > 0) { cellFg = 'BE123C'; isBold = true; }
           }
 
           if (typeof wsDaily[addr].v === 'number') {
-            if (C >= 1 && C <= 4) wsDaily[addr].z = '#,##0';
-            else if (C >= 5 && C <= 8) wsDaily[addr].z = '#,##0.0000';
-            else if (C >= 9) wsDaily[addr].z = '0.00%';
+            if (C >= 1 && C <= 5) wsDaily[addr].z = '#,##0';
+            else if (C >= 6 && C <= 9) wsDaily[addr].z = '#,##0.0000';
+            else if (C >= 10) wsDaily[addr].z = '0.00%';
           }
 
           wsDaily[addr].s = {
             font: { name: 'Calibri', bold: isBold, sz: 10, color: { rgb: cellFg } },
             fill: { fgColor: { rgb: cellBg } },
             alignment: {
-              horizontal: (C === 0 || C === 1 || C >= 9) ? 'center' : 'right',
+              horizontal: (C === 0 || C === 1 || C >= 10) ? 'center' : 'right',
               vertical: 'center'
             },
             border: borderThin
           };
         } else if (R === dTotalRow) {
           if (typeof wsDaily[addr].v === 'number') {
-            if (C >= 1 && C <= 4) wsDaily[addr].z = '#,##0';
-            else if (C >= 5 && C <= 8) wsDaily[addr].z = '#,##0.0000';
-            else if (C >= 9) wsDaily[addr].z = '0.00%';
+            if (C >= 1 && C <= 5) wsDaily[addr].z = '#,##0';
+            else if (C >= 6 && C <= 9) wsDaily[addr].z = '#,##0.0000';
+            else if (C >= 10) wsDaily[addr].z = '0.00%';
           }
           wsDaily[addr].s = {
             font: { name: 'Calibri', bold: true, sz: 10, color: { rgb: '1E3A8A' } },
             fill: { fgColor: { rgb: 'DBEAFE' } },
             alignment: {
-              horizontal: C === 0 ? 'left' : (C === 1 || C >= 9) ? 'center' : 'right',
+              horizontal: C === 0 ? 'left' : (C === 1 || C >= 10) ? 'center' : 'right',
               vertical: 'center'
             },
             border: borderTotal
@@ -9924,16 +11010,16 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     const dpMerges: XLSX.Range[] = [];
     const dpRowHeights: { hpt: number }[] = [];
 
-    dpRows.push(pad12([`CHI TIẾT LINH KIỆN BẬC 2 CẮT LASER THEO TỪNG NGÀY (${laserYieldReport.dateRangeStr})`]));
-    dpMerges.push({ s: { r: 0, c: 0 }, e: { r: 0, c: 11 } });
+    dpRows.push(pad13([`CHI TIẾT LINH KIỆN BẬC 2 CẮT LASER THEO TỪNG NGÀY (${laserYieldReport.dateRangeStr})`]));
+    dpMerges.push({ s: { r: 0, c: 0 }, e: { r: 0, c: 12 } });
     dpRowHeights.push({ hpt: 32 });
 
-    dpRows.push(pad12(['Phạm vi lọc', '', `${filterLabel} | Tổng ${laserYieldReport.dailyPartDetails.length} dòng phát sinh theo ngày`]));
+    dpRows.push(pad13(['Phạm vi lọc', '', `${filterLabel} | Tổng ${laserYieldReport.dailyPartDetails.length} dòng phát sinh theo ngày (Tồn OUT hiện tại hiển thị tại ngày phát sinh gần nhất của từng mã)`]));
     dpMerges.push({ s: { r: 1, c: 0 }, e: { r: 1, c: 1 } });
-    dpMerges.push({ s: { r: 1, c: 2 }, e: { r: 1, c: 11 } });
+    dpMerges.push({ s: { r: 1, c: 2 }, e: { r: 1, c: 12 } });
     dpRowHeights.push({ hpt: 20 });
 
-    dpRows.push(pad12([]));
+    dpRows.push(pad13([]));
     dpRowHeights.push({ hpt: 10 });
 
     const dpHeaderRow = dpRows.length;
@@ -9944,6 +11030,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       'Mã tôn tấm (BOM)',
       'SL Nhập OUT trong ngày',
       'Đã xuất kho trong ngày',
+      'Tồn OUT hiện tại',
       'Đơn vị',
       'KL Linh kiện (kg/cái)',
       'KL Phế (kg/cái)',
@@ -9956,8 +11043,8 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     const dpDataStart = dpRows.length;
     if (laserYieldReport.dailyPartDetails.length === 0) {
       const rIdx = dpRows.length;
-      dpRows.push(pad12(['Không có giao dịch nhập/xuất linh kiện Bậc 2 Cắt Laser trong 35 ngày qua.']));
-      dpMerges.push({ s: { r: rIdx, c: 0 }, e: { r: rIdx, c: 11 } });
+      dpRows.push(pad13([`Không có giao dịch nhập/xuất linh kiện Bậc 2 Cắt Laser trong ${laserYieldReport.dayCount} ngày (${laserYieldReport.thirtyFiveDaysAgoStr} → ${laserYieldReport.todayStr}).`]));
+      dpMerges.push({ s: { r: rIdx, c: 0 }, e: { r: rIdx, c: 12 } });
       dpRowHeights.push({ hpt: 24 });
     } else {
       laserYieldReport.dailyPartDetails.forEach(dp => {
@@ -9968,6 +11055,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
           dp.hasBOM ? (dp.parentSheetId || 'Có BOM') : '⚠️ Chưa cài BOM',
           dp.producedQty,
           dp.exportedQty,
+          dp.isLatestDateForPart ? dp.currentStockQty : '',
           dp.unit,
           Number(dp.compWeightPerUnit.toFixed(4)),
           Number(dp.scrapWeightPerUnit.toFixed(4)),
@@ -9983,6 +11071,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     const dpTotalRow = dpRows.length;
     const sumDpProd = laserYieldReport.dailyPartDetails.reduce((s, d) => s + d.producedQty, 0);
     const sumDpExp = laserYieldReport.dailyPartDetails.reduce((s, d) => s + d.exportedQty, 0);
+    const sumDpStock = laserYieldReport.dailyPartDetails.reduce((s, d) => s + (d.isLatestDateForPart ? d.currentStockQty : 0), 0);
     const sumDpGood = laserYieldReport.dailyPartDetails.reduce((s, d) => s + d.itemGoodWeight, 0);
     const sumDpScrap = laserYieldReport.dailyPartDetails.reduce((s, d) => s + d.itemBomScrapWeight, 0);
     const sumDpTheo = sumDpGood + sumDpScrap;
@@ -9991,6 +11080,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       '', '', '',
       sumDpProd,
       sumDpExp,
+      sumDpStock,
       'Cái',
       '', '',
       Number(sumDpGood.toFixed(4)),
@@ -10010,17 +11100,18 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       { wch: 24 }, // D: Mã tôn tấm
       { wch: 20 }, // E: SL Nhập OUT
       { wch: 20 }, // F: Đã xuất kho
-      { wch: 10 }, // G: Đơn vị
-      { wch: 19 }, // H: KL Linh kiện
-      { wch: 16 }, // I: KL Phế
-      { wch: 17 }, // J: W_good
-      { wch: 18 }, // K: W_bom_scrap
-      { wch: 21 }, // L: Tỷ lệ thu hồi BOM
+      { wch: 17 }, // G: Tồn OUT hiện tại
+      { wch: 10 }, // H: Đơn vị
+      { wch: 19 }, // I: KL Linh kiện
+      { wch: 16 }, // J: KL Phế
+      { wch: 17 }, // K: W_good
+      { wch: 18 }, // L: W_bom_scrap
+      { wch: 21 }, // M: Tỷ lệ thu hồi BOM
     ];
 
-    const dpRange = XLSX.utils.decode_range(wsDailyParts['!ref'] || 'A1:L1');
+    const dpRange = XLSX.utils.decode_range(wsDailyParts['!ref'] || 'A1:M1');
     for (let R = 0; R <= dpRange.e.r; ++R) {
-      for (let C = 0; C <= 11; ++C) {
+      for (let C = 0; C <= 12; ++C) {
         const addr = XLSX.utils.encode_cell({ r: R, c: C });
         if (!wsDailyParts[addr]) wsDailyParts[addr] = { t: 's', v: '' };
         if (R === 0) {
@@ -10064,30 +11155,34 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
               cellBg = 'FEF3C7';
               cellFg = 'B45309';
               isBold = true;
-            } else if (C === 9) {
+            } else if (C === 6 && typeof wsDailyParts[addr].v === 'number' && wsDailyParts[addr].v > 0) {
+              cellBg = 'F0F9FF';
+              cellFg = '0369A1';
+              isBold = true;
+            } else if (C === 10) {
               cellBg = 'ECFDF5';
               cellFg = '065F46';
               isBold = true;
-            } else if (C === 10) {
+            } else if (C === 11) {
               cellBg = 'FFFBEB';
               cellFg = '92400E';
               isBold = true;
-            } else if (C === 11) {
+            } else if (C === 12) {
               cellFg = '1D4ED8';
               isBold = true;
             }
 
             if (typeof wsDailyParts[addr].v === 'number') {
-              if (C === 4 || C === 5) wsDailyParts[addr].z = '#,##0';
-              else if (C >= 7 && C <= 10) wsDailyParts[addr].z = '#,##0.0000';
-              else if (C === 11) wsDailyParts[addr].z = '0.00%';
+              if (C >= 4 && C <= 6) wsDailyParts[addr].z = '#,##0';
+              else if (C >= 8 && C <= 11) wsDailyParts[addr].z = '#,##0.0000';
+              else if (C === 12) wsDailyParts[addr].z = '0.00%';
             }
 
             wsDailyParts[addr].s = {
               font: { name: 'Calibri', bold: isBold, sz: 10, color: { rgb: cellFg } },
               fill: { fgColor: { rgb: cellBg } },
               alignment: {
-                horizontal: C === 0 || C === 6 || C === 11 ? 'center' : (C <= 3 ? 'left' : 'right'),
+                horizontal: C === 0 || C === 7 || C === 12 ? 'center' : (C <= 3 ? 'left' : 'right'),
                 vertical: 'center',
                 wrapText: true
               },
@@ -10096,15 +11191,15 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
           }
         } else if (R === dpTotalRow) {
           if (typeof wsDailyParts[addr].v === 'number') {
-            if (C === 4 || C === 5) wsDailyParts[addr].z = '#,##0';
-            else if (C === 9 || C === 10) wsDailyParts[addr].z = '#,##0.0000';
-            else if (C === 11) wsDailyParts[addr].z = '0.00%';
+            if (C >= 4 && C <= 6) wsDailyParts[addr].z = '#,##0';
+            else if (C >= 10 && C <= 11) wsDailyParts[addr].z = '#,##0.0000';
+            else if (C === 12) wsDailyParts[addr].z = '0.00%';
           }
           wsDailyParts[addr].s = {
             font: { name: 'Calibri', bold: true, sz: 10, color: { rgb: '1E3A8A' } },
             fill: { fgColor: { rgb: 'DBEAFE' } },
             alignment: {
-              horizontal: C <= 3 ? 'left' : (C === 6 || C === 11) ? 'center' : 'right',
+              horizontal: C <= 3 ? 'left' : (C === 7 || C === 12) ? 'center' : 'right',
               vertical: 'center',
               wrapText: true
             },
@@ -10115,7 +11210,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     }
     XLSX.utils.book_append_sheet(wb, wsDailyParts, "ChiTiet_LinhKien_Ngay");
 
-    XLSX.writeFile(wb, `BaoCao_Yield_CatTon_35Ngay_${format(new Date(), 'yyyyMMdd_HHmm')}.xlsx`);
+    XLSX.writeFile(wb, `BaoCao_Yield_CatTon_${laserYieldReport.thirtyFiveDaysAgoStr}_${laserYieldReport.todayStr}.xlsx`);
   };
 
   const stageSummaries = useMemo(() => {
@@ -10426,7 +11521,14 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                 </div>
               )}
 
-              {selectedStageDetail === 'LASER' && (
+              {selectedStageDetail === 'LASER' && (() => {
+                const todayVN = getLocalTodayDateStr();
+                const isLaserTodayMode = laserActiveFromDate === todayVN && laserActiveToDate === todayVN;
+                const hasLaserDraftDiff = laserDraftFromDate !== laserActiveFromDate || laserDraftToDate !== laserActiveToDate;
+                const isLaser7D = laserActiveFromDate === getPastDateStrVN(6) && laserActiveToDate === todayVN;
+                const isLaser30D = laserActiveFromDate === getPastDateStrVN(29) && laserActiveToDate === todayVN;
+                const isLaser35D = laserActiveFromDate === getPastDateStrVN(34) && laserActiveToDate === todayVN;
+                return (
                 <>
                   {/* WIDGET: HIỆU SUẤT CẮT TÔN & TỶ LỆ PHẾ LIỆU (YIELD & SCRAP) */}
                   <div 
@@ -10440,20 +11542,122 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                           <Scissors size={24} className="sm:w-6 sm:h-6" />
                         </div>
                         <div>
-                          <div className="flex items-center gap-2.5 flex-wrap">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <h3 className="text-lg sm:text-2xl md:text-3xl font-black uppercase text-gray-950 tracking-normal">
                               Hiệu Suất Cắt Tôn & Tỷ Lệ Phế Liệu
                             </h3>
-                            <span className="px-3 py-1 bg-indigo-100 text-indigo-900 text-xs sm:text-sm font-black rounded-lg uppercase tracking-wide border border-indigo-200">
-                              Yield & Scrap KPI
+                            <span className={cn(
+                              "px-2.5 py-0.5 text-xs font-black rounded-lg uppercase tracking-wide border",
+                              isLaserTodayMode
+                                ? "bg-emerald-100 text-emerald-900 border-emerald-300"
+                                : "bg-indigo-100 text-indigo-900 border-indigo-200"
+                            )}>
+                              {isLaserTodayMode ? 'Trong ngày (Hôm nay)' : `Theo quãng ${laserYieldReport.dayCount} ngày`}
                             </span>
-                            <span className="px-3 py-1 bg-amber-100 text-amber-950 text-xs sm:text-sm font-black rounded-lg uppercase tracking-wide border border-amber-300 flex items-center gap-1">
-                              📅 35 ngày: {laserYieldReport.thirtyFiveDaysAgoStr} ➔ {laserYieldReport.todayStr}
-                            </span>
+                            {/* Mốc chọn nhanh */}
+                            <div className="flex items-center gap-1 flex-wrap">
+                              <button
+                                type="button"
+                                disabled={isLoadingLaserXnt}
+                                onClick={() => loadLaserXntRange(todayVN, todayVN)}
+                                className={cn(
+                                  "px-2.5 py-1 rounded-lg text-xs font-black border transition-all cursor-pointer disabled:opacity-50",
+                                  isLaserTodayMode
+                                    ? "bg-emerald-600 text-white border-emerald-700 shadow-2xs"
+                                    : "bg-white text-gray-700 border-gray-300 hover:bg-emerald-50 hover:text-emerald-800"
+                                )}
+                              >
+                                Hôm nay
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isLoadingLaserXnt}
+                                onClick={() => loadLaserXntRange(getPastDateStrVN(6), todayVN)}
+                                className={cn(
+                                  "px-2.5 py-1 rounded-lg text-xs font-black border transition-all cursor-pointer disabled:opacity-50",
+                                  isLaser7D
+                                    ? "bg-indigo-600 text-white border-indigo-700 shadow-2xs"
+                                    : "bg-white text-gray-700 border-gray-300 hover:bg-indigo-50"
+                                )}
+                              >
+                                7 ngày
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isLoadingLaserXnt}
+                                onClick={() => loadLaserXntRange(getPastDateStrVN(29), todayVN)}
+                                className={cn(
+                                  "px-2.5 py-1 rounded-lg text-xs font-black border transition-all cursor-pointer disabled:opacity-50",
+                                  isLaser30D
+                                    ? "bg-indigo-600 text-white border-indigo-700 shadow-2xs"
+                                    : "bg-white text-gray-700 border-gray-300 hover:bg-indigo-50"
+                                )}
+                              >
+                                30 ngày
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isLoadingLaserXnt}
+                                onClick={() => loadLaserXntRange(getPastDateStrVN(34), todayVN)}
+                                className={cn(
+                                  "px-2.5 py-1 rounded-lg text-xs font-black border transition-all cursor-pointer disabled:opacity-50",
+                                  isLaser35D
+                                    ? "bg-indigo-600 text-white border-indigo-700 shadow-2xs"
+                                    : "bg-white text-gray-700 border-gray-300 hover:bg-indigo-50"
+                                )}
+                              >
+                                35 ngày
+                              </button>
+                            </div>
+                            {/* Bộ chọn nháp + nút Tải dữ liệu kỳ này */}
+                            <div className="flex items-center gap-1.5 px-2.5 py-1 bg-amber-50 text-amber-950 text-xs font-black rounded-lg border border-amber-300 flex-wrap">
+                              <span>📅 {laserYieldReport.dayCount} ngày:</span>
+                              <input
+                                type="date"
+                                value={laserDraftFromDate}
+                                max={laserDraftToDate || todayVN}
+                                onChange={(e) => e.target.value && setLaserDraftFromDate(e.target.value)}
+                                className="bg-white border border-amber-300 rounded px-1.5 py-0.5 text-xs font-mono font-bold text-amber-950 outline-none focus:border-indigo-500 cursor-pointer"
+                                title="Từ ngày (chọn xong bấm Tải dữ liệu kỳ này)"
+                              />
+                              <span>➔</span>
+                              <input
+                                type="date"
+                                value={laserDraftToDate}
+                                min={laserDraftFromDate}
+                                max={todayVN}
+                                onChange={(e) => e.target.value && setLaserDraftToDate(e.target.value)}
+                                className="bg-white border border-amber-300 rounded px-1.5 py-0.5 text-xs font-mono font-bold text-amber-950 outline-none focus:border-indigo-500 cursor-pointer"
+                                title="Đến ngày (chọn xong bấm Tải dữ liệu kỳ này)"
+                              />
+                              <button
+                                type="button"
+                                disabled={isLoadingLaserXnt}
+                                onClick={() => loadLaserXntRange(laserDraftFromDate, laserDraftToDate, !hasLaserDraftDiff)}
+                                className={cn(
+                                  "flex items-center gap-1 px-2.5 py-0.5 rounded text-xs font-black transition-all cursor-pointer disabled:opacity-60",
+                                  hasLaserDraftDiff
+                                    ? "bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs"
+                                    : "bg-white text-indigo-800 border border-indigo-300 hover:bg-indigo-50"
+                                )}
+                                title={hasLaserDraftDiff ? "Tải dữ liệu Cắt Laser cho quãng ngày đã chọn" : "Làm mới dữ liệu kỳ đang xem"}
+                              >
+                                {isLoadingLaserXnt ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                                <span>{isLoadingLaserXnt ? 'Đang tải...' : 'Tải dữ liệu kỳ này'}</span>
+                              </button>
+                            </div>
                           </div>
                           <p className="text-xs sm:text-sm text-gray-700 font-bold mt-1.5 leading-relaxed">
-                            Thống kê dựa trên các linh kiện Bậc 2 gia công Cắt Laser tại kho OUT trong 35 ngày qua (đã loại bỏ linh kiện Bậc 1 &amp; mã PO; W_good đạt tích lũy, W_bom_scrap phế định mức đồng bộ Kho phế, W_ng lỗi KHO_NG)
+                            Thống kê linh kiện Bậc 2 gia công Cắt Laser tại kho OUT trong quãng ngày {laserYieldReport.thirtyFiveDaysAgoStr} ➔ {laserYieldReport.todayStr}
+                            {hasLaserDraftDiff && (
+                              <span className="ml-2 text-indigo-700 underline">
+                                (Đã chọn nháp {laserDraftFromDate} ➔ {laserDraftToDate}, bấm &quot;Tải dữ liệu kỳ này&quot; để cập nhật)
+                              </span>
+                            )}
                           </p>
+                          {laserXntError && (
+                            <p className="text-xs text-red-600 font-bold mt-1">{laserXntError}</p>
+                          )}
                         </div>
                       </div>
 
@@ -10467,7 +11671,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                             onChange={(e) => setLaserYieldPoFilter(e.target.value)}
                             className="bg-transparent text-xs sm:text-sm font-black text-indigo-950 outline-none cursor-pointer pr-1 max-w-[170px] sm:max-w-[220px] truncate"
                           >
-                            <option value="ALL">-- Tất cả (Tổng kho Cắt Laser 35 ngày) --</option>
+                            <option value="ALL">-- Tất cả (Tổng kho Cắt Laser) --</option>
                             {laserYieldReport.productionOrders.map(po => {
                               const pName = parts.find(p => p.id === po.partId || p.name === po.partId)?.name || po.partId;
                               return (
@@ -10481,12 +11685,25 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
 
                         <button
                           onClick={exportLaserYieldReportExcel}
-                          className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 border-2 border-emerald-300 rounded-xl text-xs sm:text-sm font-black transition-all shadow-2xs active:scale-95 cursor-pointer shrink-0"
-                          title="Xuất file Excel báo cáo chi tiết tỷ lệ cắt tôn & phế liệu (35 ngày qua)"
+                          disabled={isLoadingLaserXnt}
+                          className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 border-2 border-emerald-300 rounded-xl text-xs sm:text-sm font-black transition-all shadow-2xs active:scale-95 cursor-pointer shrink-0 disabled:opacity-50"
+                          title={`Xuất file Excel báo cáo chi tiết tỷ lệ cắt tôn & phế liệu (${laserYieldReport.thirtyFiveDaysAgoStr} → ${laserYieldReport.todayStr})`}
                         >
                           <FileSpreadsheet size={16} className="text-emerald-700" />
                           <span>Xuất Excel</span>
                         </button>
+
+                        {stageXntReport && (
+                          <button
+                            onClick={() => exportStageXntToExcel(stageXntReport)}
+                            disabled={isLoadingLaserXnt}
+                            className="flex items-center gap-1.5 px-3 py-2 bg-blue-50 text-blue-800 hover:bg-blue-100 border-2 border-blue-300 rounded-xl text-xs sm:text-sm font-black transition-all shadow-2xs active:scale-95 cursor-pointer shrink-0 disabled:opacity-50"
+                            title={`Xuất file Excel Xuất - Nhập - Tồn (XNT) Cắt Laser (${stageXntReport.fromLabel} → ${stageXntReport.toLabel})`}
+                          >
+                            <FileSpreadsheet size={16} className="text-blue-700" />
+                            <span>Xuất XNT</span>
+                          </button>
+                        )}
 
                         <button
                           onClick={() => setShowLaserYieldDetails(!showLaserYieldDetails)}
@@ -10497,6 +11714,13 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                         </button>
                       </div>
                     </div>
+
+                    {isLoadingLaserXnt && (
+                      <div className="mt-3 px-3.5 py-2 bg-indigo-50 border border-indigo-200 rounded-xl flex items-center gap-2 text-xs sm:text-sm font-bold text-indigo-800">
+                        <Loader2 size={16} className="animate-spin shrink-0" />
+                        <span>Đang tải dữ liệu Cắt Laser từ máy chủ cho khoảng {laserDraftFromDate} ➔ {laserDraftToDate}...</span>
+                      </div>
+                    )}
 
                     {/* 4 KPI Cards */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 mt-4">
@@ -10522,7 +11746,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                             />
                           </div>
                           <div className="text-xs sm:text-sm text-gray-700 font-bold mt-2 flex justify-between">
-                            <span>LK tốt (35N): <b className="text-blue-900 font-black">{laserYieldReport.W_good.toFixed(1)} kg</b></span>
+                            <span>LK tốt ({laserYieldReport.dayCount === 1 ? 'Hôm nay' : `${laserYieldReport.dayCount}N`}): <b className="text-blue-900 font-black">{laserYieldReport.W_good.toFixed(1)} kg</b></span>
                             <span>Phế: <b className="text-amber-800 font-black">{laserYieldReport.W_bom_scrap.toFixed(1)} kg</b></span>
                           </div>
                         </div>
@@ -10623,7 +11847,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                           <span>Phân bổ 100% Khối lượng Tôn cấp phát đầu vào:</span>
                         </span>
                         <span className="text-indigo-950 font-black text-sm">
-                          {laserYieldReport.W_total_input > 0 ? `${laserYieldReport.W_total_input.toFixed(2)} KG (100%)` : 'Chưa có phát sinh trong 35 ngày'}
+                          {laserYieldReport.W_total_input > 0 ? `${laserYieldReport.W_total_input.toFixed(2)} KG (100%)` : `Chưa có phát sinh trong ${laserYieldReport.dayCount === 1 ? 'ngày hôm nay' : `${laserYieldReport.dayCount} ngày`}`}
                         </span>
                       </div>
 
@@ -10673,7 +11897,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                           <div className="flex items-center justify-between mb-2.5 flex-wrap gap-2">
                             <h4 className="text-xs sm:text-sm font-black uppercase tracking-wider text-gray-900 flex items-center gap-1.5">
                               <CheckCircle2 size={16} className="text-emerald-700" />
-                              <span>Chi tiết Linh kiện Bậc 2 đã sản xuất tại kho OUT Cắt Laser ({laserYieldReport.outDetails.length} linh kiện - Lịch sử 35 ngày)</span>
+                              <span>Chi tiết Linh kiện Bậc 2 đã sản xuất tại kho OUT Cắt Laser ({laserYieldReport.outDetails.length} linh kiện - {laserYieldReport.dayCount === 1 ? 'Hôm nay' : `${laserYieldReport.dayCount} ngày`})</span>
                             </h4>
                             <span className="text-xs sm:text-sm text-gray-700 font-bold">
                               Tổng SL đạt tích lũy: <b className="font-black text-gray-950">{laserYieldReport.totalOutQty}</b> cái | Tổng W_good: <b className="text-emerald-800 font-black">{laserYieldReport.W_good.toFixed(2)} kg</b>
@@ -10687,7 +11911,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                                   <th className="p-3 pl-3.5">Mã linh kiện</th>
                                   <th className="p-3">Tên linh kiện</th>
                                   <th className="p-3">Tôn tấm (BOM)</th>
-                                  <th className="p-3 text-right">SL Tích lũy (35N)</th>
+                                  <th className="p-3 text-right">SL Tích lũy ({laserYieldReport.dayCount === 1 ? 'Hôm nay' : `${laserYieldReport.dayCount}N`})</th>
                                   <th className="p-3 text-right">Định mức LK</th>
                                   <th className="p-3 text-right">Định mức Phế</th>
                                   <th className="p-3 text-right text-emerald-800">W_good (kg)</th>
@@ -10724,7 +11948,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                                 ) : (
                                   <tr>
                                     <td colSpan={9} className="p-5 text-center text-gray-500 font-bold italic">
-                                      Không có linh kiện nào phát sinh tại kho OUT Cắt Laser trong 35 ngày qua.
+                                      Không có linh kiện nào phát sinh tại kho OUT Cắt Laser trong {laserYieldReport.dayCount} ngày đã chọn.
                                     </td>
                                   </tr>
                                 )}
@@ -10819,7 +12043,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                         <div className="text-[10px] font-bold font-mono uppercase text-amber-700 tracking-wider">Tổng khối lượng phế liệu</div>
                         <div className="flex items-baseline gap-1.5 justify-end">
                           <span className="text-2xl sm:text-3xl font-black font-mono text-amber-600">
-                            {laserYieldReport.W_bom_scrap.toFixed(4)}
+                            {laserYieldReport.scrapInStock.toFixed(4)}
                           </span>
                           <span className="text-xs font-bold font-mono uppercase text-amber-800">KG</span>
                         </div>
@@ -10834,7 +12058,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                         const part = parts.find(p => p.id === item.partId || p.name === item.partId);
                         const ageBatches = getInventoryBatches(item, transactions);
                         const ageInfo = ageBatches.length > 0 ? ageBatches[0].ageInfo : null;
-                        const itemDisplayQty = laserScrapItems.length === 1 ? laserYieldReport.W_bom_scrap : item.quantity;
+                        const itemDisplayQty = item.quantity;
 
                         return (
                           <div key={idx} className="bg-white p-3.5 rounded-xl border border-amber-200 shadow-2xs flex justify-between items-center gap-3 hover:border-amber-300 transition-colors">
@@ -10910,7 +12134,244 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                   </div>
                 </div>
               </>
-            )}
+                );
+              })()}
+
+              {selectedStageDetail !== 'LASER' && stageXntReport && (() => {
+                const todayVN = getLocalTodayDateStr();
+                const isStageTodayMode = stageXntActiveFromDate === todayVN && stageXntActiveToDate === todayVN;
+                const hasStageDraftDiff = stageXntDraftFromDate !== stageXntActiveFromDate || stageXntDraftToDate !== stageXntActiveToDate;
+                const isStage7D = stageXntActiveFromDate === getPastDateStrVN(6) && stageXntActiveToDate === todayVN;
+                const isStage30D = stageXntActiveFromDate === getPastDateStrVN(29) && stageXntActiveToDate === todayVN;
+                return (
+                <div className="mb-4 sm:mb-8 p-4 sm:p-6 bg-gradient-to-br from-white via-indigo-50/25 to-emerald-50/25 border-2 border-indigo-200 rounded-xl sm:rounded-2xl shadow-sm text-gray-900">
+                  {/* Header giống khối thống kê Cắt Laser */}
+                  <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-3 sm:gap-4 pb-4 border-b border-indigo-200">
+                    <div className="flex items-center gap-3">
+                      <div className="p-3 bg-gradient-to-br from-indigo-700 to-blue-700 text-white rounded-xl shadow-xs shrink-0">
+                        <ClipboardList size={22} className="sm:w-6 sm:h-6" />
+                      </div>
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h3 className="text-base sm:text-xl md:text-2xl font-black uppercase text-gray-950 tracking-normal">
+                            Xuất - Nhập - Tồn (XNT): {stageXntReport.stageName}
+                          </h3>
+                          <span className={cn(
+                            "px-2.5 py-0.5 text-[11px] sm:text-xs font-black rounded-lg uppercase tracking-wide border",
+                            isStageTodayMode
+                              ? "bg-emerald-100 text-emerald-900 border-emerald-300"
+                              : "bg-indigo-100 text-indigo-900 border-indigo-200"
+                          )}>
+                            {isStageTodayMode ? 'Trong ngày (Hôm nay)' : `Theo quãng ${stageXntReport.dayCount} ngày`}
+                          </span>
+                          {/* Mốc chọn nhanh */}
+                          <div className="flex items-center gap-1 flex-wrap">
+                            <button
+                              type="button"
+                              disabled={isLoadingStageXnt}
+                              onClick={() => selectedStageDetail && loadStageXntRange(selectedStageDetail, todayVN, todayVN)}
+                              className={cn(
+                                "px-2.5 py-1 rounded-lg text-xs font-black border transition-all cursor-pointer disabled:opacity-50",
+                                isStageTodayMode
+                                  ? "bg-emerald-600 text-white border-emerald-700 shadow-2xs"
+                                  : "bg-white text-gray-700 border-gray-300 hover:bg-emerald-50 hover:text-emerald-800"
+                              )}
+                            >
+                              Hôm nay
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isLoadingStageXnt}
+                              onClick={() => selectedStageDetail && loadStageXntRange(selectedStageDetail, getPastDateStrVN(6), todayVN)}
+                              className={cn(
+                                "px-2.5 py-1 rounded-lg text-xs font-black border transition-all cursor-pointer disabled:opacity-50",
+                                isStage7D
+                                  ? "bg-indigo-600 text-white border-indigo-700 shadow-2xs"
+                                  : "bg-white text-gray-700 border-gray-300 hover:bg-indigo-50"
+                              )}
+                            >
+                              7 ngày
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isLoadingStageXnt}
+                              onClick={() => selectedStageDetail && loadStageXntRange(selectedStageDetail, getPastDateStrVN(29), todayVN)}
+                              className={cn(
+                                "px-2.5 py-1 rounded-lg text-xs font-black border transition-all cursor-pointer disabled:opacity-50",
+                                isStage30D
+                                  ? "bg-indigo-600 text-white border-indigo-700 shadow-2xs"
+                                  : "bg-white text-gray-700 border-gray-300 hover:bg-indigo-50"
+                              )}
+                            >
+                              30 ngày
+                            </button>
+                          </div>
+                          {/* Bộ chọn nháp + nút Tải dữ liệu kỳ này */}
+                          <div className="flex items-center gap-1.5 px-2.5 py-1 bg-amber-50 text-amber-950 text-xs font-black rounded-lg border border-amber-300 flex-wrap">
+                            <span>📅 {stageXntReport.dayCount} ngày:</span>
+                            <input
+                              type="date"
+                              value={stageXntDraftFromDate}
+                              max={stageXntDraftToDate || todayVN}
+                              onChange={(e) => e.target.value && setStageXntDraftFromDate(e.target.value)}
+                              className="bg-white border border-amber-300 rounded px-1.5 py-0.5 text-xs font-mono font-bold text-amber-950 outline-none focus:border-indigo-500 cursor-pointer"
+                              title="Từ ngày (chọn xong bấm Tải dữ liệu kỳ này)"
+                            />
+                            <span>➔</span>
+                            <input
+                              type="date"
+                              value={stageXntDraftToDate}
+                              min={stageXntDraftFromDate}
+                              max={todayVN}
+                              onChange={(e) => e.target.value && setStageXntDraftToDate(e.target.value)}
+                              className="bg-white border border-amber-300 rounded px-1.5 py-0.5 text-xs font-mono font-bold text-amber-950 outline-none focus:border-indigo-500 cursor-pointer"
+                              title="Đến ngày (chọn xong bấm Tải dữ liệu kỳ này)"
+                            />
+                            <button
+                              type="button"
+                              disabled={isLoadingStageXnt}
+                              onClick={() => selectedStageDetail && loadStageXntRange(selectedStageDetail, stageXntDraftFromDate, stageXntDraftToDate, !hasStageDraftDiff)}
+                              className={cn(
+                                "flex items-center gap-1 px-2.5 py-0.5 rounded text-xs font-black transition-all cursor-pointer disabled:opacity-60",
+                                hasStageDraftDiff
+                                  ? "bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs"
+                                  : "bg-white text-indigo-800 border border-indigo-300 hover:bg-indigo-50"
+                              )}
+                              title={hasStageDraftDiff ? "Tải dữ liệu XNT cho quãng ngày đã chọn" : "Làm mới dữ liệu kỳ đang xem"}
+                            >
+                              {isLoadingStageXnt ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                              <span>{isLoadingStageXnt ? 'Đang tải...' : 'Tải dữ liệu kỳ này'}</span>
+                            </button>
+                          </div>
+                        </div>
+                        <p className="text-xs sm:text-sm text-gray-600 font-medium mt-1.5">
+                          Thống kê theo công đoạn <b>{stageXntReport.stageName}</b> từ <b>{stageXntReport.fromLabel}</b> đến <b>{stageXntReport.toLabel}</b>: Tồn cuối kỳ = Tồn đầu kỳ + Nhập trong kỳ - Xuất trong kỳ - Lỗi (NG) trong kỳ.
+                          {hasStageDraftDiff && (
+                            <span className="ml-2 font-bold text-indigo-700 underline">
+                              (Đã chọn nháp {stageXntDraftFromDate} ➔ {stageXntDraftToDate}, bấm &quot;Tải dữ liệu kỳ này&quot; để cập nhật)
+                            </span>
+                          )}
+                        </p>
+                        {stageXntError && (
+                          <p className="text-xs text-red-600 font-bold mt-1">{stageXntError}</p>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Controls */}
+                    <div className="flex items-center gap-2 sm:gap-3 w-full lg:w-auto flex-wrap justify-end">
+                      <button
+                        onClick={() => exportStageXntToExcel(stageXntReport)}
+                        disabled={isLoadingStageXnt}
+                        className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 border-2 border-emerald-300 rounded-xl text-xs sm:text-sm font-black transition-all shadow-2xs active:scale-95 cursor-pointer shrink-0 disabled:opacity-50"
+                        title={`Xuất Excel XNT công đoạn ${stageXntReport.stageName} (${stageXntReport.fromLabel} → ${stageXntReport.toLabel})`}
+                      >
+                        <FileSpreadsheet size={16} className="text-emerald-700" />
+                        <span>Xuất Excel XNT</span>
+                      </button>
+
+                      <button
+                        onClick={() => setShowStageXntDetails(!showStageXntDetails)}
+                        className="flex items-center gap-1 px-3 py-2 bg-white hover:bg-gray-100 border-2 border-gray-300 rounded-xl text-xs sm:text-sm font-black text-gray-800 transition-all shadow-2xs active:scale-95 cursor-pointer shrink-0"
+                      >
+                        <span>{showStageXntDetails ? 'Thu gọn' : 'Bóc tách chi tiết'}</span>
+                        <ChevronDown size={16} className={cn("transition-transform", showStageXntDetails && "rotate-180")} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {isLoadingStageXnt && (
+                    <div className="mt-3 px-3.5 py-2 bg-indigo-50 border border-indigo-200 rounded-xl flex items-center gap-2 text-xs sm:text-sm font-bold text-indigo-800">
+                      <Loader2 size={16} className="animate-spin shrink-0" />
+                      <span>Đang tải dữ liệu XNT công đoạn {stageXntReport.stageName} cho khoảng {stageXntDraftFromDate} ➔ {stageXntDraftToDate}...</span>
+                    </div>
+                  )}
+
+                  {/* 5 KPI Summary Cards */}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 sm:gap-3.5 mt-4">
+                    <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-2xs">
+                      <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-slate-600 mb-1">1. Tồn đầu kỳ</div>
+                      <div className="text-xl sm:text-2xl font-black font-mono text-slate-900">{stageXntReport.totals.openingQty.toLocaleString('en-US')}</div>
+                      <div className="text-[10px] sm:text-xs text-slate-500 font-medium mt-1">Số dư trước {stageXntReport.fromLabel}</div>
+                    </div>
+
+                    <div className="bg-white p-3.5 rounded-xl border border-emerald-200 shadow-2xs">
+                      <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-emerald-800 mb-1">2. Nhập trong kỳ</div>
+                      <div className="text-xl sm:text-2xl font-black font-mono text-emerald-700">+{stageXntReport.totals.inQty.toLocaleString('en-US')}</div>
+                      <div className="text-[10px] sm:text-xs text-emerald-700/80 font-medium mt-1">Tổng nhập vào công đoạn</div>
+                    </div>
+
+                    <div className="bg-white p-3.5 rounded-xl border border-amber-200 shadow-2xs">
+                      <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-amber-800 mb-1">3. Xuất trong kỳ</div>
+                      <div className="text-xl sm:text-2xl font-black font-mono text-amber-700">-{stageXntReport.totals.outQty.toLocaleString('en-US')}</div>
+                      <div className="text-[10px] sm:text-xs text-amber-700/80 font-medium mt-1">
+                        {selectedStageDetail === 'WELDING' ? 'Xuất CĐ sau & tiêu hao BOM' : 'Xuất chuyển công đoạn sau'}
+                      </div>
+                    </div>
+
+                    <div className="bg-white p-3.5 rounded-xl border border-rose-200 shadow-2xs">
+                      <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-rose-800 mb-1">4. Lỗi / NG trong kỳ</div>
+                      <div className="text-xl sm:text-2xl font-black font-mono text-rose-700">{stageXntReport.totals.ngQty.toLocaleString('en-US')}</div>
+                      <div className="text-[10px] sm:text-xs text-rose-700/80 font-medium mt-1">Phát sinh KHO_NG trong kỳ</div>
+                    </div>
+
+                    <div className="bg-white p-3.5 rounded-xl border border-blue-200 shadow-2xs col-span-2 sm:col-span-1">
+                      <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-blue-900 mb-1">5. Tồn cuối kỳ</div>
+                      <div className="text-xl sm:text-2xl font-black font-mono text-blue-700">{stageXntReport.totals.closingQty.toLocaleString('en-US')}</div>
+                      <div className="text-[10px] sm:text-xs text-blue-700/80 font-medium mt-1">{stageXntReport.rows.length} mã linh kiện • {stageXntReport.transactions.length} giao dịch</div>
+                    </div>
+                  </div>
+
+                  {/* Expandable XNT Table */}
+                  {showStageXntDetails && (
+                    <div className="mt-4 pt-4 border-t border-indigo-200">
+                      <div className="bg-white rounded-xl border border-gray-200 overflow-x-auto shadow-2xs max-h-[460px]">
+                        <table className="w-full text-left text-xs sm:text-sm border-collapse">
+                          <thead className="sticky top-0 z-10 bg-gray-100 border-b border-gray-300 uppercase text-gray-800 text-[10px] sm:text-xs font-black">
+                            <tr>
+                              <th className="p-2.5 pl-3">Mã linh kiện</th>
+                              <th className="p-2.5">Tên linh kiện</th>
+                              <th className="p-2.5 text-center">ĐVT</th>
+                              <th className="p-2.5 text-right">Tồn đầu kỳ</th>
+                              <th className="p-2.5 text-right text-emerald-800">Nhập trong kỳ</th>
+                              <th className="p-2.5 text-right text-amber-800">Xuất trong kỳ</th>
+                              <th className="p-2.5 text-right text-rose-800">Lỗi NG</th>
+                              <th className="p-2.5 text-right text-purple-800">Điều chỉnh</th>
+                              <th className="p-2.5 pr-3 text-right text-blue-900">Tồn cuối kỳ</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-gray-200 font-medium">
+                            {stageXntReport.rows.length > 0 ? (
+                              stageXntReport.rows
+                                .filter(r => !searchTerm || r.partId.toLowerCase().includes(searchTerm.toLowerCase()) || r.partName.toLowerCase().includes(searchTerm.toLowerCase()))
+                                .map((r, idx) => (
+                                  <tr key={`${r.partId}-${idx}`} className="hover:bg-blue-50/40 transition-colors">
+                                    <td className="p-2.5 pl-3 font-mono font-bold text-gray-900">{r.partId}</td>
+                                    <td className="p-2.5 text-gray-700 max-w-[240px] truncate">{r.partName}</td>
+                                    <td className="p-2.5 text-center text-gray-500">{r.unit}</td>
+                                    <td className="p-2.5 text-right font-mono">{r.openingQty.toLocaleString('en-US')}</td>
+                                    <td className="p-2.5 text-right font-mono font-bold text-emerald-700">{r.inQty.toLocaleString('en-US')}</td>
+                                    <td className="p-2.5 text-right font-mono font-bold text-amber-700">{r.outQty.toLocaleString('en-US')}</td>
+                                    <td className="p-2.5 text-right font-mono font-bold text-rose-700">{r.ngQty.toLocaleString('en-US')}</td>
+                                    <td className="p-2.5 text-right font-mono text-purple-700">{r.adjustQty !== 0 ? r.adjustQty.toLocaleString('en-US') : '-'}</td>
+                                    <td className="p-2.5 pr-3 text-right font-mono font-black text-blue-800">{r.closingQty.toLocaleString('en-US')}</td>
+                                  </tr>
+                                ))
+                            ) : (
+                              <tr>
+                                <td colSpan={9} className="p-5 text-center text-gray-500 italic">
+                                  Không phát sinh dữ liệu Xuất - Nhập - Tồn trong quãng ngày đã chọn.
+                                </td>
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+                );
+              })()}
 
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-8">
                 {/* KHO_IN Detail */}
@@ -15545,11 +17006,81 @@ function GlazingComponentPrintCard({ norm, plan, idx, onPrint, onRecordProductio
   );
 }
 
-function GlazingView({ parts, inventory: globalInventory, onManualInbound, setDefectModal, refreshData, labels, onPrint, aggregatedGlazingOut }: any) {
+function GlazingView({ parts, inventory: globalInventory, transactions, onManualInbound, setDefectModal, refreshData, labels, onPrint, aggregatedGlazingOut }: any) {
   const inventory = globalInventory || [];
   const currentUser = storageService.getCurrentUser();
   const canAddInventory = currentUser?.role === 'ADMIN' || Boolean(currentUser?.canAddInventory);
   const [activeTab, setActiveTab] = useState<'INVENTORY' | 'INBOUND' | 'OUTBOUND' | 'QUICK_PRINT' | 'PLANNING' | 'CONFIG'>('INVENTORY');
+  const [glazingDraftFromDate, setGlazingDraftFromDate] = useState(() => getLocalTodayDateStr());
+  const [glazingDraftToDate, setGlazingDraftToDate] = useState(() => getLocalTodayDateStr());
+  const [glazingActiveFromDate, setGlazingActiveFromDate] = useState(() => getLocalTodayDateStr());
+  const [glazingActiveToDate, setGlazingActiveToDate] = useState(() => getLocalTodayDateStr());
+  const [glazingLoadedTxs, setGlazingLoadedTxs] = useState<Transaction[] | null>(null);
+  const [isLoadingGlazingXnt, setIsLoadingGlazingXnt] = useState(false);
+  const [glazingXntError, setGlazingXntError] = useState<string | null>(null);
+  const [showGlazingXntDetails, setShowGlazingXntDetails] = useState(false);
+  const glazingReqSeqRef = useRef<number>(0);
+
+  const loadGlazingXntRange = useCallback(async (fromDate: string, toDate: string, forceRefresh = false) => {
+    const seq = ++glazingReqSeqRef.current;
+    const bounds = getVNDateRangeBounds(fromDate, toDate);
+    setGlazingDraftFromDate(bounds.startDate);
+    setGlazingDraftToDate(bounds.endDate);
+    setIsLoadingGlazingXnt(true);
+    setGlazingXntError(null);
+    try {
+      const res = await storageService.fetchStageXntTransactions('GLAZING', bounds.startDate, bounds.endDate, { forceRefresh });
+      if (seq !== glazingReqSeqRef.current) return;
+      setGlazingActiveFromDate(res.startDate);
+      setGlazingActiveToDate(res.endDate);
+      setGlazingLoadedTxs(res.transactions);
+    } catch (err: any) {
+      if (seq !== glazingReqSeqRef.current) return;
+      setGlazingXntError(err?.message || 'Không thể tải dữ liệu XNT Dán Kính');
+    } finally {
+      if (seq === glazingReqSeqRef.current) {
+        setIsLoadingGlazingXnt(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === 'INVENTORY') {
+      const todayStr = getLocalTodayDateStr();
+      loadGlazingXntRange(todayStr, todayStr);
+    }
+  }, [activeTab, loadGlazingXntRange]);
+
+  const effectiveGlazingTxs = useMemo(() => {
+    const todayStr = getLocalTodayDateStr();
+    const todayBounds = getVNDateRangeBounds(todayStr, todayStr);
+    const localToday = (transactions || []).filter(
+      (t: Transaction) => t && t.timestamp >= todayBounds.startMs && t.timestamp <= todayBounds.endMs && (t.stageId === 'GLAZING' || t.sourceStageId === 'GLAZING')
+    );
+    if (glazingActiveFromDate === todayStr && glazingActiveToDate === todayStr && storageService.isTodayTransactionsSynced()) {
+      return localToday;
+    }
+    const base = glazingLoadedTxs !== null ? glazingLoadedTxs : [];
+    const mergedMap = new Map<string, Transaction>();
+    base.forEach((t: Transaction) => { if (t) mergedMap.set(t.id, t); });
+    localToday.forEach((t: Transaction) => { if (t) mergedMap.set(t.id, t); });
+    return Array.from(mergedMap.values());
+  }, [glazingLoadedTxs, transactions, glazingActiveFromDate, glazingActiveToDate]);
+
+  const glazingXntReport = useMemo(() => {
+    return computeStageXntReport({
+      stageId: 'GLAZING',
+      fromDate: glazingActiveFromDate,
+      toDate: glazingActiveToDate,
+      inventory,
+      transactions: effectiveGlazingTxs,
+      parts: parts || [],
+      hiddenInventoryItems: storageService.getHiddenInventoryItems(),
+      bom: storageService.getBOM(),
+      bomV2: storageService.getBOMV2(),
+      productionOrders: storageService.getProductionOrders(),
+    });
+  }, [glazingActiveFromDate, glazingActiveToDate, inventory, effectiveGlazingTxs, parts]);
   const [showEditInventoryModal, setShowEditInventoryModal] = useState<{ partId: string, quantity: number, stageId: any, location: any } | null>(null);
   const [showGlazingAddModal, setShowGlazingAddModal] = useState(false);
   const [glazingAddPartId, setGlazingAddPartId] = useState('');
@@ -16955,8 +18486,228 @@ function GlazingView({ parts, inventory: globalInventory, onManualInbound, setDe
           </div>
         )}
 
-        {activeTab === 'INVENTORY' && (
-          <div>
+        {activeTab === 'INVENTORY' && (() => {
+          const todayVN = getLocalTodayDateStr();
+          const isGlazingTodayMode = glazingActiveFromDate === todayVN && glazingActiveToDate === todayVN;
+          const hasGlazingDraftDiff = glazingDraftFromDate !== glazingActiveFromDate || glazingDraftToDate !== glazingActiveToDate;
+          const isGlazing7D = glazingActiveFromDate === getPastDateStrVN(6) && glazingActiveToDate === todayVN;
+          const isGlazing30D = glazingActiveFromDate === getPastDateStrVN(29) && glazingActiveToDate === todayVN;
+          return (
+          <div className="space-y-5">
+            {/* Khối thống kê Xuất - Nhập - Tồn (XNT) Dán Kính giống Cắt Laser */}
+            <div className="p-4 sm:p-5 bg-gradient-to-br from-white via-indigo-50/25 to-blue-50/30 border-2 border-indigo-200 rounded-xl sm:rounded-2xl shadow-sm text-gray-900">
+              <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-3 pb-4 border-b border-indigo-200">
+                <div className="flex items-center gap-3">
+                  <div className="p-2.5 sm:p-3 bg-gradient-to-br from-indigo-700 to-blue-700 text-white rounded-xl shadow-xs shrink-0">
+                    <ClipboardList size={22} />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="text-base sm:text-xl font-black uppercase text-gray-950 tracking-normal">
+                        Xuất - Nhập - Tồn (XNT): Dán Kính
+                      </h3>
+                      <span className={cn(
+                        "px-2.5 py-0.5 text-[11px] font-black rounded-lg uppercase tracking-wide border",
+                        isGlazingTodayMode
+                          ? "bg-emerald-100 text-emerald-900 border-emerald-300"
+                          : "bg-indigo-100 text-indigo-900 border-indigo-200"
+                      )}>
+                        {isGlazingTodayMode ? 'Trong ngày (Hôm nay)' : `Theo quãng ${glazingXntReport.dayCount} ngày`}
+                      </span>
+                      <div className="flex items-center gap-1 flex-wrap">
+                        <button
+                          type="button"
+                          disabled={isLoadingGlazingXnt}
+                          onClick={() => loadGlazingXntRange(todayVN, todayVN)}
+                          className={cn(
+                            "px-2.5 py-1 rounded-lg text-xs font-black border transition-all cursor-pointer disabled:opacity-50",
+                            isGlazingTodayMode
+                              ? "bg-emerald-600 text-white border-emerald-700 shadow-2xs"
+                              : "bg-white text-gray-700 border-gray-300 hover:bg-emerald-50 hover:text-emerald-800"
+                          )}
+                        >
+                          Hôm nay
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isLoadingGlazingXnt}
+                          onClick={() => loadGlazingXntRange(getPastDateStrVN(6), todayVN)}
+                          className={cn(
+                            "px-2.5 py-1 rounded-lg text-xs font-black border transition-all cursor-pointer disabled:opacity-50",
+                            isGlazing7D
+                              ? "bg-indigo-600 text-white border-indigo-700 shadow-2xs"
+                              : "bg-white text-gray-700 border-gray-300 hover:bg-indigo-50"
+                          )}
+                        >
+                          7 ngày
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isLoadingGlazingXnt}
+                          onClick={() => loadGlazingXntRange(getPastDateStrVN(29), todayVN)}
+                          className={cn(
+                            "px-2.5 py-1 rounded-lg text-xs font-black border transition-all cursor-pointer disabled:opacity-50",
+                            isGlazing30D
+                              ? "bg-indigo-600 text-white border-indigo-700 shadow-2xs"
+                              : "bg-white text-gray-700 border-gray-300 hover:bg-indigo-50"
+                          )}
+                        >
+                          30 ngày
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-1.5 px-2.5 py-1 bg-amber-50 text-amber-950 text-xs font-black rounded-lg border border-amber-300 flex-wrap">
+                        <span>📅 {glazingXntReport.dayCount} ngày:</span>
+                        <input
+                          type="date"
+                          value={glazingDraftFromDate}
+                          max={glazingDraftToDate || todayVN}
+                          onChange={(e) => e.target.value && setGlazingDraftFromDate(e.target.value)}
+                          className="bg-white border border-amber-300 rounded px-1.5 py-0.5 text-xs font-mono font-bold text-amber-950 outline-none focus:border-indigo-500 cursor-pointer"
+                          title="Từ ngày (chọn xong bấm Tải dữ liệu kỳ này)"
+                        />
+                        <span>➔</span>
+                        <input
+                          type="date"
+                          value={glazingDraftToDate}
+                          min={glazingDraftFromDate}
+                          max={todayVN}
+                          onChange={(e) => e.target.value && setGlazingDraftToDate(e.target.value)}
+                          className="bg-white border border-amber-300 rounded px-1.5 py-0.5 text-xs font-mono font-bold text-amber-950 outline-none focus:border-indigo-500 cursor-pointer"
+                          title="Đến ngày (chọn xong bấm Tải dữ liệu kỳ này)"
+                        />
+                        <button
+                          type="button"
+                          disabled={isLoadingGlazingXnt}
+                          onClick={() => loadGlazingXntRange(glazingDraftFromDate, glazingDraftToDate, !hasGlazingDraftDiff)}
+                          className={cn(
+                            "flex items-center gap-1 px-2.5 py-0.5 rounded text-xs font-black transition-all cursor-pointer disabled:opacity-60",
+                            hasGlazingDraftDiff
+                              ? "bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs"
+                              : "bg-white text-indigo-800 border border-indigo-300 hover:bg-indigo-50"
+                          )}
+                          title={hasGlazingDraftDiff ? "Tải dữ liệu XNT cho quãng ngày đã chọn" : "Làm mới dữ liệu kỳ đang xem"}
+                        >
+                          {isLoadingGlazingXnt ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                          <span>{isLoadingGlazingXnt ? 'Đang tải...' : 'Tải dữ liệu kỳ này'}</span>
+                        </button>
+                      </div>
+                    </div>
+                    <p className="text-xs sm:text-sm text-gray-600 font-medium mt-1.5">
+                      Thống kê công đoạn <b>Dán Kính</b> từ <b>{glazingXntReport.fromLabel}</b> đến <b>{glazingXntReport.toLabel}</b>: Tồn cuối kỳ = Tồn đầu kỳ + Nhập trong kỳ - Xuất trong kỳ - Lỗi (NG) trong kỳ.
+                      {hasGlazingDraftDiff && (
+                        <span className="ml-2 font-bold text-indigo-700 underline">
+                          (Đã chọn nháp {glazingDraftFromDate} ➔ {glazingDraftToDate}, bấm &quot;Tải dữ liệu kỳ này&quot; để cập nhật)
+                        </span>
+                      )}
+                    </p>
+                    {glazingXntError && (
+                      <p className="text-xs text-red-600 font-bold mt-1">{glazingXntError}</p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 sm:gap-3 w-full lg:w-auto flex-wrap justify-end">
+                  <button
+                    onClick={() => exportStageXntToExcel(glazingXntReport)}
+                    disabled={isLoadingGlazingXnt}
+                    className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 border-2 border-emerald-300 rounded-xl text-xs sm:text-sm font-black transition-all shadow-2xs active:scale-95 cursor-pointer shrink-0 disabled:opacity-50"
+                    title={`Xuất Excel XNT Dán Kính (${glazingXntReport.fromLabel} → ${glazingXntReport.toLabel})`}
+                  >
+                    <FileSpreadsheet size={16} className="text-emerald-700" />
+                    <span>Xuất Excel XNT</span>
+                  </button>
+
+                  <button
+                    onClick={() => setShowGlazingXntDetails(!showGlazingXntDetails)}
+                    className="flex items-center gap-1 px-3 py-2 bg-white hover:bg-gray-100 border-2 border-gray-300 rounded-xl text-xs sm:text-sm font-black text-gray-800 transition-all shadow-2xs active:scale-95 cursor-pointer shrink-0"
+                  >
+                    <span>{showGlazingXntDetails ? 'Thu gọn' : 'Bóc tách chi tiết'}</span>
+                    <ChevronDown size={16} className={cn("transition-transform", showGlazingXntDetails && "rotate-180")} />
+                  </button>
+                </div>
+              </div>
+
+              {isLoadingGlazingXnt && (
+                <div className="mt-3 px-3.5 py-2 bg-indigo-50 border border-indigo-200 rounded-xl flex items-center gap-2 text-xs sm:text-sm font-bold text-indigo-800">
+                  <Loader2 size={16} className="animate-spin shrink-0" />
+                  <span>Đang tải dữ liệu XNT Dán Kính cho khoảng {glazingDraftFromDate} ➔ {glazingDraftToDate}...</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 sm:gap-3.5 mt-4">
+                <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-2xs">
+                  <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-slate-600 mb-1">1. Tồn đầu kỳ</div>
+                  <div className="text-xl font-black font-mono text-slate-900">{glazingXntReport.totals.openingQty.toLocaleString('en-US')}</div>
+                  <div className="text-[10px] text-slate-500 font-medium mt-0.5">Trước {glazingXntReport.fromLabel}</div>
+                </div>
+                <div className="bg-white p-3 rounded-xl border border-emerald-200 shadow-2xs">
+                  <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-emerald-800 mb-1">2. Nhập trong kỳ</div>
+                  <div className="text-xl font-black font-mono text-emerald-700">+{glazingXntReport.totals.inQty.toLocaleString('en-US')}</div>
+                  <div className="text-[10px] text-emerald-700/80 font-medium mt-0.5">Tổng nhập vào Dán Kính</div>
+                </div>
+                <div className="bg-white p-3 rounded-xl border border-amber-200 shadow-2xs">
+                  <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-amber-800 mb-1">3. Xuất trong kỳ</div>
+                  <div className="text-xl font-black font-mono text-amber-700">-{glazingXntReport.totals.outQty.toLocaleString('en-US')}</div>
+                  <div className="text-[10px] text-amber-700/80 font-medium mt-0.5">Xuất chuyển DCLR / CĐ sau</div>
+                </div>
+                <div className="bg-white p-3 rounded-xl border border-rose-200 shadow-2xs">
+                  <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-rose-800 mb-1">4. Lỗi / NG trong kỳ</div>
+                  <div className="text-xl font-black font-mono text-rose-700">{glazingXntReport.totals.ngQty.toLocaleString('en-US')}</div>
+                  <div className="text-[10px] text-rose-700/80 font-medium mt-0.5">Phát sinh KHO_NG</div>
+                </div>
+                <div className="bg-white p-3 rounded-xl border border-blue-200 shadow-2xs col-span-2 sm:col-span-1">
+                  <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-blue-900 mb-1">5. Tồn cuối kỳ</div>
+                  <div className="text-xl font-black font-mono text-blue-700">{glazingXntReport.totals.closingQty.toLocaleString('en-US')}</div>
+                  <div className="text-[10px] text-blue-700/80 font-medium mt-0.5">{glazingXntReport.rows.length} mã • {glazingXntReport.transactions.length} GD</div>
+                </div>
+              </div>
+
+              {showGlazingXntDetails && (
+                <div className="mt-4 pt-4 border-t border-indigo-200">
+                  <div className="bg-white rounded-xl border border-gray-200 overflow-x-auto shadow-2xs max-h-[420px]">
+                    <table className="w-full text-left text-xs sm:text-sm border-collapse">
+                      <thead className="sticky top-0 z-10 bg-gray-100 border-b border-gray-300 uppercase text-gray-800 text-[10px] sm:text-xs font-black">
+                        <tr>
+                          <th className="p-2.5 pl-3">Mã linh kiện</th>
+                          <th className="p-2.5">Tên linh kiện</th>
+                          <th className="p-2.5 text-center">ĐVT</th>
+                          <th className="p-2.5 text-right">Tồn đầu kỳ</th>
+                          <th className="p-2.5 text-right text-emerald-800">Nhập trong kỳ</th>
+                          <th className="p-2.5 text-right text-amber-800">Xuất trong kỳ</th>
+                          <th className="p-2.5 text-right text-rose-800">Lỗi NG</th>
+                          <th className="p-2.5 text-right text-purple-800">Điều chỉnh</th>
+                          <th className="p-2.5 pr-3 text-right text-blue-900">Tồn cuối kỳ</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-200 font-medium">
+                        {glazingXntReport.rows.length > 0 ? (
+                          glazingXntReport.rows.map((r, idx) => (
+                            <tr key={`${r.partId}-${idx}`} className="hover:bg-blue-50/40 transition-colors">
+                              <td className="p-2.5 pl-3 font-mono font-bold text-gray-900">{r.partId}</td>
+                              <td className="p-2.5 text-gray-700 max-w-[240px] truncate">{r.partName}</td>
+                              <td className="p-2.5 text-center text-gray-500">{r.unit}</td>
+                              <td className="p-2.5 text-right font-mono">{r.openingQty.toLocaleString('en-US')}</td>
+                              <td className="p-2.5 text-right font-mono font-bold text-emerald-700">{r.inQty.toLocaleString('en-US')}</td>
+                              <td className="p-2.5 text-right font-mono font-bold text-amber-700">{r.outQty.toLocaleString('en-US')}</td>
+                              <td className="p-2.5 text-right font-mono font-bold text-rose-700">{r.ngQty.toLocaleString('en-US')}</td>
+                              <td className="p-2.5 text-right font-mono text-purple-700">{r.adjustQty !== 0 ? r.adjustQty.toLocaleString('en-US') : '-'}</td>
+                              <td className="p-2.5 pr-3 text-right font-mono font-black text-blue-800">{r.closingQty.toLocaleString('en-US')}</td>
+                            </tr>
+                          ))
+                        ) : (
+                          <tr>
+                            <td colSpan={9} className="p-5 text-center text-gray-500 italic">
+                              Không phát sinh dữ liệu Xuất - Nhập - Tồn trong quãng ngày đã chọn.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div className="flex items-center justify-between mb-3 sm:mb-4">
               <h3 className="text-sm sm:text-base md:text-lg font-bold uppercase flex items-center gap-2">
                 <Boxes size={18} className="text-blue-600" />
@@ -17004,7 +18755,8 @@ function GlazingView({ parts, inventory: globalInventory, onManualInbound, setDe
               )}
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {activeTab === 'INBOUND' && (() => {
           const norm = (s: string) => (s || '').normalize('NFC').trim().toUpperCase().replace(/\s*-\s*(H|CD|S|C|GLZ|OUT|IN)$/i, '');
