@@ -7963,11 +7963,9 @@ interface StageXntRow {
   partId: string;
   partName: string;
   unit: string;
-  openingQty: number;
   inQty: number;
   outQty: number;
   ngQty: number;
-  adjustQty: number;
   closingQty: number;
   internalProdQty: number;
   currInQty: number;
@@ -8002,11 +8000,9 @@ interface StageXntReport {
   rows: StageXntRow[];
   transactions: StageXntTxRow[];
   totals: {
-    openingQty: number;
     inQty: number;
     outQty: number;
     ngQty: number;
-    adjustQty: number;
     closingQty: number;
     currInQty: number;
     currOutQty: number;
@@ -8093,6 +8089,7 @@ function computeStageXntReport({
   hiddenInventoryItems = [],
   bom = [],
   bomV2 = [],
+  glazingOutConfigs = [],
   productionOrders = [],
 }: {
   stageId: StageId;
@@ -8104,6 +8101,7 @@ function computeStageXntReport({
   hiddenInventoryItems?: any[];
   bom?: BOMDefinition[];
   bomV2?: BOMDefinitionV2[];
+  glazingOutConfigs?: import('./types').GlazingOutConfig[];
   productionOrders?: ProductionOrder[];
 }): StageXntReport {
   const range = normalizeDateRangePair(fromDate, toDate);
@@ -8143,7 +8141,8 @@ function computeStageXntReport({
     const pObj = findPart(pId, origId);
     if (pObj) return pObj.id;
     const trimmed = (pId || '').trim();
-    return trimmed || cleanKey(origId || '');
+    if (trimmed.toUpperCase().startsWith('GLZ-OUT-')) return trimmed;
+    return cleanKey(origId || trimmed) || trimmed;
   };
 
   const round4 = (n: number) => Math.round((n + Number.EPSILON) * 10000) / 10000;
@@ -8159,16 +8158,16 @@ function computeStageXntReport({
     outQty: number;
     ngQty: number;
     internalProdQty: number;
-    preNet: number;
     afterNet: number;
   }>();
 
   const ensurePart = (canonId: string, fallbackName?: string) => {
     if (!statsMap.has(canonId)) {
       const pObj = findPart(canonId);
+      const displayName = pObj?.name || (canonId.toUpperCase().startsWith('GLZ-OUT-') ? canonId.replace(/^GLZ-OUT-/i, '') : fallbackName) || canonId;
       statsMap.set(canonId, {
         partId: pObj?.id || canonId,
-        partName: pObj?.name || fallbackName || canonId,
+        partName: displayName,
         unit: pObj?.unit || 'Cái',
         currInQty: 0,
         currOutQty: 0,
@@ -8176,7 +8175,6 @@ function computeStageXntReport({
         outQty: 0,
         ngQty: 0,
         internalProdQty: 0,
-        preNet: 0,
         afterNet: 0,
       });
     }
@@ -8192,7 +8190,7 @@ function computeStageXntReport({
     const pObj = findPart(item.partId, item.originalPartId);
     if (stageId === 'LASER' && isLaserScrapItem(item.partId, pObj?.name)) return;
     const canonId = resolveCanon(item.partId, item.originalPartId);
-    const rec = ensurePart(canonId);
+    const rec = ensurePart(canonId, pObj?.name);
     const q = Number(item.quantity || 0);
     if (item.location === 'IN') rec.currInQty += q;
     else rec.currOutQty += q;
@@ -8210,20 +8208,40 @@ function computeStageXntReport({
   const applyFlow = (canonId: string, fallbackName: string | undefined, ts: number, field: 'inQty' | 'outQty' | 'ngQty', qty: number) => {
     if (!canonId || isInvalidPoId(canonId) || qty === 0) return;
     const rec = ensurePart(canonId, fallbackName);
-    if (ts < range.fromStartMs) {
-      rec.preNet += (field === 'inQty' ? qty : -qty);
-    } else if (ts <= range.toEndMs) {
+    if (ts >= range.fromStartMs && ts <= range.toEndMs) {
       rec[field] += qty;
-    } else {
+    } else if (ts > range.toEndMs) {
       rec.afterNet += (field === 'inQty' ? qty : -qty);
     }
   };
 
   const getStageLabel = (sid?: string) => (sid ? (STAGES.find(s => s.id === sid)?.name || sid) : '');
 
-  // 2. Quét toàn bộ giao dịch công đoạn
+  // Loại trùng giao dịch theo ID trước khi tổng hợp
+  const dedupedTxs: Transaction[] = [];
+  const seenTxIds = new Set<string>();
   (transactions || []).forEach(t => {
     if (!t || !t.timestamp) return;
+    if (t.id) {
+      if (seenTxIds.has(t.id)) return;
+      seenTxIds.add(t.id);
+    }
+    dedupedTxs.push(t);
+  });
+
+  // Với Dán Kính: nhận biết những mã đã có giao dịch xuất kho OUT -> DCLR để không đếm trùng lần chuyển IN -> OUT trước đó
+  const glazingOutExportedCanons = new Set<string>();
+  if (stageId === 'GLAZING') {
+    dedupedTxs.forEach(t => {
+      if (t.stageId === 'GLAZING' && t.type === 'STAGE_OUT' && t.location === 'OUT' && !isInvalidPoId(t.partId)) {
+        glazingOutExportedCanons.add(resolveCanon(t.partId, t.originalPartId));
+      }
+    });
+  }
+
+  // 2. Quét toàn bộ giao dịch công đoạn trong kỳ (và sau kỳ để chốt Tồn cuối kỳ nếu xem ngày quá khứ)
+  dedupedTxs.forEach(t => {
+    if (!t || !t.timestamp || t.timestamp < range.fromStartMs) return;
     const q = Number(t.quantity || 0);
     if (q <= 0) return;
 
@@ -8242,11 +8260,18 @@ function computeStageXntReport({
     const pObj = findPart(t.partId, t.originalPartId);
     const pName = pObj?.name || t.partName || t.partId;
     if (stageId === 'LASER' && isLaserScrapItem(t.partId, pName)) return;
-    if (hiddenPartKeys.has(cleanKey(t.partId))) return;
 
     const canonId = resolveCanon(t.partId, t.originalPartId);
-    const unit = pObj?.unit || 'Cái';
+    if (
+      hiddenPartKeys.has(cleanKey(t.partId)) ||
+      hiddenPartKeys.has(cleanKey(canonId)) ||
+      storageService.isItemHidden({ partId: canonId, stageId, location: t.location === 'OUT' ? 'OUT' : 'IN', originalPartId: t.originalPartId, quantity: q }, hiddenInventoryItems)
+    ) {
+      return;
+    }
+
     const inPeriod = t.timestamp >= range.fromStartMs && t.timestamp <= range.toEndMs;
+    const unit = pObj?.unit || 'Cái';
 
     if (isDirectSourcePull) {
       applyFlow(canonId, pName, t.timestamp, 'outQty', q);
@@ -8271,9 +8296,35 @@ function computeStageXntReport({
 
     if (t.type === 'STAGE_IN') {
       const loc = t.location === 'OUT' ? 'OUT' : 'IN';
+      const qrUpper = String(t.qrData || '').trim().toUpperCase();
+      const isManualStockAdd = qrUpper === 'MANUAL_STOCK_ADD';
+      const isManualEntry = qrUpper === 'MANUAL_ENTRY';
       applyFlow(canonId, pName, t.timestamp, 'inQty', q);
 
-      // Tiêu hao BOM đầu vào nếu là công đoạn Hàn (BOM V2) hoặc Cắt Laser (BOM V1) khi nhập trực tiếp kho OUT
+      if (inPeriod) {
+        periodTxs.push({
+          timestamp: t.timestamp,
+          timeStr: formatVNDateTime(t.timestamp),
+          actionLabel: isManualStockAdd
+            ? (loc === 'OUT' ? 'Thêm tồn thủ công (OUT)' : 'Thêm tồn thủ công (IN)')
+            : (loc === 'OUT' ? 'Nhập thành phẩm kho OUT' : 'Nhập kho IN'),
+          kind: 'IN',
+          locationLabel: loc,
+          partId: canonId,
+          partName: pName,
+          quantity: q,
+          unit,
+          relatedStage: t.sourceStageId
+            ? `Từ ${getStageLabel(t.sourceStageId)}`
+            : (isManualStockAdd
+              ? 'Thêm tồn thủ công'
+              : (isManualEntry ? 'Nhập thủ công' : (loc === 'OUT' ? 'Hoàn thành công đoạn' : 'Nhập thủ công'))),
+          poId: t.poId || '',
+          note: isManualStockAdd ? 'Cộng dồn nhập thủ công bằng tay' : '',
+        });
+      }
+
+      // Tiêu hao BOM đầu vào khớp với applyBOMDeduction khi nhập thành phẩm kho OUT
       if (loc === 'OUT' && stageId === 'WELDING' && bomV2.length > 0) {
         let currentModelId: string | undefined;
         if (t.poId && poMap.has(t.poId)) {
@@ -8282,57 +8333,128 @@ function computeStageXntReport({
           currentModelId = mPo?.partId;
         }
         const targetClean = cleanKey(t.partId);
-        let matched = bomV2.filter(b => cleanKey(b.resultPartId) === targetClean);
+        let matched = bomV2.filter(b => {
+          const resObj = findPart(b.resultPartId);
+          const matchResult = cleanKey(b.resultPartId) === targetClean || (resObj && resObj.id === canonId);
+          if (!matchResult) return false;
+          const ingObj = findPart(b.ingredientPartId);
+          return !ingObj?.skipWelding;
+        });
         if (currentModelId && matched.length > 0) {
           const modelClean = cleanKey(currentModelId);
           const specific = matched.filter(b => b.applicableModel && cleanKey(b.applicableModel) === modelClean);
           if (specific.length > 0) matched = specific;
         }
-        const ingRatioMap = new Map<string, { ingName?: string; maxNeed: number }>();
+        const ingRatioMap = new Map<string, { ingName?: string; ingUnit?: string; maxNeed: number }>();
         matched.forEach(b => {
           const ingCanon = resolveCanon(b.ingredientPartId);
-          const ingObj = findPart(ingCanon);
+          const ingObj = findPart(ingCanon, b.ingredientPartId);
           if (ingObj?.skipWelding) return;
           const need = q * (Number(b.quantity) || 1);
           const cur = ingRatioMap.get(ingCanon);
           if (cur) cur.maxNeed = Math.max(cur.maxNeed, need);
-          else ingRatioMap.set(ingCanon, { ingName: ingObj?.name, maxNeed: need });
+          else ingRatioMap.set(ingCanon, { ingName: ingObj?.name, ingUnit: ingObj?.unit, maxNeed: need });
         });
         ingRatioMap.forEach((info, ingId) => {
           applyFlow(ingId, info.ingName, t.timestamp, 'outQty', info.maxNeed);
+          if (inPeriod && info.maxNeed > 0) {
+            periodTxs.push({
+              timestamp: t.timestamp,
+              timeStr: formatVNDateTime(t.timestamp),
+              actionLabel: 'Tiêu hao BOM (Hàn)',
+              kind: 'OUT',
+              locationLabel: 'IN',
+              partId: ingId,
+              partName: info.ingName || ingId,
+              quantity: round4(info.maxNeed),
+              unit: info.ingUnit || 'Cái',
+              relatedStage: `Hàn ➔ ${canonId}`,
+              poId: t.poId || '',
+              note: `BOM cho ${q} ${pName}`,
+            });
+          }
         });
       } else if (loc === 'OUT' && stageId === 'LASER' && bom.length > 0) {
         const targetClean = cleanKey(t.partId);
-        const bomDef = bom.find(b => b && b.childPartId && cleanKey(b.childPartId) === targetClean);
+        const bomDef = bom.find(b => {
+          if (!b || !b.childPartId) return false;
+          if (cleanKey(b.childPartId) === targetClean) return true;
+          const childObj = findPart(b.childPartId);
+          return Boolean(childObj && childObj.id === canonId);
+        });
         if (bomDef && bomDef.parentPartId) {
           const parentCanon = resolveCanon(bomDef.parentPartId);
-          const parentObj = findPart(parentCanon);
-          const sheetConsumption = q * ((Number(bomDef.componentWeight) || 0) + (Number(bomDef.scrapWeight) || 0));
+          const parentObj = findPart(parentCanon, bomDef.parentPartId);
+          const sheetConsumption = round4(q * ((Number(bomDef.componentWeight) || 0) + (Number(bomDef.scrapWeight) || 0)));
           if (sheetConsumption > 0) {
             applyFlow(parentCanon, parentObj?.name, t.timestamp, 'outQty', sheetConsumption);
+            if (inPeriod) {
+              periodTxs.push({
+                timestamp: t.timestamp,
+                timeStr: formatVNDateTime(t.timestamp),
+                actionLabel: 'Tiêu hao tôn (Cắt Laser)',
+                kind: 'OUT',
+                locationLabel: 'IN',
+                partId: parentCanon,
+                partName: parentObj?.name || parentCanon,
+                quantity: sheetConsumption,
+                unit: parentObj?.unit || 'Kg',
+                relatedStage: `Cắt ➔ ${canonId}`,
+                poId: t.poId || '',
+                note: `BOM tôn cho ${q} ${pName}`,
+              });
+            }
           }
         }
-      }
-
-      if (inPeriod) {
-        periodTxs.push({
-          timestamp: t.timestamp,
-          timeStr: formatVNDateTime(t.timestamp),
-          actionLabel: loc === 'OUT' ? 'Nhập thành phẩm kho OUT' : 'Nhập kho IN',
-          kind: 'IN',
-          locationLabel: loc,
-          partId: canonId,
-          partName: pName,
-          quantity: q,
-          unit,
-          relatedStage: t.sourceStageId ? `Từ ${getStageLabel(t.sourceStageId)}` : (loc === 'OUT' ? 'Hoàn thành công đoạn' : 'Nhập thủ công'),
-          poId: t.poId || '',
-          note: '',
-        });
+      } else if (
+        loc === 'OUT' &&
+        stageId === 'GLAZING' &&
+        String(t.id || '').startsWith('GLZ-') &&
+        !String(t.id || '').startsWith('GLZ-RCV-') &&
+        t.partId.toUpperCase().startsWith('GLZ-OUT-') &&
+        glazingOutConfigs.length > 0
+      ) {
+        const pkgName = t.partId.replace(/^GLZ-OUT-/i, '').trim().toUpperCase();
+        const cfg = glazingOutConfigs.find(c => (c.finalPartName || '').trim().toUpperCase() === pkgName);
+        if (cfg && Array.isArray(cfg.subParts) && cfg.subParts.length > 0) {
+          const subCounts = new Map<string, number>();
+          cfg.subParts.forEach(sp => {
+            if (!sp?.partId) return;
+            const spCanon = resolveCanon(sp.partId);
+            subCounts.set(spCanon, (subCounts.get(spCanon) || 0) + 1);
+          });
+          subCounts.forEach((ratio, spCanon) => {
+            const spObj = findPart(spCanon);
+            const spNeed = round4(q * ratio);
+            if (spNeed <= 0) return;
+            applyFlow(spCanon, spObj?.name, t.timestamp, 'outQty', spNeed);
+            if (inPeriod) {
+              periodTxs.push({
+                timestamp: t.timestamp,
+                timeStr: formatVNDateTime(t.timestamp),
+                actionLabel: 'Tiêu hao đóng gói Dán Kính',
+                kind: 'OUT',
+                locationLabel: 'IN',
+                partId: spCanon,
+                partName: spObj?.name || spCanon,
+                quantity: spNeed,
+                unit: spObj?.unit || 'Cái',
+                relatedStage: `Đóng gói ➔ ${cfg.finalPartName}`,
+                poId: t.poId || '',
+                note: `Gói ${q} ${cfg.finalPartName}`,
+              });
+            }
+          });
+        }
       }
     } else if (t.type === 'STAGE_OUT') {
-      const isGlazingExport = stageId === 'GLAZING' && t.targetStageId === 'DCLR';
-      if (t.location === 'OUT' || isGlazingExport) {
+      const isGlazingQuickExport =
+        stageId === 'GLAZING' &&
+        t.location !== 'OUT' &&
+        t.targetStageId === 'DCLR' &&
+        !glazingOutExportedCanons.has(canonId);
+
+      if (t.location === 'OUT' || isGlazingQuickExport) {
         applyFlow(canonId, pName, t.timestamp, 'outQty', q);
         if (inPeriod) {
           periodTxs.push({
@@ -8351,7 +8473,7 @@ function computeStageXntReport({
           });
         }
       } else {
-        // STAGE_OUT từ IN -> OUT nội bộ cùng công đoạn
+        // STAGE_OUT từ IN -> OUT nội bộ cùng công đoạn (không làm thay đổi tổng tồn công đoạn)
         if (inPeriod) {
           const rec = ensurePart(canonId, pName);
           rec.internalProdQty += q;
@@ -8412,30 +8534,43 @@ function computeStageXntReport({
 
   const rows: StageXntRow[] = [];
   statsMap.forEach(s => {
-    const currTotalQty = round4(s.currInQty + s.currOutQty);
-    const inQty = round4(s.inQty);
+    const currInQty = round4(s.currInQty);
+    const currOutQty = round4(s.currOutQty);
+    const currTotalQty = round4(currInQty + currOutQty);
+    let inQty = round4(s.inQty);
     const outQty = round4(s.outQty);
     const ngQty = round4(s.ngQty);
     const internalProdQty = round4(s.internalProdQty);
-    const closingQty = Math.max(0, round4(currTotalQty - s.afterNet));
-    const idealOpen = round4(closingQty - (inQty - outQty - ngQty));
+    let closingQty = Math.max(0, round4(currTotalQty - s.afterNet));
 
-    let openingQty = idealOpen;
-    let adjustQty = 0;
-    if (idealOpen < -0.0001) {
-      openingQty = Math.max(0, round4(s.preNet));
-      adjustQty = round4(closingQty - (openingQty + inQty - outQty - ngQty));
-    } else {
-      openingQty = Math.max(0, idealOpen);
+    // Nếu xuất trong kỳ > nhập trong kỳ và tồn kho IN, OUT hiện tại đều bằng 0 -> tự cân đối Nhập = Xuất và Tồn cuối kỳ = 0
+    if (outQty > inQty && currInQty <= 0 && currOutQty <= 0) {
+      const balanceDiff = round4(outQty - inQty);
+      inQty = outQty;
+      closingQty = 0;
+      if (balanceDiff > 0) {
+        periodTxs.push({
+          timestamp: range.fromStartMs,
+          timeStr: formatVNDateTime(range.fromStartMs),
+          actionLabel: 'Cân đối tồn trước kỳ ➔ Nhập',
+          kind: 'IN',
+          locationLabel: 'IN/OUT',
+          partId: s.partId,
+          partName: s.partName,
+          quantity: balanceDiff,
+          unit: s.unit,
+          relatedStage: stageName,
+          poId: '',
+          note: 'Tồn IN/OUT = 0, tự cân đối Nhập = Xuất',
+        });
+      }
     }
 
     if (
-      openingQty === 0 &&
       inQty === 0 &&
       outQty === 0 &&
       ngQty === 0 &&
       closingQty === 0 &&
-      Math.abs(adjustQty) === 0 &&
       currTotalQty === 0
     ) {
       return;
@@ -8445,15 +8580,13 @@ function computeStageXntReport({
       partId: s.partId,
       partName: s.partName,
       unit: s.unit,
-      openingQty,
       inQty,
       outQty,
       ngQty,
-      adjustQty,
       closingQty,
       internalProdQty,
-      currInQty: round4(s.currInQty),
-      currOutQty: round4(s.currOutQty),
+      currInQty,
+      currOutQty,
       currTotalQty,
     });
   });
@@ -8469,17 +8602,15 @@ function computeStageXntReport({
 
   const totals = rows.reduce(
     (acc, r) => ({
-      openingQty: round4(acc.openingQty + r.openingQty),
       inQty: round4(acc.inQty + r.inQty),
       outQty: round4(acc.outQty + r.outQty),
       ngQty: round4(acc.ngQty + r.ngQty),
-      adjustQty: round4(acc.adjustQty + r.adjustQty),
       closingQty: round4(acc.closingQty + r.closingQty),
       currInQty: round4(acc.currInQty + r.currInQty),
       currOutQty: round4(acc.currOutQty + r.currOutQty),
       currTotalQty: round4(acc.currTotalQty + r.currTotalQty),
     }),
-    { openingQty: 0, inQty: 0, outQty: 0, ngQty: 0, adjustQty: 0, closingQty: 0, currInQty: 0, currOutQty: 0, currTotalQty: 0 }
+    { inQty: 0, outQty: 0, ngQty: 0, closingQty: 0, currInQty: 0, currOutQty: 0, currTotalQty: 0 }
   );
 
   return {
@@ -8520,10 +8651,10 @@ function exportStageXntToExcel(report: StageXntReport) {
     right: { style: 'thin', color: { rgb: '64748B' } },
   };
 
-  const pad12 = (arr: any[]) => {
+  const pad10 = (arr: any[]) => {
     const out = [...arr];
-    while (out.length < 12) out.push('');
-    return out.slice(0, 12);
+    while (out.length < 10) out.push('');
+    return out.slice(0, 10);
   };
 
   // ===== SHEET 1: TỔNG HỢP XNT =====
@@ -8531,25 +8662,25 @@ function exportStageXntToExcel(report: StageXntReport) {
   const merges: XLSX.Range[] = [];
   const rowHeights: { hpt: number }[] = [];
 
-  rows.push(pad12([`BÁO CÁO XUẤT - NHẬP - TỒN (XNT) CÔNG ĐOẠN: ${report.stageName.toUpperCase()}`]));
-  merges.push({ s: { r: 0, c: 0 }, e: { r: 0, c: 11 } });
+  rows.push(pad10([`BÁO CÁO XUẤT - NHẬP - TỒN (XNT) CÔNG ĐOẠN: ${report.stageName.toUpperCase()}`]));
+  merges.push({ s: { r: 0, c: 0 }, e: { r: 0, c: 9 } });
   rowHeights.push({ hpt: 34 });
 
   const metaRows: [string, string][] = [
     ['Công đoạn', report.stageName],
     ['Quãng ngày thống kê', `Từ ${report.fromLabel} đến ${report.toLabel} (${report.dayCount} ngày)`],
     ['Thời gian xuất báo cáo', exportTimeStr],
-    ['Công thức cân đối', 'Tồn cuối kỳ = Tồn đầu kỳ + Nhập trong kỳ - Xuất trong kỳ - Lỗi (NG) trong kỳ (có đối soát điều chỉnh kiểm kê nếu phát sinh sửa/xóa tồn thủ công)'],
+    ['Phạm vi số liệu', 'Thống kê Nhập trong kỳ (gồm cả nhập/thêm tồn thủ công), Xuất trong kỳ, Lỗi (NG) và Tồn cuối kỳ (tự cân đối Nhập = Xuất, Tồn = 0 nếu Xuất > Nhập và Tồn IN/OUT hiện tại = 0)'],
   ];
   metaRows.forEach(([lbl, val], idx) => {
     const rIdx = rows.length;
-    rows.push(pad12([lbl, '', val]));
+    rows.push(pad10([lbl, '', val]));
     merges.push({ s: { r: rIdx, c: 0 }, e: { r: rIdx, c: 1 } });
-    merges.push({ s: { r: rIdx, c: 2 }, e: { r: rIdx, c: 11 } });
+    merges.push({ s: { r: rIdx, c: 2 }, e: { r: rIdx, c: 9 } });
     rowHeights.push({ hpt: idx === 3 ? 24 : 20 });
   });
 
-  rows.push(pad12([]));
+  rows.push(pad10([]));
   rowHeights.push({ hpt: 10 });
 
   const headerRow = rows.length;
@@ -8558,11 +8689,9 @@ function exportStageXntToExcel(report: StageXntReport) {
     'Mã linh kiện / Thành phẩm',
     'Tên linh kiện / Thành phẩm',
     'Đơn vị',
-    'Tồn đầu kỳ',
     'Nhập trong kỳ',
     'Xuất trong kỳ',
     'Lỗi / NG trong kỳ',
-    'Điều chỉnh',
     'Tồn cuối kỳ',
     'Tồn IN hiện tại',
     'Tồn OUT hiện tại',
@@ -8572,8 +8701,8 @@ function exportStageXntToExcel(report: StageXntReport) {
   const dataStart = rows.length;
   if (report.rows.length === 0) {
     const rIdx = rows.length;
-    rows.push(pad12(['Không có dữ liệu Xuất - Nhập - Tồn trong quãng ngày đã chọn.']));
-    merges.push({ s: { r: rIdx, c: 0 }, e: { r: rIdx, c: 11 } });
+    rows.push(pad10(['Không có dữ liệu Xuất - Nhập - Tồn trong quãng ngày đã chọn.']));
+    merges.push({ s: { r: rIdx, c: 0 }, e: { r: rIdx, c: 9 } });
     rowHeights.push({ hpt: 24 });
   } else {
     report.rows.forEach((r, idx) => {
@@ -8582,11 +8711,9 @@ function exportStageXntToExcel(report: StageXntReport) {
         r.partId,
         r.partName,
         r.unit,
-        r.openingQty,
         r.inQty,
         r.outQty,
         r.ngQty,
-        r.adjustQty,
         r.closingQty,
         r.currInQty,
         r.currOutQty,
@@ -8602,11 +8729,9 @@ function exportStageXntToExcel(report: StageXntReport) {
     '',
     '',
     '',
-    report.totals.openingQty,
     report.totals.inQty,
     report.totals.outQty,
     report.totals.ngQty,
-    report.totals.adjustQty,
     report.totals.closingQty,
     report.totals.currInQty,
     report.totals.currOutQty,
@@ -8622,20 +8747,18 @@ function exportStageXntToExcel(report: StageXntReport) {
     { wch: 28 }, // B: Mã LK
     { wch: 40 }, // C: Tên LK
     { wch: 10 }, // D: Đơn vị
-    { wch: 15 }, // E: Tồn đầu kỳ
-    { wch: 15 }, // F: Nhập trong kỳ
-    { wch: 15 }, // G: Xuất trong kỳ
-    { wch: 16 }, // H: Lỗi / NG
-    { wch: 14 }, // I: Điều chỉnh
-    { wch: 15 }, // J: Tồn cuối kỳ
-    { wch: 15 }, // K: Tồn IN hiện tại
-    { wch: 16 }, // L: Tồn OUT hiện tại
+    { wch: 15 }, // E: Nhập trong kỳ
+    { wch: 15 }, // F: Xuất trong kỳ
+    { wch: 16 }, // G: Lỗi / NG
+    { wch: 15 }, // H: Tồn cuối kỳ
+    { wch: 15 }, // I: Tồn IN hiện tại
+    { wch: 16 }, // J: Tồn OUT hiện tại
   ];
 
   const qtyFmt = (v: number) => (Math.abs(v - Math.round(v)) > 0.0001 ? '#,##0.####' : '#,##0');
-  const range = XLSX.utils.decode_range(ws['!ref'] || 'A1:L1');
+  const range = XLSX.utils.decode_range(ws['!ref'] || 'A1:J1');
   for (let R = 0; R <= range.e.r; ++R) {
-    for (let C = 0; C <= 11; ++C) {
+    for (let C = 0; C <= 9; ++C) {
       const addr = XLSX.utils.encode_cell({ r: R, c: C });
       if (!ws[addr]) ws[addr] = { t: 's', v: '' };
 
@@ -8673,24 +8796,21 @@ function exportStageXntToExcel(report: StageXntReport) {
           const isEven = (R - dataStart) % 2 === 1;
           let cellBg = isEven ? 'F8FAFC' : 'FFFFFF';
           let cellFg = '0F172A';
-          let isBold = C === 1 || C === 9;
+          let isBold = C === 1 || C === 7;
 
-          if (C === 5 && typeof ws[addr].v === 'number' && ws[addr].v > 0) {
+          if (C === 4 && typeof ws[addr].v === 'number' && ws[addr].v > 0) {
             cellBg = 'ECFDF5';
             cellFg = '065F46';
             isBold = true;
-          } else if (C === 6 && typeof ws[addr].v === 'number' && ws[addr].v > 0) {
+          } else if (C === 5 && typeof ws[addr].v === 'number' && ws[addr].v > 0) {
             cellBg = 'FFFBEB';
             cellFg = '92400E';
             isBold = true;
-          } else if (C === 7 && typeof ws[addr].v === 'number' && ws[addr].v > 0) {
+          } else if (C === 6 && typeof ws[addr].v === 'number' && ws[addr].v > 0) {
             cellBg = 'FFF1F2';
             cellFg = '9F1239';
             isBold = true;
-          } else if (C === 8 && typeof ws[addr].v === 'number' && ws[addr].v !== 0) {
-            cellBg = 'F5F3FF';
-            cellFg = '6D28D9';
-          } else if (C === 9) {
+          } else if (C === 7) {
             cellBg = 'EFF6FF';
             cellFg = '1E3A8A';
             isBold = true;
@@ -8731,11 +8851,6 @@ function exportStageXntToExcel(report: StageXntReport) {
   XLSX.utils.book_append_sheet(wb, ws, `XNT_${report.stageSlug}`.slice(0, 31));
 
   // ===== SHEET 2: CHI TIẾT GIAO DỊCH TRONG KỲ =====
-  const pad10 = (arr: any[]) => {
-    const out = [...arr];
-    while (out.length < 10) out.push('');
-    return out.slice(0, 10);
-  };
   const txRows: any[][] = [];
   const txMerges: XLSX.Range[] = [];
   const txHeights: { hpt: number }[] = [];
@@ -9680,6 +9795,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
   useEffect(() => {
     if (!selectedStageDetail) {
       setStageAgeTxs([]);
+      setStageXntLoadedTxs(null);
       return;
     }
     const ageSeq = ++ageReqSeqRef.current;
@@ -9700,6 +9816,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     if (selectedStageDetail === 'LASER') {
       loadLaserXntRange(todayStr, todayStr);
     } else {
+      setStageXntLoadedTxs(null);
       loadStageXntRange(selectedStageDetail, todayStr, todayStr);
     }
   }, [selectedStageDetail, canViewStageXntReports, loadLaserXntRange, loadStageXntRange]);
@@ -9710,15 +9827,12 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     const localToday = (transactions || []).filter(
       t => t && t.timestamp >= todayBounds.startMs && t.timestamp <= todayBounds.endMs && (t.stageId === 'LASER' || t.sourceStageId === 'LASER')
     );
-    if (laserActiveFromDate === todayStr && laserActiveToDate === todayStr && storageService.isTodayTransactionsSynced()) {
-      return localToday;
-    }
     const base = laserLoadedTxs !== null ? laserLoadedTxs : [];
     const mergedMap = new Map<string, Transaction>();
     base.forEach(t => { if (t) mergedMap.set(t.id, t); });
     localToday.forEach(t => { if (t) mergedMap.set(t.id, t); });
     return Array.from(mergedMap.values());
-  }, [laserLoadedTxs, transactions, laserActiveFromDate, laserActiveToDate]);
+  }, [laserLoadedTxs, transactions]);
 
   const effectiveStageXntTxs = useMemo(() => {
     if (!selectedStageDetail || selectedStageDetail === 'LASER') return [];
@@ -9727,15 +9841,12 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     const localToday = (transactions || []).filter(
       t => t && t.timestamp >= todayBounds.startMs && t.timestamp <= todayBounds.endMs && (t.stageId === selectedStageDetail || t.sourceStageId === selectedStageDetail)
     );
-    if (stageXntActiveFromDate === todayStr && stageXntActiveToDate === todayStr && storageService.isTodayTransactionsSynced()) {
-      return localToday;
-    }
     const base = stageXntLoadedTxs !== null ? stageXntLoadedTxs : [];
     const mergedMap = new Map<string, Transaction>();
     base.forEach(t => { if (t) mergedMap.set(t.id, t); });
     localToday.forEach(t => { if (t) mergedMap.set(t.id, t); });
     return Array.from(mergedMap.values());
-  }, [selectedStageDetail, stageXntLoadedTxs, transactions, stageXntActiveFromDate, stageXntActiveToDate]);
+  }, [selectedStageDetail, stageXntLoadedTxs, transactions]);
 
   const effectiveStageAgeTxs = useMemo(() => {
     if (!selectedStageDetail) return transactions || [];
@@ -9897,6 +10008,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
     // Quét giao dịch 35 ngày qua (chuẩn hóa theo canonicalPartId khớp 100% với Sheet 2 & Sheet 3)
     recent35DaysTxs.forEach(t => {
       if (!t.timestamp) return;
+      if (String(t.qrData || '').trim().toUpperCase() === 'MANUAL_STOCK_ADD') return;
       if (!isLaserLevel2Part(t.partId)) return;
 
       const partObj = findCatalogPart(t.partId);
@@ -10241,6 +10353,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
         return;
       }
 
+      if (String(t.qrData || '').trim().toUpperCase() === 'MANUAL_STOCK_ADD') return;
       if (!isLaserLevel2Part(t.partId)) return;
 
       const isProducedAtLaser = t.stageId === 'LASER' && t.location === 'OUT' && t.type === 'STAGE_IN';
@@ -10401,6 +10514,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       hiddenInventoryItems,
       bom: storageService.getBOM(),
       bomV2: storageService.getBOMV2(),
+      glazingOutConfigs: storageService.getGlazingOutConfigs(),
       productionOrders: storageService.getProductionOrders(),
     });
   }, [selectedStageDetail, canViewStageXntReports, laserActiveFromDate, laserActiveToDate, stageXntActiveFromDate, stageXntActiveToDate, inventory, effectiveLaserTxs, effectiveStageXntTxs, parts, hiddenInventoryItems]);
@@ -12300,7 +12414,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                           </div>
                         </div>
                         <p className="text-xs sm:text-sm text-gray-600 font-medium mt-1.5">
-                          Thống kê theo công đoạn <b>{stageXntReport.stageName}</b> từ <b>{stageXntReport.fromLabel}</b> đến <b>{stageXntReport.toLabel}</b>: Tồn cuối kỳ = Tồn đầu kỳ + Nhập trong kỳ - Xuất trong kỳ - Lỗi (NG) trong kỳ.
+                          Thống kê theo công đoạn <b>{stageXntReport.stageName}</b> từ <b>{stageXntReport.fromLabel}</b> đến <b>{stageXntReport.toLabel}</b>: Nhập trong kỳ (gồm nhập thủ công), Xuất trong kỳ, Lỗi (NG) và Tồn cuối kỳ.
                           {hasStageDraftDiff && (
                             <span className="ml-2 font-bold text-indigo-700 underline">
                               (Đã chọn nháp {stageXntDraftFromDate} ➔ {stageXntDraftToDate}, bấm &quot;Tải dữ liệu kỳ này&quot; để cập nhật)
@@ -12342,22 +12456,16 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                     </div>
                   )}
 
-                  {/* 5 KPI Summary Cards */}
-                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 sm:gap-3.5 mt-4">
-                    <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-2xs">
-                      <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-slate-600 mb-1">1. Tồn đầu kỳ</div>
-                      <div className="text-xl sm:text-2xl font-black font-mono text-slate-900">{stageXntReport.totals.openingQty.toLocaleString('en-US')}</div>
-                      <div className="text-[10px] sm:text-xs text-slate-500 font-medium mt-1">Số dư trước {stageXntReport.fromLabel}</div>
-                    </div>
-
+                  {/* 4 KPI Summary Cards */}
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5 mt-4">
                     <div className="bg-white p-3.5 rounded-xl border border-emerald-200 shadow-2xs">
-                      <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-emerald-800 mb-1">2. Nhập trong kỳ</div>
+                      <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-emerald-800 mb-1">1. Nhập trong kỳ</div>
                       <div className="text-xl sm:text-2xl font-black font-mono text-emerald-700">+{stageXntReport.totals.inQty.toLocaleString('en-US')}</div>
                       <div className="text-[10px] sm:text-xs text-emerald-700/80 font-medium mt-1">Tổng nhập vào công đoạn</div>
                     </div>
 
                     <div className="bg-white p-3.5 rounded-xl border border-amber-200 shadow-2xs">
-                      <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-amber-800 mb-1">3. Xuất trong kỳ</div>
+                      <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-amber-800 mb-1">2. Xuất trong kỳ</div>
                       <div className="text-xl sm:text-2xl font-black font-mono text-amber-700">-{stageXntReport.totals.outQty.toLocaleString('en-US')}</div>
                       <div className="text-[10px] sm:text-xs text-amber-700/80 font-medium mt-1">
                         {selectedStageDetail === 'WELDING' ? 'Xuất CĐ sau & tiêu hao BOM' : 'Xuất chuyển công đoạn sau'}
@@ -12365,15 +12473,19 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                     </div>
 
                     <div className="bg-white p-3.5 rounded-xl border border-rose-200 shadow-2xs">
-                      <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-rose-800 mb-1">4. Lỗi / NG trong kỳ</div>
+                      <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-rose-800 mb-1">3. Lỗi / NG trong kỳ</div>
                       <div className="text-xl sm:text-2xl font-black font-mono text-rose-700">{stageXntReport.totals.ngQty.toLocaleString('en-US')}</div>
                       <div className="text-[10px] sm:text-xs text-rose-700/80 font-medium mt-1">Phát sinh KHO_NG trong kỳ</div>
                     </div>
 
-                    <div className="bg-white p-3.5 rounded-xl border border-blue-200 shadow-2xs col-span-2 sm:col-span-1">
-                      <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-blue-900 mb-1">5. Tồn cuối kỳ</div>
+                    <div className="bg-white p-3.5 rounded-xl border border-blue-200 shadow-2xs">
+                      <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-blue-900 mb-1">4. Tồn cuối kỳ</div>
                       <div className="text-xl sm:text-2xl font-black font-mono text-blue-700">{stageXntReport.totals.closingQty.toLocaleString('en-US')}</div>
-                      <div className="text-[10px] sm:text-xs text-blue-700/80 font-medium mt-1">{stageXntReport.rows.length} mã linh kiện • {stageXntReport.transactions.length} giao dịch</div>
+                      <div className="text-[10px] sm:text-xs text-blue-700/80 font-medium mt-1">
+                        {isStageTodayMode
+                          ? `IN: ${stageXntReport.totals.currInQty.toLocaleString('en-US')} • OUT: ${stageXntReport.totals.currOutQty.toLocaleString('en-US')}`
+                          : `${stageXntReport.rows.length} mã linh kiện • ${stageXntReport.transactions.length} GD`}
+                      </div>
                     </div>
                   </div>
 
@@ -12387,11 +12499,9 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                               <th className="p-2.5 pl-3">Mã linh kiện</th>
                               <th className="p-2.5">Tên linh kiện</th>
                               <th className="p-2.5 text-center">ĐVT</th>
-                              <th className="p-2.5 text-right">Tồn đầu kỳ</th>
                               <th className="p-2.5 text-right text-emerald-800">Nhập trong kỳ</th>
                               <th className="p-2.5 text-right text-amber-800">Xuất trong kỳ</th>
                               <th className="p-2.5 text-right text-rose-800">Lỗi NG</th>
-                              <th className="p-2.5 text-right text-purple-800">Điều chỉnh</th>
                               <th className="p-2.5 pr-3 text-right text-blue-900">Tồn cuối kỳ</th>
                             </tr>
                           </thead>
@@ -12404,17 +12514,15 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                                     <td className="p-2.5 pl-3 font-mono font-bold text-gray-900">{r.partId}</td>
                                     <td className="p-2.5 text-gray-700 max-w-[240px] truncate">{r.partName}</td>
                                     <td className="p-2.5 text-center text-gray-500">{r.unit}</td>
-                                    <td className="p-2.5 text-right font-mono">{r.openingQty.toLocaleString('en-US')}</td>
                                     <td className="p-2.5 text-right font-mono font-bold text-emerald-700">{r.inQty.toLocaleString('en-US')}</td>
                                     <td className="p-2.5 text-right font-mono font-bold text-amber-700">{r.outQty.toLocaleString('en-US')}</td>
                                     <td className="p-2.5 text-right font-mono font-bold text-rose-700">{r.ngQty.toLocaleString('en-US')}</td>
-                                    <td className="p-2.5 text-right font-mono text-purple-700">{r.adjustQty !== 0 ? r.adjustQty.toLocaleString('en-US') : '-'}</td>
                                     <td className="p-2.5 pr-3 text-right font-mono font-black text-blue-800">{r.closingQty.toLocaleString('en-US')}</td>
                                   </tr>
                                 ))
                             ) : (
                               <tr>
-                                <td colSpan={9} className="p-5 text-center text-gray-500 italic">
+                                <td colSpan={7} className="p-5 text-center text-gray-500 italic">
                                   Không phát sinh dữ liệu Xuất - Nhập - Tồn trong quãng ngày đã chọn.
                                 </td>
                               </tr>
@@ -13665,8 +13773,8 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                       if (!ok) return;
 
                       try {
-                        // Pass force = true to bypass PO limits and add stock freely for PO usage!
-                        await storageService.recordManualInbound(targetPartId, stageId, location, qty, undefined, true);
+                        // Pass force = true & isManualStockAdd = true để bỏ qua giới hạn PO và không hiện vào báo cáo XNT
+                        await storageService.recordManualInbound(targetPartId, stageId, location, qty, undefined, true, undefined, true);
                         await customAlert(`Thành công! Đã thêm ${qty} tồn kho cho linh kiện "${targetPartId}" tại ${STAGES.find(s => s.id === stageId)?.name} (${location}) và đồng bộ lên Supabase.\n\nLinh kiện này đã có sẵn trong kho để sử dụng cho các PO con!`);
                         refreshData();
                       } catch (err: any) {
@@ -17119,15 +17227,12 @@ function GlazingView({ parts, inventory: globalInventory, transactions, onManual
     const localToday = (transactions || []).filter(
       (t: Transaction) => t && t.timestamp >= todayBounds.startMs && t.timestamp <= todayBounds.endMs && (t.stageId === 'GLAZING' || t.sourceStageId === 'GLAZING')
     );
-    if (glazingActiveFromDate === todayStr && glazingActiveToDate === todayStr && storageService.isTodayTransactionsSynced()) {
-      return localToday;
-    }
     const base = glazingLoadedTxs !== null ? glazingLoadedTxs : [];
     const mergedMap = new Map<string, Transaction>();
     base.forEach((t: Transaction) => { if (t) mergedMap.set(t.id, t); });
     localToday.forEach((t: Transaction) => { if (t) mergedMap.set(t.id, t); });
     return Array.from(mergedMap.values());
-  }, [glazingLoadedTxs, transactions, glazingActiveFromDate, glazingActiveToDate]);
+  }, [glazingLoadedTxs, transactions]);
 
   const glazingXntReport = useMemo(() => {
     if (!canViewStageXntReports) return null;
@@ -17141,6 +17246,7 @@ function GlazingView({ parts, inventory: globalInventory, transactions, onManual
       hiddenInventoryItems: storageService.getHiddenInventoryItems(),
       bom: storageService.getBOM(),
       bomV2: storageService.getBOMV2(),
+      glazingOutConfigs: storageService.getGlazingOutConfigs(),
       productionOrders: storageService.getProductionOrders(),
     });
   }, [canViewStageXntReports, glazingActiveFromDate, glazingActiveToDate, inventory, effectiveGlazingTxs, parts]);
@@ -18657,7 +18763,7 @@ function GlazingView({ parts, inventory: globalInventory, transactions, onManual
                       </div>
                     </div>
                     <p className="text-xs sm:text-sm text-gray-600 font-medium mt-1.5">
-                      Thống kê công đoạn <b>Dán Kính</b> từ <b>{glazingXntReport.fromLabel}</b> đến <b>{glazingXntReport.toLabel}</b>: Tồn cuối kỳ = Tồn đầu kỳ + Nhập trong kỳ - Xuất trong kỳ - Lỗi (NG) trong kỳ.
+                      Thống kê công đoạn <b>Dán Kính</b> từ <b>{glazingXntReport.fromLabel}</b> đến <b>{glazingXntReport.toLabel}</b>: Nhập trong kỳ (gồm nhập thủ công), Xuất trong kỳ, Lỗi (NG) và Tồn cuối kỳ.
                       {hasGlazingDraftDiff && (
                         <span className="ml-2 font-bold text-indigo-700 underline">
                           (Đã chọn nháp {glazingDraftFromDate} ➔ {glazingDraftToDate}, bấm &quot;Tải dữ liệu kỳ này&quot; để cập nhật)
@@ -18698,31 +18804,30 @@ function GlazingView({ parts, inventory: globalInventory, transactions, onManual
                 </div>
               )}
 
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 sm:gap-3.5 mt-4">
-                <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-2xs">
-                  <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-slate-600 mb-1">1. Tồn đầu kỳ</div>
-                  <div className="text-xl font-black font-mono text-slate-900">{glazingXntReport.totals.openingQty.toLocaleString('en-US')}</div>
-                  <div className="text-[10px] text-slate-500 font-medium mt-0.5">Trước {glazingXntReport.fromLabel}</div>
-                </div>
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5 mt-4">
                 <div className="bg-white p-3 rounded-xl border border-emerald-200 shadow-2xs">
-                  <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-emerald-800 mb-1">2. Nhập trong kỳ</div>
+                  <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-emerald-800 mb-1">1. Nhập trong kỳ</div>
                   <div className="text-xl font-black font-mono text-emerald-700">+{glazingXntReport.totals.inQty.toLocaleString('en-US')}</div>
                   <div className="text-[10px] text-emerald-700/80 font-medium mt-0.5">Tổng nhập vào Dán Kính</div>
                 </div>
                 <div className="bg-white p-3 rounded-xl border border-amber-200 shadow-2xs">
-                  <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-amber-800 mb-1">3. Xuất trong kỳ</div>
+                  <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-amber-800 mb-1">2. Xuất trong kỳ</div>
                   <div className="text-xl font-black font-mono text-amber-700">-{glazingXntReport.totals.outQty.toLocaleString('en-US')}</div>
                   <div className="text-[10px] text-amber-700/80 font-medium mt-0.5">Xuất chuyển DCLR / CĐ sau</div>
                 </div>
                 <div className="bg-white p-3 rounded-xl border border-rose-200 shadow-2xs">
-                  <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-rose-800 mb-1">4. Lỗi / NG trong kỳ</div>
+                  <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-rose-800 mb-1">3. Lỗi / NG trong kỳ</div>
                   <div className="text-xl font-black font-mono text-rose-700">{glazingXntReport.totals.ngQty.toLocaleString('en-US')}</div>
                   <div className="text-[10px] text-rose-700/80 font-medium mt-0.5">Phát sinh KHO_NG</div>
                 </div>
-                <div className="bg-white p-3 rounded-xl border border-blue-200 shadow-2xs col-span-2 sm:col-span-1">
-                  <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-blue-900 mb-1">5. Tồn cuối kỳ</div>
+                <div className="bg-white p-3 rounded-xl border border-blue-200 shadow-2xs">
+                  <div className="text-[10px] sm:text-xs font-black uppercase tracking-wider text-blue-900 mb-1">4. Tồn cuối kỳ</div>
                   <div className="text-xl font-black font-mono text-blue-700">{glazingXntReport.totals.closingQty.toLocaleString('en-US')}</div>
-                  <div className="text-[10px] text-blue-700/80 font-medium mt-0.5">{glazingXntReport.rows.length} mã • {glazingXntReport.transactions.length} GD</div>
+                  <div className="text-[10px] text-blue-700/80 font-medium mt-0.5">
+                    {isGlazingTodayMode
+                      ? `IN: ${glazingXntReport.totals.currInQty.toLocaleString('en-US')} • OUT: ${glazingXntReport.totals.currOutQty.toLocaleString('en-US')}`
+                      : `${glazingXntReport.rows.length} mã • ${glazingXntReport.transactions.length} GD`}
+                  </div>
                 </div>
               </div>
 
@@ -18735,11 +18840,9 @@ function GlazingView({ parts, inventory: globalInventory, transactions, onManual
                           <th className="p-2.5 pl-3">Mã linh kiện</th>
                           <th className="p-2.5">Tên linh kiện</th>
                           <th className="p-2.5 text-center">ĐVT</th>
-                          <th className="p-2.5 text-right">Tồn đầu kỳ</th>
                           <th className="p-2.5 text-right text-emerald-800">Nhập trong kỳ</th>
                           <th className="p-2.5 text-right text-amber-800">Xuất trong kỳ</th>
                           <th className="p-2.5 text-right text-rose-800">Lỗi NG</th>
-                          <th className="p-2.5 text-right text-purple-800">Điều chỉnh</th>
                           <th className="p-2.5 pr-3 text-right text-blue-900">Tồn cuối kỳ</th>
                         </tr>
                       </thead>
@@ -18750,17 +18853,15 @@ function GlazingView({ parts, inventory: globalInventory, transactions, onManual
                               <td className="p-2.5 pl-3 font-mono font-bold text-gray-900">{r.partId}</td>
                               <td className="p-2.5 text-gray-700 max-w-[240px] truncate">{r.partName}</td>
                               <td className="p-2.5 text-center text-gray-500">{r.unit}</td>
-                              <td className="p-2.5 text-right font-mono">{r.openingQty.toLocaleString('en-US')}</td>
                               <td className="p-2.5 text-right font-mono font-bold text-emerald-700">{r.inQty.toLocaleString('en-US')}</td>
                               <td className="p-2.5 text-right font-mono font-bold text-amber-700">{r.outQty.toLocaleString('en-US')}</td>
                               <td className="p-2.5 text-right font-mono font-bold text-rose-700">{r.ngQty.toLocaleString('en-US')}</td>
-                              <td className="p-2.5 text-right font-mono text-purple-700">{r.adjustQty !== 0 ? r.adjustQty.toLocaleString('en-US') : '-'}</td>
                               <td className="p-2.5 pr-3 text-right font-mono font-black text-blue-800">{r.closingQty.toLocaleString('en-US')}</td>
                             </tr>
                           ))
                         ) : (
                           <tr>
-                            <td colSpan={9} className="p-5 text-center text-gray-500 italic">
+                            <td colSpan={7} className="p-5 text-center text-gray-500 italic">
                               Không phát sinh dữ liệu Xuất - Nhập - Tồn trong quãng ngày đã chọn.
                             </td>
                           </tr>
@@ -19319,7 +19420,7 @@ function GlazingView({ parts, inventory: globalInventory, transactions, onManual
                       return;
                     }
                     try {
-                      await storageService.recordManualInbound(targetId, 'GLAZING', 'IN', qty, undefined, true);
+                      await storageService.recordManualInbound(targetId, 'GLAZING', 'IN', qty, undefined, true, undefined, true);
                       await customAlert(`Thành công! Đã thêm ${qty} tồn kho cho "${targetId}" tại Dán Kính (IN).`);
                       setShowGlazingAddModal(false);
                       setGlazingAddPartId('');

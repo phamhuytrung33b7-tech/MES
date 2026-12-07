@@ -4940,9 +4940,10 @@ export const storageService = {
     }
   },
 
-  async recordManualInbound(partId: string, stageId: StageId, location: 'IN' | 'OUT', quantity: number, poId?: string, force?: boolean, customTimestamp?: number) {
+  async recordManualInbound(partId: string, stageId: StageId, location: 'IN' | 'OUT', quantity: number, poId?: string, force?: boolean, customTimestamp?: number, isManualStockAdd?: boolean) {
     const cleanId = partId.startsWith('GLZ-OUT-') ? partId.trim().toUpperCase() : partId.split(' - ')[0].trim().toUpperCase();
-    let linkedPoId = poId;
+    const skipPoAndBom = Boolean(force || isManualStockAdd);
+    let linkedPoId = skipPoAndBom ? undefined : poId;
 
     // Auto-register part in catalog if missing (never register PO-... or REPAIR-... IDs as parts)
     if (cleanId && !cleanId.startsWith('PO-') && !cleanId.startsWith('REPAIR-')) {
@@ -4954,36 +4955,38 @@ export const storageService = {
       }
     }
 
-    // Check for required PO
+    // Check for required PO (bỏ qua khi thao tác + Thêm tồn tay)
     const pos = this.getProductionOrders();
     const partsCatalog = this.getParts();
     let poIndex = -1;
-    if (poId) {
-      poIndex = pos.findIndex(p => p.id === poId);
-    }
-    if (poIndex === -1) {
-      const matching = pos
-        .map((p, idx) => ({ p, idx }))
-        .filter(({ p }) => {
-          if (p.stageId !== stageId) return false;
-          if (p.status === 'COMPLETED' || p.status === 'PENDING_APPROVAL' || p.status === 'REJECTED') return false;
-          return isPartMatchingPO(cleanId, p.partId, partsCatalog) || isPartMatchingPO(partId, p.partId, partsCatalog);
-        });
-      if (matching.length > 0) {
-        // Enforce FIFO: sort by earliest scheduled time (plannedStartTime or createdAt)
-        matching.sort((a, b) => {
-          const timeA = a.p.plannedStartTime || a.p.createdAt || 0;
-          const timeB = b.p.plannedStartTime || b.p.createdAt || 0;
-          return timeA - timeB;
-        });
-        const unfulfilled = matching.find(({ p }) => p.producedQuantity < p.targetQuantity);
-        poIndex = unfulfilled ? unfulfilled.idx : matching[0].idx;
+    if (!skipPoAndBom) {
+      if (poId) {
+        poIndex = pos.findIndex(p => p.id === poId);
+      }
+      if (poIndex === -1) {
+        const matching = pos
+          .map((p, idx) => ({ p, idx }))
+          .filter(({ p }) => {
+            if (p.stageId !== stageId) return false;
+            if (p.status === 'COMPLETED' || p.status === 'PENDING_APPROVAL' || p.status === 'REJECTED') return false;
+            return isPartMatchingPO(cleanId, p.partId, partsCatalog) || isPartMatchingPO(partId, p.partId, partsCatalog);
+          });
+        if (matching.length > 0) {
+          // Enforce FIFO: sort by earliest scheduled time (plannedStartTime or createdAt)
+          matching.sort((a, b) => {
+            const timeA = a.p.plannedStartTime || a.p.createdAt || 0;
+            const timeB = b.p.plannedStartTime || b.p.createdAt || 0;
+            return timeA - timeB;
+          });
+          const unfulfilled = matching.find(({ p }) => p.producedQuantity < p.targetQuantity);
+          poIndex = unfulfilled ? unfulfilled.idx : matching[0].idx;
+        }
       }
     }
       
-    const currentPoId = poIndex !== -1 ? pos[poIndex].id : poId;
+    const currentPoId = !skipPoAndBom ? (poIndex !== -1 ? pos[poIndex].id : poId) : undefined;
     const manualLockKey = `${stageId}::${location}::${currentPoId || cleanId}`;
-    if (!force && inFlightManualInboundKeys.has(manualLockKey)) {
+    if (!skipPoAndBom && inFlightManualInboundKeys.has(manualLockKey)) {
       throw new Error('DUPLICATE_SUBMIT:Giao dịch nhập kho cho PO/linh kiện này đang được xử lý. Vui lòng chờ giây lát, không bấm trùng liên tiếp!');
     }
 
@@ -4995,7 +4998,7 @@ export const storageService = {
       const originalPartId = (std(finalPartId) !== std(cleanId)) ? cleanId : undefined;
 
       // Đối soát dữ liệu mới nhất từ local + Supabase (khi online & không force) để chặn bấm trùng STAGE_IN liên tiếp và lệch giữa các máy
-      if (!force && currentPoId) {
+      if (!skipPoAndBom && currentPoId) {
         const localStageInTxs = this.getTransactions().filter(
           tx => tx.type === 'STAGE_IN' && tx.stageId === stageId && tx.location === location && tx.poId === currentPoId
         );
@@ -5109,10 +5112,8 @@ export const storageService = {
       }
 
       // Apply BOM logic if entering into OUT (Production result)
-      if (location === 'OUT') {
-        if (!force) {
-          this.applyBOMDeduction(cleanId, stageId, quantity, currentPoId);
-        }
+      if (location === 'OUT' && !skipPoAndBom) {
+        this.applyBOMDeduction(cleanId, stageId, quantity, currentPoId);
 
         // Update PO progress
         if (poIndex !== -1) {
@@ -5155,7 +5156,7 @@ export const storageService = {
         stageId,
         location, // Store the target location (IN/OUT)
         timestamp: nowTs,
-        qrData: 'MANUAL_ENTRY',
+        qrData: skipPoAndBom ? 'MANUAL_STOCK_ADD' : 'MANUAL_ENTRY',
         poId: linkedPoId
       };
       transactions.unshift(newTransaction);
