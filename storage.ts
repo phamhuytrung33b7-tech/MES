@@ -53,6 +53,9 @@ const STORAGE_KEYS = {
 // In-memory cache to eliminate redundant reads & preserve Free tier egress
 const cache: Record<string, any> = {};
 const effectivePartIdCache = new Map<string, string>();
+const inFlightManualInboundKeys = new Set<string>();
+const inFlightStageInKeys = new Set<string>();
+const DUPLICATE_STAGE_IN_COOLDOWN_MS = 90 * 1000;
 
 // Supabase sync state & listeners
 let isSyncing = false;
@@ -4219,6 +4222,12 @@ export const storageService = {
       throw new Error('Mã QR không hợp lệ');
     }
     const cleanQrData = qrData.trim();
+    const stageInLockKey = `${currentStageId}::${cleanQrData}`;
+    if (inFlightStageInKeys.has(stageInLockKey)) {
+      throw new Error('DUPLICATE_SUBMIT:Mã QR này đang được xử lý nhập kho. Vui lòng chờ giây lát, không bấm trùng liên tiếp!');
+    }
+    inFlightStageInKeys.add(stageInLockKey);
+    try {
     const parts = cleanQrData.split('|');
     if (parts.length < 5) {
       throw new Error('Định dạng mã QR không hợp lệ hoặc không phải mã xuất kho OUT.');
@@ -4445,9 +4454,46 @@ export const storageService = {
 
       if (targetPo) {
         const latestTransactions = this.getTransactions();
-        const alreadyInbound = latestTransactions
-          .filter(tx => tx.type === 'STAGE_IN' && tx.stageId === currentStageId && (tx.poId === targetPo.id || (targetPo.masterPoId && tx.poId && pos.find(p => p.id === tx.poId)?.masterPoId === targetPo.masterPoId && (tx.partId.toUpperCase() === finalPartId.toUpperCase() || tx.partId.toUpperCase() === partId.toUpperCase()))))
-          .reduce((sum, tx) => sum + tx.quantity, 0);
+        const relatedPoIds = new Set<string>([targetPo.id]);
+        if (targetPo.masterPoId) {
+          pos.forEach(p => {
+            if (p.masterPoId === targetPo!.masterPoId) relatedPoIds.add(p.id);
+          });
+        }
+
+        const localMatches = latestTransactions.filter(tx =>
+          tx.type === 'STAGE_IN' &&
+          tx.stageId === currentStageId &&
+          (tx.poId === targetPo!.id || (targetPo!.masterPoId && tx.poId && relatedPoIds.has(tx.poId) && (tx.partId.toUpperCase() === finalPartId.toUpperCase() || tx.partId.toUpperCase() === partId.toUpperCase())))
+        );
+
+        const mergedById = new Map<string, number>();
+        localMatches.forEach(tx => mergedById.set(tx.id, Number(tx.quantity || 0)));
+
+        if (isSupabaseConfigured && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+          try {
+            const { data: remotePoTxs, error: remotePoErr } = await supabase
+              .from('wip_transactions')
+              .select('id, quantity, part_id, po_id')
+              .eq('stage_id', currentStageId)
+              .eq('type', 'STAGE_IN')
+              .in('po_id', Array.from(relatedPoIds))
+              .limit(500);
+            if (!remotePoErr && Array.isArray(remotePoTxs)) {
+              remotePoTxs.forEach((r: any) => {
+                const matchesTarget = r.po_id === targetPo!.id ||
+                  (r.part_id && (String(r.part_id).toUpperCase() === finalPartId.toUpperCase() || String(r.part_id).toUpperCase() === partId.toUpperCase()));
+                if (matchesTarget && r.id) {
+                  mergedById.set(r.id, Number(r.quantity || 0));
+                }
+              });
+            }
+          } catch (cloudPoErr) {
+            quietWarn('recordStageInPoCloudCheck', 'Không thể đối soát tiến độ PO trên máy chủ (fallback local):', cloudPoErr);
+          }
+        }
+
+        const alreadyInbound = Array.from(mergedById.values()).reduce((sum, q) => sum + q, 0);
 
         const nextInbound = alreadyInbound + quantity;
         if (nextInbound > targetPo.targetQuantity) {
@@ -4547,6 +4593,9 @@ export const storageService = {
     }
     
     return newTransaction;
+    } finally {
+      inFlightStageInKeys.delete(stageInLockKey);
+    }
   },
 
   async recordManualInbound(partId: string, stageId: StageId, location: 'IN' | 'OUT', quantity: number, poId?: string, force?: boolean, customTimestamp?: number) {
@@ -4591,97 +4640,194 @@ export const storageService = {
     }
       
     const currentPoId = poIndex !== -1 ? pos[poIndex].id : poId;
+    const manualLockKey = `${stageId}::${location}::${currentPoId || cleanId}`;
+    if (!force && inFlightManualInboundKeys.has(manualLockKey)) {
+      throw new Error('DUPLICATE_SUBMIT:Giao dịch nhập kho cho PO/linh kiện này đang được xử lý. Vui lòng chờ giây lát, không bấm trùng liên tiếp!');
+    }
 
-    // Apply BOM logic if entering into OUT (Production result)
-    if (location === 'OUT') {
-      // Validate PO limit BEFORE deducting BOM and saving anything (STRICT: Never allow exceeding PO limit unless forced by admin)
-      if (!force && poIndex !== -1) {
-        const po = pos[poIndex];
-        const nextProd = po.producedQuantity + quantity;
-        if (nextProd > po.targetQuantity) {
-          const maxRemaining = Math.max(0, po.targetQuantity - po.producedQuantity);
-          const stageName = STAGES.find(s => s.id === stageId)?.name || stageId;
-          const partObj = this.getParts().find(p => p.id.toUpperCase() === cleanId.toUpperCase() || p.name.toUpperCase() === cleanId.toUpperCase());
-          const partDisplayName = partObj?.name || cleanId;
-          throw new Error(`OVER_PO:Số lượng thêm vào (${nextProd}) sẽ vượt quá mục tiêu PO (${po.targetQuantity}) cho ${partDisplayName} tại ${stageName} (Hiện đã làm ${po.producedQuantity}, còn lại ${maxRemaining}).\n\nHệ thống KHÔNG cho phép nhập vượt quá PO!`);
-        }
-      }
+    inFlightManualInboundKeys.add(manualLockKey);
+    try {
+      const nowTs = customTimestamp || Date.now();
+      const finalPartId = this.getEffectivePartId(cleanId, stageId, currentPoId);
+      const std = (s: string) => s ? s.normalize('NFC').trim().toUpperCase() : '';
+      const originalPartId = (std(finalPartId) !== std(cleanId)) ? cleanId : undefined;
 
-      if (!force) {
-        this.applyBOMDeduction(cleanId, stageId, quantity, currentPoId);
-      }
+      // Đối soát dữ liệu mới nhất từ local + Supabase (khi online & không force) để chặn bấm trùng STAGE_IN liên tiếp và lệch giữa các máy
+      if (!force && currentPoId) {
+        const localStageInTxs = this.getTransactions().filter(
+          tx => tx.type === 'STAGE_IN' && tx.stageId === stageId && tx.location === location && tx.poId === currentPoId
+        );
+        const mergedTxMap = new Map<string, { id: string; partId: string; originalPartId?: string; quantity: number; timestamp: number }>();
+        localStageInTxs.forEach(tx => {
+          mergedTxMap.set(tx.id, {
+            id: tx.id,
+            partId: tx.partId || '',
+            originalPartId: tx.originalPartId,
+            quantity: Number(tx.quantity || 0),
+            timestamp: Number(tx.timestamp || 0)
+          });
+        });
 
-      // Update PO progress
-      if (poIndex !== -1) {
-        const po = pos[poIndex];
-        po.producedQuantity += quantity;
-        const isProduced = po.producedQuantity >= po.targetQuantity;
-        const isExported = (po.exportedQuantity || 0) >= po.targetQuantity;
-        po.status = (isProduced && isExported) ? 'COMPLETED' : 'IN_PROGRESS';
-        linkedPoId = po.id;
+        let cloudPoProduced = 0;
+        let cloudPoTarget: number | null = null;
+        if (isSupabaseConfigured && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+          try {
+            const [poRes, txRes] = await Promise.all([
+              supabase
+                .from('production_orders')
+                .select('id, target_quantity, produced_quantity, status')
+                .eq('id', currentPoId)
+                .limit(1),
+              supabase
+                .from('wip_transactions')
+                .select('id, part_id, original_part_id, quantity, timestamp')
+                .eq('po_id', currentPoId)
+                .eq('stage_id', stageId)
+                .eq('location', location)
+                .eq('type', 'STAGE_IN')
+                .order('timestamp', { ascending: false })
+                .limit(500)
+            ]);
 
-        // Check if all sub-POs for this master are completed
-        if (po.masterPoId) {
-          const masterPo = pos.find(p => p.id === po.masterPoId);
-          if (masterPo) {
-            const otherSubs = pos.filter(p => p.masterPoId === po.masterPoId && p.id !== po.id);
-            const allSubsCompleted = po.status === 'COMPLETED' && otherSubs.every(s => s.status === 'COMPLETED');
-            if (allSubsCompleted) {
-              masterPo.status = 'COMPLETED';
-            } else {
-              masterPo.status = 'IN_PROGRESS';
+            if (!poRes?.error && Array.isArray(poRes?.data) && poRes.data.length > 0) {
+              cloudPoProduced = Number(poRes.data[0].produced_quantity || 0);
+              if (poRes.data[0].target_quantity != null) {
+                cloudPoTarget = Number(poRes.data[0].target_quantity);
+              }
             }
+            if (!txRes?.error && Array.isArray(txRes?.data)) {
+              txRes.data.forEach((r: any) => {
+                if (!r?.id) return;
+                mergedTxMap.set(r.id, {
+                  id: r.id,
+                  partId: r.part_id || '',
+                  originalPartId: r.original_part_id || undefined,
+                  quantity: Number(r.quantity || 0),
+                  timestamp: Number(r.timestamp || 0)
+                });
+              });
+            }
+          } catch (cloudCheckErr) {
+            quietWarn('recordManualInboundCloudCheck', 'Không thể đối soát PO trên máy chủ (fallback local):', cloudCheckErr);
           }
         }
 
-        this.saveProductionOrders(pos);
-        const masterPo = po.masterPoId ? pos.find(p => p.id === po.masterPoId) : undefined;
-        persistProductionOrdersToSupabase([po, masterPo].filter(Boolean) as ProductionOrder[]);
-      }
-    } else if (location === 'IN') {
-      // Validate PO limit for IN (Never allow exceeding PO limit at any stage unless forced)
-      if (!force && poIndex !== -1) {
-        const po = pos[poIndex];
-        const transactions = this.getTransactions();
-        const alreadyIn = transactions
-          .filter(tx => tx.type === 'STAGE_IN' && tx.stageId === stageId && tx.poId === po.id && tx.location === 'IN')
-          .reduce((sum, tx) => sum + tx.quantity, 0);
-        const nextIn = alreadyIn + quantity;
-        if (nextIn > po.targetQuantity) {
-          const maxRemaining = Math.max(0, po.targetQuantity - alreadyIn);
-          const stageName = STAGES.find(s => s.id === stageId)?.name || stageId;
-          const partObj = this.getParts().find(p => p.id.toUpperCase() === cleanId.toUpperCase() || p.name.toUpperCase() === cleanId.toUpperCase());
-          const partDisplayName = partObj?.name || cleanId;
-          throw new Error(`OVER_PO:Số lượng nhập kho IN (${nextIn}) sẽ vượt quá số lượng mục tiêu của PO [${po.id}] (${po.targetQuantity}) cho ${partDisplayName} tại ${stageName} (Hiện đã nhập ${alreadyIn}, còn lại ${maxRemaining}).\n\nHệ thống KHÔNG cho phép nhập vượt quá PO!`);
+        const mergedStageInTxs = Array.from(mergedTxMap.values()).sort((a, b) => b.timestamp - a.timestamp);
+        const latestTx = mergedStageInTxs[0];
+        if (latestTx && latestTx.timestamp > 0) {
+          const elapsedMs = nowTs - latestTx.timestamp;
+          const isSameQty = Math.abs(latestTx.quantity - quantity) < 1e-6;
+          const isSamePart =
+            std(latestTx.partId) === std(finalPartId) ||
+            std(latestTx.partId) === std(cleanId) ||
+            (latestTx.originalPartId && std(latestTx.originalPartId) === std(cleanId)) ||
+            isPartMatchingPO(latestTx.partId, cleanId, partsCatalog) ||
+            isPartMatchingPO(latestTx.partId, finalPartId, partsCatalog);
+
+          if (elapsedMs >= 0 && elapsedMs <= DUPLICATE_STAGE_IN_COOLDOWN_MS && isSameQty && isSamePart) {
+            const elapsedSec = Math.max(1, Math.round(elapsedMs / 1000));
+            const timeStr = format(latestTx.timestamp, 'HH:mm:ss dd/MM');
+            throw new Error(
+              `DUPLICATE_STAGE_IN:Lệnh PO [${currentPoId}] vừa được ghi nhận nhập kho ${quantity} cách đây ${elapsedSec} giây (lúc ${timeStr}). Hệ thống chặn ghi nhận trùng 2 lần STAGE_IN liên tiếp cùng số lượng trong vòng 90 giây!`
+            );
+          }
+        }
+
+        if (poIndex !== -1) {
+          const po = pos[poIndex];
+          const effectiveTargetQty = cloudPoTarget !== null ? cloudPoTarget : po.targetQuantity;
+          const mergedStageInSum = mergedStageInTxs.reduce((sum, tx) => sum + tx.quantity, 0);
+
+          if (location === 'OUT') {
+            const actualProduced = Math.max(po.producedQuantity || 0, cloudPoProduced, mergedStageInSum);
+            if (actualProduced > (po.producedQuantity || 0)) {
+              po.producedQuantity = actualProduced;
+              this.saveProductionOrders(pos);
+            }
+            const nextProd = actualProduced + quantity;
+            if (nextProd > effectiveTargetQty) {
+              const maxRemaining = Math.max(0, effectiveTargetQty - actualProduced);
+              const stageName = STAGES.find(s => s.id === stageId)?.name || stageId;
+              const partObj = partsCatalog.find(p => p.id.toUpperCase() === cleanId.toUpperCase() || p.name.toUpperCase() === cleanId.toUpperCase());
+              const partDisplayName = partObj?.name || cleanId;
+              throw new Error(`OVER_PO:Số lượng thêm vào (${nextProd}) sẽ vượt quá mục tiêu PO (${effectiveTargetQty}) cho ${partDisplayName} tại ${stageName} (Hiện đã làm ${actualProduced}, còn lại ${maxRemaining}).\n\nHệ thống KHÔNG cho phép nhập vượt quá PO!`);
+            }
+          } else if (location === 'IN') {
+            const alreadyIn = mergedStageInSum;
+            const nextIn = alreadyIn + quantity;
+            if (nextIn > effectiveTargetQty) {
+              const maxRemaining = Math.max(0, effectiveTargetQty - alreadyIn);
+              const stageName = STAGES.find(s => s.id === stageId)?.name || stageId;
+              const partObj = partsCatalog.find(p => p.id.toUpperCase() === cleanId.toUpperCase() || p.name.toUpperCase() === cleanId.toUpperCase());
+              const partDisplayName = partObj?.name || cleanId;
+              throw new Error(`OVER_PO:Số lượng nhập kho IN (${nextIn}) sẽ vượt quá số lượng mục tiêu của PO [${po.id}] (${effectiveTargetQty}) cho ${partDisplayName} tại ${stageName} (Hiện đã nhập ${alreadyIn}, còn lại ${maxRemaining}).\n\nHệ thống KHÔNG cho phép nhập vượt quá PO!`);
+            }
+          }
         }
       }
+
+      // Apply BOM logic if entering into OUT (Production result)
+      if (location === 'OUT') {
+        if (!force) {
+          this.applyBOMDeduction(cleanId, stageId, quantity, currentPoId);
+        }
+
+        // Update PO progress
+        if (poIndex !== -1) {
+          const po = pos[poIndex];
+          po.producedQuantity += quantity;
+          const isProduced = po.producedQuantity >= po.targetQuantity;
+          const isExported = (po.exportedQuantity || 0) >= po.targetQuantity;
+          po.status = (isProduced && isExported) ? 'COMPLETED' : 'IN_PROGRESS';
+          linkedPoId = po.id;
+
+          // Check if all sub-POs for this master are completed
+          if (po.masterPoId) {
+            const masterPo = pos.find(p => p.id === po.masterPoId);
+            if (masterPo) {
+              const otherSubs = pos.filter(p => p.masterPoId === po.masterPoId && p.id !== po.id);
+              const allSubsCompleted = po.status === 'COMPLETED' && otherSubs.every(s => s.status === 'COMPLETED');
+              if (allSubsCompleted) {
+                masterPo.status = 'COMPLETED';
+              } else {
+                masterPo.status = 'IN_PROGRESS';
+              }
+            }
+          }
+
+          this.saveProductionOrders(pos);
+          const masterPo = po.masterPoId ? pos.find(p => p.id === po.masterPoId) : undefined;
+          await persistProductionOrdersToSupabase([po, masterPo].filter(Boolean) as ProductionOrder[]);
+        }
+      }
+
+      await this.updateInventory(finalPartId, stageId, location, quantity, originalPartId);
+      
+      const transactions = this.getTransactions();
+      const newTransaction: Transaction = {
+        id: Math.random().toString(36).substring(2, 12).toUpperCase(),
+        type: 'STAGE_IN',
+        partId: finalPartId,
+        originalPartId: originalPartId,
+        quantity,
+        stageId,
+        location, // Store the target location (IN/OUT)
+        timestamp: nowTs,
+        qrData: 'MANUAL_ENTRY',
+        poId: linkedPoId
+      };
+      transactions.unshift(newTransaction);
+      this.saveTransactions(transactions);
+
+      if (isSupabaseConfigured && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        pendingTxs = pendingTxs.filter(t => t.id !== newTransaction.id);
+        await persistTransactionsToSupabase([newTransaction]);
+      }
+
+      return newTransaction;
+    } finally {
+      inFlightManualInboundKeys.delete(manualLockKey);
     }
-
-    // Part Transformation Logic
-    const finalPartId = this.getEffectivePartId(cleanId, stageId, currentPoId);
-    
-    const std = (s: string) => s ? s.normalize('NFC').trim().toUpperCase() : '';
-    const originalPartId = (std(finalPartId) !== std(cleanId)) ? cleanId : undefined;
-
-    await this.updateInventory(finalPartId, stageId, location, quantity, originalPartId);
-    
-    const transactions = this.getTransactions();
-    const newTransaction: Transaction = {
-      id: Math.random().toString(36).substring(2, 12).toUpperCase(),
-      type: 'STAGE_IN',
-      partId: finalPartId,
-      originalPartId: originalPartId,
-      quantity,
-      stageId,
-      location, // Store the target location (IN/OUT)
-      timestamp: customTimestamp || Date.now(),
-      qrData: 'MANUAL_ENTRY',
-      poId: linkedPoId
-    };
-    transactions.unshift(newTransaction);
-    this.saveTransactions(transactions);
-
-    return newTransaction;
   },
 
   getInventoryAtStage(stageId: StageId) {

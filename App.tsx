@@ -1265,7 +1265,8 @@ export default function App() {
       refreshData();
       return res;
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Đã xảy ra lỗi');
+      const rawMsg = err instanceof Error ? err.message : 'Đã xảy ra lỗi';
+      setError(rawMsg.replace(/^(OVER_PO|DUPLICATE_STAGE_IN|DUPLICATE_SUBMIT):/, ''));
       throw err;
     }
   };
@@ -5241,6 +5242,8 @@ function LabelHistoryView({
   const [password, setPassword] = useState("");
   const [selectedLabel, setSelectedLabel] = useState<Transaction | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [isInboundSubmitting, setIsInboundSubmitting] = useState(false);
+  const inboundSubmittingRef = useRef(false);
   const getPastDateStr = (days: number) => {
     const d = new Date();
     d.setDate(d.getDate() - days);
@@ -5391,6 +5394,7 @@ function LabelHistoryView({
   };
 
   const handleManualInbound = async () => {
+    if (inboundSubmittingRef.current) return;
     const activeUser = currentUser || storageService.getCurrentUser();
     const canInstantInbound = activeUser?.role === 'ADMIN' || Boolean(activeUser?.canInstantInboundQR);
     if (canInstantInbound || storageService.verifyAdminPassword(password, activeUser)) {
@@ -5404,6 +5408,8 @@ function LabelHistoryView({
             return;
           }
           
+          inboundSubmittingRef.current = true;
+          setIsInboundSubmitting(true);
           try {
             await onManualInboundQR(label.qrData || label.id, targetStageId);
             // Update labels status locally
@@ -5416,7 +5422,11 @@ function LabelHistoryView({
             setPassword("");
             alert('Đã nhập kho tức thì thành công!');
           } catch (err: any) {
-            alert(err.message || 'Đã xảy ra lỗi khi nhập kho');
+            const msg = (err?.message || 'Đã xảy ra lỗi khi nhập kho').replace(/^(OVER_PO|DUPLICATE_STAGE_IN|DUPLICATE_SUBMIT):/, '');
+            alert(msg);
+          } finally {
+            inboundSubmittingRef.current = false;
+            setIsInboundSubmitting(false);
           }
         }
       }
@@ -6155,17 +6165,18 @@ function LabelHistoryView({
 
                 <div className="flex gap-3 pt-2">
                   <button 
-                    onClick={() => { setShowInboundModal(null); setPassword(''); }}
-                    className="flex-1 py-4 bg-gray-100 rounded-lg font-bold text-sm uppercase hover:bg-gray-200 transition-all"
+                    onClick={() => { if (!isInboundSubmitting) { setShowInboundModal(null); setPassword(''); } }}
+                    disabled={isInboundSubmitting}
+                    className="flex-1 py-4 bg-gray-100 rounded-lg font-bold text-sm uppercase hover:bg-gray-200 transition-all disabled:opacity-50"
                   >
                     Hủy bỏ
                   </button>
                   <button 
                     onClick={handleManualInbound}
-                    disabled={!canInstantInbound && !password}
+                    disabled={isInboundSubmitting || (!canInstantInbound && !password)}
                     className="flex-1 py-4 bg-green-600 text-white rounded-lg font-bold text-sm uppercase hover:bg-green-700 transition-all shadow-lg disabled:opacity-50"
                   >
-                    Xác nhận nhập kho
+                    {isInboundSubmitting ? 'Đang xử lý...' : 'Xác nhận nhập kho'}
                   </button>
                 </div>
               </motion.div>
@@ -8806,15 +8817,19 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       return s;
     };
 
-    // Quét giao dịch 35 ngày qua
+    // Quét giao dịch 35 ngày qua (chuẩn hóa theo canonicalPartId khớp 100% với Sheet 2 & Sheet 3)
     recent35DaysTxs.forEach(t => {
+      if (!t.timestamp) return;
       if (!isLaserLevel2Part(t.partId)) return;
+
+      const partObj = findCatalogPart(t.partId);
+      const canonicalPartId = partObj?.id || t.partId;
 
       // Linh kiện hoàn thành cắt và nhập vào KHO_OUT Cắt Laser
       const isProducedAtLaser = t.stageId === 'LASER' && t.location === 'OUT' && t.type === 'STAGE_IN';
 
       if (isProducedAtLaser) {
-        const stats = getOrInitStats(t.partId, t.originalPartId);
+        const stats = getOrInitStats(canonicalPartId, t.originalPartId);
         stats.producedTxsQty += (t.quantity || 0);
       }
 
@@ -8832,31 +8847,21 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       );
 
       if (isExportedFromLaserOut) {
-        const stats = getOrInitStats(t.partId, t.originalPartId);
+        const stats = getOrInitStats(canonicalPartId, t.originalPartId);
         stats.exportedTxsQty += (t.quantity || 0);
       }
     });
 
-    // Quét tồn kho hiện tại tại kho OUT Cắt Laser (chỉ linh kiện Bậc 2 Cắt Laser)
+    // Quét tồn kho hiện tại tại kho OUT Cắt Laser (chỉ bổ sung cột Tồn OUT hiện tại, không kéo thêm mã ngoài 35 ngày)
     inventory.forEach(item => {
       if (item.stageId === 'LASER' && item.location === 'OUT' && item.quantity > 0 && isLaserLevel2Part(item.partId)) {
-        const stats = getOrInitStats(item.partId, item.originalPartId);
+        const canonicalPartId = findCatalogPart(item.partId)?.id || item.partId;
+        const stats = getOrInitStats(canonicalPartId, item.originalPartId);
         stats.currentStockQty += item.quantity;
       }
     });
 
-    // Quét các Lệnh sản xuất Cắt Laser (chỉ linh kiện Bậc 2 Cắt Laser)
-    productionOrders.forEach(po => {
-      if (po.partId && isLaserLevel2Part(po.partId)) {
-        const poProduced = po.producedQuantity || 0;
-        if (poProduced > 0) {
-          const stats = getOrInitStats(po.partId);
-          stats.poProducedQty = Math.max(stats.poProducedQty, poProduced);
-        }
-      }
-    });
-
-    // Bóc tách chi tiết từng linh kiện Bậc 2 đã từng xuất hiện ở kho OUT Cắt Laser
+    // Bóc tách chi tiết từng linh kiện Bậc 2 phát sinh giao dịch tại kho OUT Cắt Laser trong 35 ngày qua
     const outDetails = Array.from(partStatsMap.entries())
       .filter(([partId]) => isLaserLevel2Part(partId))
       .map(([partId, stats]) => {
@@ -8867,11 +8872,8 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
         const parentSheetId = bomDef?.parentPartId || '';
         const parentPart = parts.find(p => p.id === parentSheetId);
 
-        // Số lượng tích lũy đạt trong 35 ngày:
-        // Ưu tiên số lượng ghi nhận sản xuất thực tế (producedTxsQty). Nếu chưa có giao dịch sản xuất riêng, dùng tổng (đã xuất + còn tồn)
-        const effectiveQty = stats.producedTxsQty > 0
-          ? stats.producedTxsQty
-          : Math.max(stats.exportedTxsQty + stats.currentStockQty, stats.currentStockQty, stats.poProducedQty);
+        // Số lượng tích lũy đạt trong 35 ngày lấy thuần túy từ giao dịch STAGE_IN trong 35 ngày (khớp 100% Sheet 2 & Sheet 3)
+        const effectiveQty = stats.producedTxsQty;
 
         const itemGoodWeight = effectiveQty * compWeightPerUnit;
         const itemBomScrapWeight = effectiveQty * scrapWeightPerUnit;
@@ -8882,7 +8884,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
           partId: partObj?.id || partId,
           partName: partObj?.name || partId,
           originalPartId: stats.originalPartId,
-          quantity: effectiveQty, // Tổng SL đã từng xuất hiện / sản xuất trong 35 ngày
+          quantity: effectiveQty, // Tổng SL đã sản xuất trong 35 ngày
           producedTxsQty: stats.producedTxsQty,
           exportedTxsQty: stats.exportedTxsQty,
           currentStockQty: stats.currentStockQty,
@@ -8898,7 +8900,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
           hasBOM: !!bomDef,
         };
       })
-      .filter(d => d.quantity > 0 && !isInvalidPoId(d.partId) && !isInvalidPoId(d.partName));
+      .filter(d => (d.quantity > 0 || (d.exportedTxsQty || 0) > 0) && !isInvalidPoId(d.partId) && !isInvalidPoId(d.partName));
 
     // 2. TẬP HỢP HÀNG LỖI / PHẾ NG CẮT LASER (Đồng bộ chuẩn xác với KHO_NG Cắt Laser):
     // Ưu tiên trực tiếp dữ liệu từ KHO_NG (tồn kho DEFECT hiện tại tại LASER) để khớp 100% với giao diện KHO_NG (Ảnh 3)
@@ -13582,6 +13584,8 @@ function WeldingInboundView({ parts, onManualInbound, setDefectModal, production
   const [selectedPoId, setSelectedPoId] = useState<string>("");
   const [poTab, setPoTab] = useState<'STANDARD' | 'RMA' | 'ODD' | 'REPAIR'>('STANDARD');
   const [lastScanned, setLastScanned] = useState<any>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
 
   const selectedStage = 'WELDING';
   const targetLocation = 'OUT';
@@ -13803,11 +13807,14 @@ function WeldingInboundView({ parts, onManualInbound, setDefectModal, production
 
   const handleManualSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     if (isOverPo) {
       alert(`Số lượng nhập kho (${manualQty}) sẽ vượt quá số lượng mục tiêu của PO [${selectedPo?.id}] (${selectedPo?.targetQuantity}).\nHiện đã làm: ${selectedPo?.producedQuantity}.\nHệ thống KHÔNG cho phép nhập vượt quá PO!`);
       return;
     }
     if (manualPart && manualQty > 0) {
+      submittingRef.current = true;
+      setIsSubmitting(true);
       try {
         const part = parts.find((p: any) => p.id === manualPart);
         await onManualInbound(manualPart, selectedStage, 'OUT', manualQty, selectedPoId);
@@ -13823,15 +13830,19 @@ function WeldingInboundView({ parts, onManualInbound, setDefectModal, production
         setManualQty(0);
       } catch (err) {
         const part = parts.find((p: any) => p.id === manualPart);
+        const rawErr = err instanceof Error ? err.message : 'Lỗi không xác định';
         setLastScanned({
           partId: getProcessValue(manualPart, part, selectedStage, 'OUT'),
           quantity: manualQty,
           partName: getProcessValue(part?.name, part, selectedStage, 'OUT'),
           status: 'error',
           isManual: true,
-          errorMsg: err instanceof Error ? err.message : 'Lỗi không xác định',
+          errorMsg: rawErr.replace(/^(OVER_PO|DUPLICATE_STAGE_IN|DUPLICATE_SUBMIT):/, ''),
           location: 'OUT'
         });
+      } finally {
+        submittingRef.current = false;
+        setIsSubmitting(false);
       }
     }
   };
@@ -13984,16 +13995,16 @@ function WeldingInboundView({ parts, onManualInbound, setDefectModal, production
           ) : (
             <button 
               type="submit"
-              disabled={!selectedPoId || isOverPo || !manualPart || manualQty <= 0}
+              disabled={isSubmitting || !selectedPoId || isOverPo || !manualPart || manualQty <= 0}
               className={cn(
                 "w-full py-6 rounded-xl font-bold uppercase tracking-widest flex items-center justify-center gap-4 active:scale-[0.98] transition-all shadow-lg text-xl",
-                (!selectedPoId || isOverPo || !manualPart || manualQty <= 0) 
+                (isSubmitting || !selectedPoId || isOverPo || !manualPart || manualQty <= 0) 
                   ? "bg-gray-300 text-gray-500 cursor-not-allowed" 
                   : "bg-blue-600 text-white hover:bg-blue-700 shadow-blue-200"
               )}
             >
               <CheckCircle2 size={28} />
-              Xác nhận nhập kho Hàn
+              {isSubmitting ? 'Đang ghi nhận...' : 'Xác nhận nhập kho Hàn'}
             </button>
           )}
         </form>
@@ -14098,6 +14109,8 @@ function LaserInboundView({ parts, onManualInbound, setDefectModal, productionOr
   const [selectedPoId, setSelectedPoId] = useState<string>("");
   const [poTab, setPoTab] = useState<'STANDARD' | 'RMA' | 'ODD' | 'REPAIR'>('STANDARD');
   const [lastScanned, setLastScanned] = useState<any>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
 
   const selectedStage = 'LASER';
 
@@ -14318,11 +14331,14 @@ function LaserInboundView({ parts, onManualInbound, setDefectModal, productionOr
 
   const handleManualSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     if (isOverPo) {
       alert(`Số lượng nhập kho Laser (${manualQty}) sẽ vượt quá số lượng mục tiêu của PO [${selectedPo?.id}] (${selectedPo?.targetQuantity}).\nHiện đã làm: ${selectedPo?.producedQuantity}.\nHệ thống KHÔNG cho phép nhập vượt quá PO!`);
       return;
     }
     if (manualPart && manualQty > 0) {
+      submittingRef.current = true;
+      setIsSubmitting(true);
       try {
         const part = parts.find((p: any) => p.id === manualPart);
         await onManualInbound(manualPart, selectedStage, targetLocation, manualQty, selectedPoId);
@@ -14337,14 +14353,18 @@ function LaserInboundView({ parts, onManualInbound, setDefectModal, productionOr
         setManualQty(0);
       } catch (err) {
         const part = parts.find((p: any) => p.id === manualPart);
+        const rawErr = err instanceof Error ? err.message : 'Lỗi không xác định';
         setLastScanned({
           partId: getProcessValue(manualPart, part, selectedStage, targetLocation),
           quantity: manualQty,
           partName: getProcessValue(part?.name, part, selectedStage, targetLocation),
           status: 'error',
           isManual: true,
-          errorMsg: err instanceof Error ? err.message : 'Lỗi không xác định'
+          errorMsg: rawErr.replace(/^(OVER_PO|DUPLICATE_STAGE_IN|DUPLICATE_SUBMIT):/, '')
         });
+      } finally {
+        submittingRef.current = false;
+        setIsSubmitting(false);
       }
     }
   };
@@ -14514,16 +14534,16 @@ function LaserInboundView({ parts, onManualInbound, setDefectModal, productionOr
           ) : (
             <button 
               type="submit"
-              disabled={(targetLocation === 'OUT' && !selectedPoId) || isOverPo}
+              disabled={isSubmitting || (targetLocation === 'OUT' && !selectedPoId) || isOverPo || !manualPart || manualQty <= 0}
               className={cn(
                 "w-full py-6 rounded-xl font-bold uppercase tracking-widest flex items-center justify-center gap-4 active:scale-[0.98] transition-all shadow-lg text-xl",
-                ((targetLocation === 'OUT' && !selectedPoId) || isOverPo)
+                (isSubmitting || (targetLocation === 'OUT' && !selectedPoId) || isOverPo || !manualPart || manualQty <= 0)
                   ? "bg-gray-300 text-gray-500 cursor-not-allowed"
                   : "bg-blue-600 text-white hover:bg-blue-700 shadow-blue-200"
               )}
             >
               <CheckCircle2 size={28} />
-              Xác nhận nhập kho Laser
+              {isSubmitting ? 'Đang ghi nhận...' : 'Xác nhận nhập kho Laser'}
             </button>
           )}
         </form>
@@ -17864,6 +17884,7 @@ function InboundView({ selectedStage, setSelectedStage, onScanSuccess, parts, se
   const [lastScanned, setLastScanned] = useState<any>(null);
   const [isCameraOpen, setIsCameraOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const isProcessingQrRef = useRef(false);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -17871,6 +17892,7 @@ function InboundView({ selectedStage, setSelectedStage, onScanSuccess, parts, se
 
   const handleScanSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isProcessingQrRef.current) return;
     if (scanInput.trim()) {
       const input = scanInput.trim();
       setScanInput('');
@@ -17879,6 +17901,8 @@ function InboundView({ selectedStage, setSelectedStage, onScanSuccess, parts, se
   };
 
   const processQrCodeInput = async (input: string, rethrowOnError: boolean = false) => {
+    if (isProcessingQrRef.current) return;
+    isProcessingQrRef.current = true;
     const qrParts = input.split('|');
     
     try {
@@ -17919,6 +17943,8 @@ function InboundView({ selectedStage, setSelectedStage, onScanSuccess, parts, se
       if (rethrowOnError) {
         throw err;
       }
+    } finally {
+      isProcessingQrRef.current = false;
     }
   };
 
