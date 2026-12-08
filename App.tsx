@@ -8537,34 +8537,11 @@ function computeStageXntReport({
     const currInQty = round4(s.currInQty);
     const currOutQty = round4(s.currOutQty);
     const currTotalQty = round4(currInQty + currOutQty);
-    let inQty = round4(s.inQty);
+    const inQty = round4(s.inQty);
     const outQty = round4(s.outQty);
     const ngQty = round4(s.ngQty);
     const internalProdQty = round4(s.internalProdQty);
-    let closingQty = Math.max(0, round4(currTotalQty - s.afterNet));
-
-    // Nếu xuất trong kỳ > nhập trong kỳ và tồn kho IN, OUT hiện tại đều bằng 0 -> tự cân đối Nhập = Xuất và Tồn cuối kỳ = 0
-    if (outQty > inQty && currInQty <= 0 && currOutQty <= 0) {
-      const balanceDiff = round4(outQty - inQty);
-      inQty = outQty;
-      closingQty = 0;
-      if (balanceDiff > 0) {
-        periodTxs.push({
-          timestamp: range.fromStartMs,
-          timeStr: formatVNDateTime(range.fromStartMs),
-          actionLabel: 'Cân đối tồn trước kỳ ➔ Nhập',
-          kind: 'IN',
-          locationLabel: 'IN/OUT',
-          partId: s.partId,
-          partName: s.partName,
-          quantity: balanceDiff,
-          unit: s.unit,
-          relatedStage: stageName,
-          poId: '',
-          note: 'Tồn IN/OUT = 0, tự cân đối Nhập = Xuất',
-        });
-      }
-    }
+    const closingQty = Math.max(0, round4(currTotalQty - s.afterNet));
 
     if (
       inQty === 0 &&
@@ -8670,7 +8647,7 @@ function exportStageXntToExcel(report: StageXntReport) {
     ['Công đoạn', report.stageName],
     ['Quãng ngày thống kê', `Từ ${report.fromLabel} đến ${report.toLabel} (${report.dayCount} ngày)`],
     ['Thời gian xuất báo cáo', exportTimeStr],
-    ['Phạm vi số liệu', 'Thống kê Nhập trong kỳ (gồm cả nhập/thêm tồn thủ công), Xuất trong kỳ, Lỗi (NG) và Tồn cuối kỳ (tự cân đối Nhập = Xuất, Tồn = 0 nếu Xuất > Nhập và Tồn IN/OUT hiện tại = 0)'],
+    ['Phạm vi số liệu', 'Tổng hợp trực tiếp Nhập trong kỳ, Xuất trong kỳ, Lỗi (NG) từ các giao dịch phát sinh đúng trong quãng ngày đã chọn; Tồn cuối kỳ tính theo số dư IN + OUT cuối kỳ.'],
   ];
   metaRows.forEach(([lbl, val], idx) => {
     const rIdx = rows.length;
