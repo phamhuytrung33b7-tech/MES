@@ -90,7 +90,7 @@ import { twMerge } from 'tailwind-merge';
 import { STAGES, INITIAL_PARTS, StageId, Part, InventoryItem, Transaction, BOMDefinition, BOMDefinitionV2, ProductionOrder, ModelBOMDefinition, ProductivityNorm, LaserNesting, ShiftConfig, MachineStatusConfig, PartTransformation, DEFECT_REASONS, StagePlannedWorkers, UserAccount, View, getUserDefaultStage, DeletedPOBackup, POSnapshot } from './types';
 import { storageService, HOURLY_DAY_SLOTS, HOURLY_NIGHT_SLOTS, ALL_HOURLY_TIME_SLOTS, normalizeMachineDisplay, normalizeMachineKey, formatHoursMinutes, getLocalTodayDateStr, getPastDateStrVN, getVNDateRangeBounds } from './storage';
 import { supabase, SUPABASE_URL, SUPABASE_SQL_SCHEMA, testSupabaseConnection, isSupabaseConfigured } from './supabaseClient';
-import { exportPreparationReport } from './exportPreparationReport';
+import { exportPreparationReport, resolvePreparationPlanDates, isPreparationEligibleMasterPO } from './exportPreparationReport';
 import { exportDetailedProductionPlan } from './exportDetailedPlan';
 import { importExcelToPO, downloadSamplePOExcelTemplate, MissingBomModelInfo } from './importExcelToPO';
 import { downloadNormTemplate, exportNormData, exportSettingsTabExcel } from './downloadNormTemplate';
@@ -9183,7 +9183,63 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
   const [exportWeekName, setExportWeekName] = useState(() => storageService.getExportWeekName());
   const [selectedMasterPoIdsForExport, setSelectedMasterPoIdsForExport] = useState<string[]>([]);
   const [exportModelSearchTerm, setExportModelSearchTerm] = useState('');
+  const [prepFilterPreset, setPrepFilterPreset] = useState<'TODAY' | 'NEXT_3' | 'NEXT_7' | 'CUSTOM' | 'ALL'>('NEXT_3');
+  const [prepFromDate, setPrepFromDate] = useState<string>(() => getLocalTodayDateStr());
+  const [prepToDate, setPrepToDate] = useState<string>(() => getPastDateStrVN(-3));
+  const [prepExpandedDateKeys, setPrepExpandedDateKeys] = useState<string[]>([]);
   const [preparationExpectedDate, setPreparationExpectedDate] = useState(() => getPastDateTimeStr(-2)); // Tương lai 2 ngày (có thể điều chỉnh)
+
+  const getAllEligiblePrepPlans = useCallback(() => {
+    const thirtyFiveDaysAgo = Date.now() - 35 * 24 * 60 * 60 * 1000;
+    const todayKey = getLocalTodayDateStr();
+    const allOrders = storageService.getProductionOrders();
+    const eligibleMasters = allOrders.filter(o => isPreparationEligibleMasterPO(o, allOrders));
+    const allGlazingPlans = storageService.getGlazingPlans();
+
+    return [...eligibleMasters, ...allGlazingPlans]
+      .map(po => {
+        const isGlazing = !('partId' in po);
+        const modelId = isGlazing ? po.modelId : po.partId;
+        const dates = resolvePreparationPlanDates(po);
+        return { po, isGlazing, modelId, dates };
+      })
+      .filter(item => item.po.createdAt >= thirtyFiveDaysAgo || item.dates.ngayCanKey >= todayKey);
+  }, []);
+
+  const applyPrepDateFilter = useCallback((
+    preset: 'TODAY' | 'NEXT_3' | 'NEXT_7' | 'CUSTOM' | 'ALL',
+    fromStr: string,
+    toStr: string,
+    autoSelect: boolean
+  ) => {
+    let f = fromStr;
+    let t = toStr;
+    if (preset !== 'ALL' && f && t && f > t) {
+      const tmp = f;
+      f = t;
+      t = tmp;
+    }
+    setPrepFilterPreset(preset);
+    setPrepFromDate(f);
+    setPrepToDate(t);
+    setPrepExpandedDateKeys([]);
+
+    if (autoSelect) {
+      const items = getAllEligiblePrepPlans();
+      const matchedIds = items
+        .filter(item => preset === 'ALL' || (item.dates.ngayCanKey >= f && item.dates.ngayCanKey <= t))
+        .map(item => item.po.id);
+      setSelectedMasterPoIdsForExport(matchedIds);
+    }
+  }, [getAllEligiblePrepPlans]);
+
+  const openExportPreparationModal = useCallback(() => {
+    const todayKey = getLocalTodayDateStr();
+    const next3Key = getPastDateStrVN(-3);
+    setExportModelSearchTerm('');
+    applyPrepDateFilter('NEXT_3', todayKey, next3Key, true);
+    setShowExportPreparationModal(true);
+  }, [applyPrepDateFilter]);
 
   const [isExportingRange, setIsExportingRange] = useState(false);
   const [rangeExportError, setRangeExportError] = useState<string | null>(null);
@@ -11461,7 +11517,7 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
             <span className="sm:hidden">Báo cáo SX</span>
           </button>
           <button
-            onClick={() => setShowExportPreparationModal(true)}
+            onClick={openExportPreparationModal}
             className="flex items-center justify-center gap-1.5 px-3 sm:px-4 py-2 sm:py-2.5 bg-green-700 text-white rounded-xl shadow-sm hover:bg-green-800 active:scale-95 transition-all font-bold uppercase tracking-wider text-xs sm:text-sm cursor-pointer"
           >
             <FileSpreadsheet size={16} />
@@ -13966,18 +14022,18 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.95 }}
-              className="bg-white rounded-2xl sm:rounded-3xl p-4 sm:p-8 max-w-xl w-full shadow-2xl relative max-h-[90vh] overflow-y-auto no-scrollbar"
+              className="bg-white rounded-2xl sm:rounded-3xl p-4 sm:p-7 max-w-2xl w-full shadow-2xl relative max-h-[92vh] overflow-y-auto no-scrollbar"
             >
               <button className="absolute top-4 right-4 text-gray-500 hover:text-gray-800 cursor-pointer p-2 hover:bg-gray-100 rounded-full transition-colors" onClick={() => setShowExportPreparationModal(false)}>
                 <X size={20} />
               </button>
-              <h2 className="text-2xl font-bold uppercase text-gray-900 mb-6 flex items-center gap-3">
+              <h2 className="text-xl sm:text-2xl font-bold uppercase text-gray-900 mb-5 flex items-center gap-3">
                 <FileSpreadsheet className="text-green-600" />
                 Chọn Thông Tin Báo Cáo SX 2
               </h2>
-              <div className="space-y-6">
+              <div className="space-y-4">
                 <div>
-                  <label className="block text-sm font-bold uppercase text-gray-600 mb-2">Tuần <span className="text-[10px] text-gray-400 normal-case">(Hiển thị trên tiêu đề)</span></label>
+                  <label className="block text-xs sm:text-sm font-bold uppercase text-gray-600 mb-1.5">Tuần <span className="text-[10px] text-gray-400 normal-case">(Hiển thị trên tiêu đề)</span></label>
                   <input 
                     type="text"
                     placeholder="VD: 24,25"
@@ -13986,99 +14042,335 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
                       setExportWeekName(e.target.value);
                       storageService.saveExportWeekName(e.target.value);
                     }}
-                    className="w-full bg-gray-50 border border-gray-200 p-3.5 rounded-xl font-bold text-gray-800 outline-none focus:border-green-500 focus:bg-green-50 transition-all"
+                    className="w-full bg-gray-50 border border-gray-200 p-2.5 sm:p-3 rounded-xl font-bold text-gray-800 outline-none focus:border-green-500 focus:bg-green-50 transition-all"
                   />
                 </div>
 
-                <div>
-                   <label className="block text-sm font-bold uppercase text-gray-600 mb-2">Chọn PO Tổng để báo cáo</label>
-                   <input
-                     type="text"
-                     placeholder="Tìm kiếm model hoặc mã PO..."
-                     value={exportModelSearchTerm}
-                     onChange={(e) => setExportModelSearchTerm(e.target.value)}
-                     className="w-full mb-2 bg-white border border-gray-200 p-2 rounded-lg font-mono text-sm outline-none focus:border-green-500"
-                   />
-                   <div className="max-h-[30vh] overflow-y-auto border border-gray-200 rounded-xl p-3 bg-gray-50 flex flex-col gap-1">
-                     {(() => {
-                       const thirtyFiveDaysAgo = Date.now() - 35 * 24 * 60 * 60 * 1000;
-                       const allMasterPOs = storageService.getProductionOrders().filter(o => !o.masterPoId && !o.id.startsWith('REPAIR') && o.createdAt >= thirtyFiveDaysAgo);
-                       const allGlazingPlans = storageService.getGlazingPlans().filter(o => o.createdAt >= thirtyFiveDaysAgo);
-                       
-                       const allPlans = [...allMasterPOs, ...allGlazingPlans];
-                       
-                       const grouped = allPlans.reduce((acc, po) => {
-                         const modelId = 'partId' in po ? po.partId : po.modelId;
-                         if (!acc[modelId]) acc[modelId] = [];
-                         acc[modelId].push(po);
-                         return acc;
-                       }, {} as Record<string, any[]>);
-                       
-                       const filteredModels = Object.keys(grouped).filter(modelId => {
-                         const modelName = parts.find(p => p.id === modelId)?.name || modelId;
-                         const searchLower = exportModelSearchTerm.toLowerCase();
-                         if (modelName.toLowerCase().includes(searchLower) || modelId.toLowerCase().includes(searchLower)) return true;
-                         return grouped[modelId].some(po => po.id.toLowerCase().includes(searchLower));
-                       });
-                       
-                       if (filteredModels.length === 0) {
-                         return <div className="text-gray-500 text-sm italic p-2">Không tìm thấy kết quả phù hợp.</div>;
-                       }
-                       
-                       return filteredModels.map(modelId => {
-                         const modelName = parts.find((p: any) => p.id === modelId)?.name || modelId;
-                         const pos = grouped[modelId];
-                         
-                         return (
-                           <div key={modelId} className="border border-gray-200 rounded-lg p-2 bg-white shadow-sm mb-2">
-                             <div className="font-bold text-gray-800 mb-2 border-b pb-1">
-                               {modelName} <span className="text-gray-500 font-mono text-xs ml-1">({modelId})</span>
-                             </div>
-                             {pos.sort((a, b) => b.createdAt - a.createdAt).map(po => {
-                                if (exportModelSearchTerm && !modelName.toLowerCase().includes(exportModelSearchTerm.toLowerCase()) && !modelId.toLowerCase().includes(exportModelSearchTerm.toLowerCase()) && !po.id.toLowerCase().includes(exportModelSearchTerm.toLowerCase())) return null;
-                                
-                                const isSelected = selectedMasterPoIdsForExport.includes(po.id);
-                                const isGlazing = !('partId' in po);
-                                const labelColor = isGlazing ? 'text-indigo-600' : 'text-blue-600';
-                                
-                                return (
-                                   <label key={po.id} className="flex items-center gap-3 p-1.5 hover:bg-gray-50 rounded cursor-pointer ml-2">
-                                      <input type="checkbox" checked={isSelected} onChange={(e) => {
-                                         if (e.target.checked) setSelectedMasterPoIdsForExport(prev => [...prev, po.id]);
-                                         else setSelectedMasterPoIdsForExport(prev => prev.filter(id => id !== po.id));
-                                      }} className="w-4 h-4 text-green-600 rounded focus:ring-green-500 cursor-pointer" />
-                                      <span className={`font-mono ${labelColor} font-bold text-sm`}>{po.id}</span>
-                                      <span className="text-xs text-gray-500">(Kế hoạch: {po.targetQuantity}, Tạo: {format(po.createdAt, 'dd/MM HH:mm')})</span>
-                                   </label>
-                                );
-                             })}
-                           </div>
-                         )
-                       });
-                     })()}
-                   </div>
+                {/* Bộ lọc nhanh theo Ngày cần */}
+                <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3 sm:p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-black uppercase text-emerald-900 flex items-center gap-1.5">
+                      <Calendar size={14} className="text-emerald-700" />
+                      Lọc theo Ngày cần lắp ráp
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {[
+                        { id: 'TODAY' as const, label: 'Hôm nay', getRange: () => { const t = getLocalTodayDateStr(); return [t, t] as const; } },
+                        { id: 'NEXT_3' as const, label: '3 ngày tới', getRange: () => [getLocalTodayDateStr(), getPastDateStrVN(-3)] as const },
+                        { id: 'NEXT_7' as const, label: '7 ngày tới', getRange: () => [getLocalTodayDateStr(), getPastDateStrVN(-7)] as const },
+                        { id: 'ALL' as const, label: 'Tất cả ngày', getRange: () => [prepFromDate, prepToDate] as const },
+                      ].map(btn => (
+                        <button
+                          key={btn.id}
+                          type="button"
+                          onClick={() => {
+                            const [f, t] = btn.getRange();
+                            applyPrepDateFilter(btn.id, f, t, btn.id !== 'ALL');
+                          }}
+                          className={cn(
+                            "px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer border",
+                            prepFilterPreset === btn.id
+                              ? "bg-emerald-700 text-white border-emerald-700 shadow-xs"
+                              : "bg-white text-emerald-800 border-emerald-200 hover:bg-emerald-100"
+                          )}
+                        >
+                          {btn.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-bold text-gray-600 mb-1">Từ ngày cần</label>
+                      <input
+                        type="date"
+                        value={prepFromDate}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (!val) return;
+                          const nextTo = val > prepToDate ? val : prepToDate;
+                          applyPrepDateFilter('CUSTOM', val, nextTo, true);
+                        }}
+                        className="w-full bg-white border border-emerald-200 rounded-lg px-2.5 py-1.5 text-xs sm:text-sm font-mono font-bold text-gray-800 outline-none focus:border-emerald-600"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-gray-600 mb-1">Đến ngày cần</label>
+                      <input
+                        type="date"
+                        value={prepToDate}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (!val) return;
+                          const nextFrom = val < prepFromDate ? val : prepFromDate;
+                          applyPrepDateFilter('CUSTOM', nextFrom, val, true);
+                        }}
+                        className="w-full bg-white border border-emerald-200 rounded-lg px-2.5 py-1.5 text-xs sm:text-sm font-mono font-bold text-gray-800 outline-none focus:border-emerald-600"
+                      />
+                    </div>
+                  </div>
                 </div>
 
-                <div className="pt-2">
-                  <button 
-                    onClick={() => {
-                      exportPreparationReport(
-                        storageService.getProductionOrders(),
-                        storageService.getGlazingPlans(),
-                        parts,
-                        storageService.getGlazingPlanNorms(),
-                        selectedMasterPoIdsForExport,
-                        exportWeekName
+                {(() => {
+                  const allEligible = getAllEligiblePrepPlans();
+                  const searchLower = exportModelSearchTerm.trim().toLowerCase();
+
+                  const visibleItems = allEligible
+                    .filter(item => {
+                      if (prepFilterPreset !== 'ALL') {
+                        if (item.dates.ngayCanKey < prepFromDate || item.dates.ngayCanKey > prepToDate) {
+                          return false;
+                        }
+                      }
+                      if (!searchLower) return true;
+                      const modelName = parts.find((p: any) => p.id === item.modelId)?.name || item.modelId;
+                      return (
+                        modelName.toLowerCase().includes(searchLower) ||
+                        item.modelId.toLowerCase().includes(searchLower) ||
+                        item.po.id.toLowerCase().includes(searchLower)
                       );
-                      setShowExportPreparationModal(false);
-                    }}
-                    className="w-full py-4 bg-green-700 text-white rounded-xl font-bold text-lg uppercase hover:bg-green-800 active:scale-95 transition-all shadow-lg flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                    disabled={selectedMasterPoIdsForExport.length === 0}
-                  >
-                    <FileSpreadsheet size={24} />
-                    Xuất File Excel
-                  </button>
-                </div>
+                    })
+                    .sort((a, b) => {
+                      const dDiff = a.dates.ngayCanKey.localeCompare(b.dates.ngayCanKey);
+                      if (dDiff !== 0) return dDiff;
+                      const nameA = parts.find((p: any) => p.id === a.modelId)?.name || a.modelId;
+                      const nameB = parts.find((p: any) => p.id === b.modelId)?.name || b.modelId;
+                      const mDiff = nameA.localeCompare(nameB);
+                      if (mDiff !== 0) return mDiff;
+                      return b.po.createdAt - a.po.createdAt;
+                    });
+
+                  const visibleIds = visibleItems.map(i => i.po.id);
+                  const selectedVisibleCount = visibleIds.filter(id => selectedMasterPoIdsForExport.includes(id)).length;
+
+                  const groupedByDate = visibleItems.reduce((acc, item) => {
+                    const key = item.dates.ngayCanKey;
+                    if (!acc[key]) acc[key] = [];
+                    acc[key].push(item);
+                    return acc;
+                  }, {} as Record<string, typeof visibleItems>);
+
+                  const sortedDateKeys = Object.keys(groupedByDate).sort();
+                  const todayKey = getLocalTodayDateStr();
+                  const parseUtcDayMs = (k: string) => {
+                    const [yy, mm, dd] = k.split('-').map(Number);
+                    return Date.UTC(yy, mm - 1, dd);
+                  };
+                  const todayUtcMs = parseUtcDayMs(todayKey);
+                  const weekdayNames = ['Chủ nhật', 'Thứ 2', 'Thứ 3', 'Thứ 4', 'Thứ 5', 'Thứ 6', 'Thứ 7'];
+
+                  return (
+                    <>
+                      <div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                          <label className="text-xs sm:text-sm font-bold uppercase text-gray-600">
+                            PO Tổng theo Ngày cần ({visibleItems.length} lệnh • Đã chọn {selectedMasterPoIdsForExport.length})
+                          </label>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {sortedDateKeys.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const allExpanded = sortedDateKeys.every(k => prepExpandedDateKeys.includes(k));
+                                  setPrepExpandedDateKeys(allExpanded ? [] : sortedDateKeys);
+                                }}
+                                className="px-2.5 py-1 bg-white text-gray-700 hover:bg-gray-100 border border-gray-300 rounded-lg text-[11px] font-bold transition-colors cursor-pointer"
+                              >
+                                {sortedDateKeys.every(k => prepExpandedDateKeys.includes(k)) ? 'Thu gọn hết' : 'Mở hết ngày'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const merged = Array.from(new Set([...selectedMasterPoIdsForExport, ...visibleIds]));
+                                setSelectedMasterPoIdsForExport(merged);
+                              }}
+                              disabled={visibleItems.length === 0 || selectedVisibleCount === visibleItems.length}
+                              className="px-2.5 py-1 bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200 rounded-lg text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                            >
+                              Chọn tất cả ({visibleItems.length})
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedMasterPoIdsForExport([])}
+                              disabled={selectedMasterPoIdsForExport.length === 0}
+                              className="px-2.5 py-1 bg-gray-100 text-gray-700 hover:bg-gray-200 border border-gray-200 rounded-lg text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                            >
+                              Bỏ chọn hết
+                            </button>
+                          </div>
+                        </div>
+
+                        <input
+                          type="text"
+                          placeholder="Tìm nhanh theo model hoặc mã PO..."
+                          value={exportModelSearchTerm}
+                          onChange={(e) => setExportModelSearchTerm(e.target.value)}
+                          className="w-full mb-2 bg-white border border-gray-200 p-2 rounded-lg font-mono text-xs sm:text-sm outline-none focus:border-green-500"
+                        />
+
+                        <div className="max-h-[38vh] overflow-y-auto border border-gray-200 rounded-xl p-2.5 bg-gray-50 space-y-2.5">
+                          {sortedDateKeys.length === 0 ? (
+                            <div className="text-gray-500 text-sm italic py-6 text-center">
+                              Không có PO nào có Ngày cần trong khoảng {prepFilterPreset === 'ALL' ? 'đã chọn' : `${prepFromDate} ➔ ${prepToDate}`}.
+                            </div>
+                          ) : (
+                            sortedDateKeys.map(dateKey => {
+                              const dateItems = groupedByDate[dateKey];
+                              const dateIds = dateItems.map(i => i.po.id);
+                              const selectedInDateCount = dateIds.filter(id => selectedMasterPoIdsForExport.includes(id)).length;
+                              const allDateChecked = dateIds.every(id => selectedMasterPoIdsForExport.includes(id));
+                              const someDateChecked = selectedInDateCount > 0 && !allDateChecked;
+                              const isExpanded = Boolean(searchLower) || prepExpandedDateKeys.includes(dateKey);
+                              const dateLabel = dateItems[0].dates.ngayCanLabel;
+                              const itemUtcMs = parseUtcDayMs(dateKey);
+                              const diffDays = Math.round((itemUtcMs - todayUtcMs) / (24 * 60 * 60 * 1000));
+                              const weekday = weekdayNames[new Date(itemUtcMs).getUTCDay()];
+                              const relBadge =
+                                diffDays === 0
+                                  ? { text: 'Hôm nay', cls: 'bg-emerald-100 text-emerald-800 border-emerald-300' }
+                                  : diffDays === 1
+                                  ? { text: 'Ngày mai', cls: 'bg-blue-100 text-blue-800 border-blue-300' }
+                                  : diffDays > 1
+                                  ? { text: `Còn ${diffDays} ngày`, cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' }
+                                  : { text: `Đã qua ${Math.abs(diffDays)} ngày`, cls: 'bg-amber-50 text-amber-800 border-amber-200' };
+
+                              return (
+                                <div key={dateKey} className="shrink-0 border border-gray-200 rounded-xl bg-white shadow-2xs overflow-hidden">
+                                  <div
+                                    onClick={() => {
+                                      setPrepExpandedDateKeys(prev =>
+                                        prev.includes(dateKey) ? prev.filter(k => k !== dateKey) : [...prev, dateKey]
+                                      );
+                                    }}
+                                    className={cn(
+                                      "flex items-center justify-between gap-2 px-3 py-2.5 cursor-pointer select-none transition-colors",
+                                      isExpanded ? "bg-gray-100/90 border-b border-gray-200" : "bg-white hover:bg-gray-50"
+                                    )}
+                                  >
+                                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                      <input
+                                        type="checkbox"
+                                        checked={allDateChecked}
+                                        ref={(el) => {
+                                          if (el) el.indeterminate = someDateChecked;
+                                        }}
+                                        onClick={(e) => e.stopPropagation()}
+                                        onChange={(e) => {
+                                          if (e.target.checked) {
+                                            setSelectedMasterPoIdsForExport(prev => Array.from(new Set([...prev, ...dateIds])));
+                                          } else {
+                                            setSelectedMasterPoIdsForExport(prev => prev.filter(id => !dateIds.includes(id)));
+                                          }
+                                        }}
+                                        className="w-4 h-4 text-green-600 rounded focus:ring-green-500 cursor-pointer shrink-0"
+                                      />
+                                      <span className="font-black text-xs sm:text-sm text-gray-900">
+                                        Ngày cần: {dateLabel}
+                                      </span>
+                                      <span className="text-[11px] font-semibold text-gray-500">({weekday})</span>
+                                      <span className={cn("text-[10px] font-black px-2 py-0.5 rounded-md border", relBadge.cls)}>
+                                        {relBadge.text}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-2 shrink-0">
+                                      <span className={cn(
+                                        "text-[11px] font-bold px-2 py-0.5 rounded-md",
+                                        selectedInDateCount > 0 ? "bg-emerald-50 text-emerald-700" : "text-gray-500"
+                                      )}>
+                                        {selectedInDateCount}/{dateItems.length} lệnh
+                                      </span>
+                                      <ChevronDown
+                                        size={16}
+                                        className={cn("text-gray-500 transition-transform duration-150", isExpanded && "rotate-180")}
+                                      />
+                                    </div>
+                                  </div>
+
+                                  {isExpanded && (
+                                    <div className="divide-y divide-gray-100 bg-white">
+                                      {dateItems.map(({ po, isGlazing, modelId, dates }) => {
+                                        const modelName = parts.find((p: any) => p.id === modelId)?.name || modelId;
+                                        const isSelected = selectedMasterPoIdsForExport.includes(po.id);
+                                        return (
+                                          <label
+                                            key={po.id}
+                                            className={cn(
+                                              "flex items-start sm:items-center justify-between gap-2 px-3 py-2.5 cursor-pointer transition-colors",
+                                              isSelected ? "bg-emerald-50/40 hover:bg-emerald-50/70" : "hover:bg-gray-50"
+                                            )}
+                                          >
+                                            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+                                              <input
+                                                type="checkbox"
+                                                checked={isSelected}
+                                                onChange={(e) => {
+                                                  if (e.target.checked) setSelectedMasterPoIdsForExport(prev => [...prev, po.id]);
+                                                  else setSelectedMasterPoIdsForExport(prev => prev.filter(id => id !== po.id));
+                                                }}
+                                                className="w-4 h-4 mt-0.5 sm:mt-0 text-green-600 rounded focus:ring-green-500 cursor-pointer shrink-0"
+                                              />
+                                              <div className="min-w-0">
+                                                <div className="flex flex-wrap items-center gap-1.5">
+                                                  <span className="font-bold text-xs sm:text-sm text-gray-900">{modelName}</span>
+                                                  <span className="text-[11px] font-black text-emerald-700 bg-emerald-100/70 px-1.5 py-0.5 rounded">
+                                                    SL: {po.targetQuantity.toLocaleString('en-US')}
+                                                  </span>
+                                                  <span className={cn(
+                                                    "text-[10px] font-bold px-1.5 py-0.5 rounded",
+                                                    isGlazing ? "bg-indigo-100 text-indigo-700" : "bg-blue-100 text-blue-700"
+                                                  )}>
+                                                    {isGlazing ? 'Dán Kính' : 'Sơn / Lắp ráp'}
+                                                  </span>
+                                                </div>
+                                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
+                                                  <span className={cn("font-mono font-bold text-[11px]", isGlazing ? "text-indigo-600" : "text-blue-600")}>
+                                                    {po.id}
+                                                  </span>
+                                                  {dates.khDcckDuKienLabel && (
+                                                    <span className="text-[11px] text-gray-500">
+                                                      • Dự kiến DCCK: {dates.khDcckDuKienLabel}
+                                                    </span>
+                                                  )}
+                                                </div>
+                                              </div>
+                                            </div>
+                                          </label>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="pt-1">
+                        <button 
+                          onClick={() => {
+                            exportPreparationReport(
+                              storageService.getProductionOrders(),
+                              storageService.getGlazingPlans(),
+                              parts,
+                              storageService.getGlazingPlanNorms(),
+                              selectedMasterPoIdsForExport,
+                              exportWeekName
+                            );
+                            setShowExportPreparationModal(false);
+                          }}
+                          className="w-full py-3.5 bg-green-700 text-white rounded-xl font-bold text-base sm:text-lg uppercase hover:bg-green-800 active:scale-95 transition-all shadow-lg flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                          disabled={selectedMasterPoIdsForExport.length === 0}
+                        >
+                          <FileSpreadsheet size={22} />
+                          Xuất File Excel ({selectedMasterPoIdsForExport.length} PO)
+                        </button>
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
             </motion.div>
           </div>

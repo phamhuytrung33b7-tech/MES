@@ -3,6 +3,67 @@ import { format } from 'date-fns';
 import { Part, ProductionOrder, GlazingPlan, GlazingPlanNorm, STAGES } from './types';
 import { storageService } from './storage';
 
+export interface PreparationPlanDates {
+  ngayCanDate: Date;
+  ngayCanKey: string;
+  ngayCanLabel: string;
+  khDcckDuKienLabel: string;
+}
+
+export function resolvePreparationPlanDates(plan: ProductionOrder | GlazingPlan): PreparationPlanDates {
+  const isMasterPo = 'partId' in plan;
+  let khDcckDuKienLabel = '';
+  let ngayCanDate: Date;
+
+  if (isMasterPo) {
+    const masterPo = plan as ProductionOrder;
+    khDcckDuKienLabel = masterPo.expectedCompletionTime
+      ? format(new Date(masterPo.expectedCompletionTime), 'dd/MM/yyyy')
+      : '';
+
+    if (masterPo.excelRequiredDate) {
+      ngayCanDate = new Date(masterPo.excelRequiredDate);
+    } else if (masterPo.note && masterPo.note.match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/)) {
+      const m = masterPo.note.match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+      ngayCanDate = new Date(parseInt(m![3], 10), parseInt(m![2], 10) - 1, parseInt(m![1], 10), 8, 0, 0);
+    } else if (masterPo.id && masterPo.id.match(/-(\d{4})(\d{2})(\d{2})/)) {
+      const m = masterPo.id.match(/-(\d{4})(\d{2})(\d{2})/);
+      ngayCanDate = new Date(parseInt(m![1], 10), parseInt(m![2], 10) - 1, parseInt(m![3], 10), 8, 0, 0);
+    } else if (masterPo.expectedCompletionTime) {
+      ngayCanDate = new Date(masterPo.expectedCompletionTime + 48 * 60 * 60 * 1000);
+    } else {
+      ngayCanDate = new Date(masterPo.createdAt + 48 * 60 * 60 * 1000);
+    }
+  } else {
+    const glazingPlan = plan as GlazingPlan;
+    const baseExpected = glazingPlan.expectedCompletionTime || glazingPlan.targetCompletionTime;
+    khDcckDuKienLabel = baseExpected ? format(new Date(baseExpected), 'dd/MM/yyyy') : '';
+
+    if ((glazingPlan as any).excelRequiredDate) {
+      ngayCanDate = new Date((glazingPlan as any).excelRequiredDate);
+    } else if (baseExpected) {
+      ngayCanDate = new Date(baseExpected + 48 * 60 * 60 * 1000);
+    } else {
+      ngayCanDate = new Date(glazingPlan.createdAt + 48 * 60 * 60 * 1000);
+    }
+  }
+
+  return {
+    ngayCanDate,
+    ngayCanKey: format(ngayCanDate, 'yyyy-MM-dd'),
+    ngayCanLabel: format(ngayCanDate, 'dd/MM/yyyy'),
+    khDcckDuKienLabel,
+  };
+}
+
+export function isPreparationEligibleMasterPO(po: ProductionOrder, allOrders: ProductionOrder[]): boolean {
+  if (!po || po.masterPoId || po.isOddPO) return false;
+  if (po.id.startsWith('REPAIR') || po.id.startsWith('PO-LE-')) return false;
+  return allOrders.some(
+    o => o.masterPoId === po.id && (o.stageId === 'PAINTING' || o.stageId === 'GLAZING')
+  );
+}
+
 export const exportPreparationReport = (
   orders: ProductionOrder[],
   glazingPlans: GlazingPlan[],
@@ -41,8 +102,24 @@ export const exportPreparationReport = (
   const selectedMasterPOs = orders.filter(o => selectedMasterPoIds.includes(o.id));
   const selectedGlazingPlans = glazingPlans.filter(p => selectedMasterPoIds.includes(p.id));
   const allTransactions = storageService.getTransactions();
+
+  // Sắp xếp danh sách PO đã chọn theo Ngày cần tăng dần rồi đến tên Model
+  const sortedSelectedIds = [...selectedMasterPoIds].sort((aId, bId) => {
+    const planA = selectedMasterPOs.find(o => o.id === aId) || selectedGlazingPlans.find(p => p.id === aId);
+    const planB = selectedMasterPOs.find(o => o.id === bId) || selectedGlazingPlans.find(p => p.id === bId);
+    if (!planA && !planB) return 0;
+    if (!planA) return 1;
+    if (!planB) return -1;
+    const datesA = resolvePreparationPlanDates(planA);
+    const datesB = resolvePreparationPlanDates(planB);
+    const keyDiff = datesA.ngayCanKey.localeCompare(datesB.ngayCanKey);
+    if (keyDiff !== 0) return keyDiff;
+    const modelA = ('partId' in planA ? planA.partId : planA.modelId) || '';
+    const modelB = ('partId' in planB ? planB.partId : planB.modelId) || '';
+    return modelA.localeCompare(modelB);
+  });
   
-  selectedMasterPoIds.forEach(selectedId => {
+  sortedSelectedIds.forEach(selectedId => {
     const masterPo = selectedMasterPOs.find(o => o.id === selectedId);
     const glazingPlan = selectedGlazingPlans.find(p => p.id === selectedId);
 
@@ -59,25 +136,10 @@ export const exportPreparationReport = (
       const baseModelName = parts.find(p => p.id === modelId)?.name || modelId;
       displayModelName = `${baseModelName} (${masterPo.targetQuantity})`;
       
-      // 1. KH DCCK dự kiến: Lấy mốc thời gian là kế hoạch theo lệnh sản xuất đã được tạo ra
-      khDcckDuKien = masterPo.expectedCompletionTime ? format(new Date(masterPo.expectedCompletionTime), 'dd/MM/yyyy') : '';
-
-      // 2. NGÀY CẦN: Lấy ngày đúng với ngày trong file excel upload vào (bảng popup kế hoạch tự động đã lùi 48h)
-      if (masterPo.excelRequiredDate) {
-        ngayCanDate = new Date(masterPo.excelRequiredDate);
-      } else if (masterPo.note && masterPo.note.match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/)) {
-        const m = masterPo.note.match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/);
-        ngayCanDate = new Date(parseInt(m![3]), parseInt(m![2]) - 1, parseInt(m![1]), 8, 0, 0);
-      } else if (masterPo.id && masterPo.id.match(/-(\d{4})(\d{2})(\d{2})/)) {
-        const m = masterPo.id.match(/-(\d{4})(\d{2})(\d{2})/);
-        ngayCanDate = new Date(parseInt(m![1]), parseInt(m![2]) - 1, parseInt(m![3]), 8, 0, 0);
-      } else if (masterPo.expectedCompletionTime) {
-        // Tự động bù lại 48h để ra đúng ngày trong file Excel
-        ngayCanDate = new Date(masterPo.expectedCompletionTime + 48 * 60 * 60 * 1000);
-      } else {
-        ngayCanDate = new Date(masterPo.createdAt + 48 * 60 * 60 * 1000);
-      }
-      ngayCan = format(ngayCanDate, 'dd/MM/yyyy');
+      const resolvedDates = resolvePreparationPlanDates(masterPo);
+      khDcckDuKien = resolvedDates.khDcckDuKienLabel;
+      ngayCanDate = resolvedDates.ngayCanDate;
+      ngayCan = resolvedDates.ngayCanLabel;
 
       subOrders = orders.filter(o => o.masterPoId === masterPo.id && (o.stageId === 'PAINTING' || o.stageId === 'GLAZING'));
       partGroups = subOrders.reduce((acc, sub) => {
@@ -96,19 +158,10 @@ export const exportPreparationReport = (
       const baseModelName = parts.find(p => p.id === modelId)?.name || modelId;
       displayModelName = `${baseModelName} (${glazingPlan.targetQuantity})`;
       
-      khDcckDuKien = glazingPlan.expectedCompletionTime 
-        ? format(new Date(glazingPlan.expectedCompletionTime), 'dd/MM/yyyy') 
-        : (glazingPlan.targetCompletionTime ? format(new Date(glazingPlan.targetCompletionTime), 'dd/MM/yyyy') : '');
-
-      if ((glazingPlan as any).excelRequiredDate) {
-        ngayCanDate = new Date((glazingPlan as any).excelRequiredDate);
-      } else if (glazingPlan.expectedCompletionTime || glazingPlan.targetCompletionTime) {
-        const baseTime = glazingPlan.expectedCompletionTime || glazingPlan.targetCompletionTime;
-        ngayCanDate = new Date(baseTime + 48 * 60 * 60 * 1000);
-      } else {
-        ngayCanDate = new Date(glazingPlan.createdAt + 48 * 60 * 60 * 1000);
-      }
-      ngayCan = format(ngayCanDate, 'dd/MM/yyyy');
+      const resolvedDates = resolvePreparationPlanDates(glazingPlan);
+      khDcckDuKien = resolvedDates.khDcckDuKienLabel;
+      ngayCanDate = resolvedDates.ngayCanDate;
+      ngayCan = resolvedDates.ngayCanLabel;
 
       const components = storageService.getNormsForModel(modelId);
       components.forEach(c => {
