@@ -1363,6 +1363,7 @@ export const exportDetailedProductionPlan = (
     let machineHeaderRow = -1;
     let machineRowsStart = -1;
     let machineRowsEnd = -1;
+    let machineSummaryRow = -1;
     let eventHeaderRow = -1;
     let eventRowsStart = -1;
     let eventRowsEnd = -1;
@@ -1375,14 +1376,23 @@ export const exportDetailedProductionPlan = (
       ])
     );
 
+    const activeMachineCount = allStageMachines.filter(mKey => {
+      const disc = discoveredMachines.find(d => d.machineKey === mKey);
+      return disc?.statusConfig.status !== 'BROKEN';
+    }).length;
+    const totalStageDailySec = repAvailableSec * activeMachineCount;
+
     if (allStageMachines.length > 0 || capacityEvents.length > 0) {
       wsData.push([]); // Blank spacer row
       currentRowIdx++;
 
-      const titleRow = [`BẢNG NĂNG LỰC MÁY & CẢNH BÁO DỜI LỊCH (${stageInfo.sheetName.toUpperCase()})`, '', '', '', '', `Quỹ giờ/ngày chuẩn: ${formatHoursMinutes(repAvailableSec)} | Chủ nhật: ${stageShiftConfig?.workOnSunday ? 'Có làm' : 'Nghỉ'}`];
+      const capSummaryText = activeMachineCount > 1
+        ? `Quỹ giờ/máy: ${formatHoursMinutes(repAvailableSec)} | Tổng quỹ giờ (${activeMachineCount} máy song song): ${formatHoursMinutes(totalStageDailySec)} | Chủ nhật: ${stageShiftConfig?.workOnSunday ? 'Có làm' : 'Nghỉ'}`
+        : `Quỹ giờ/ngày chuẩn: ${formatHoursMinutes(repAvailableSec)} | Chủ nhật: ${stageShiftConfig?.workOnSunday ? 'Có làm' : 'Nghỉ'}`;
+      const titleRow = [`BẢNG NĂNG LỰC MÁY & CẢNH BÁO DỜI LỊCH (${stageInfo.sheetName.toUpperCase()})`, '', '', '', '', capSummaryText];
       while (titleRow.length < 5 + dayDates.length) titleRow.push('');
       merges.push({ s: { r: currentRowIdx, c: 0 }, e: { r: currentRowIdx, c: 4 } });
-      merges.push({ s: { r: currentRowIdx, c: 5 }, e: { r: currentRowIdx, c: 8 } });
+      merges.push({ s: { r: currentRowIdx, c: 5 }, e: { r: currentRowIdx, c: Math.max(8, 4 + dayDates.length) } });
       wsData.push(titleRow);
       currentRowIdx++;
 
@@ -1432,6 +1442,39 @@ export const exportDetailedProductionPlan = (
           currentRowIdx++;
         });
         machineRowsEnd = currentRowIdx - 1;
+
+        if (activeMachineCount > 1) {
+          let totalPeakPct = 0;
+          const totalDayCells: string[] = [];
+          dayDates.forEach(d => {
+            const dStr = format(d, 'yyyy-MM-dd');
+            let sumAvail = 0;
+            let sumUsed = 0;
+            allStageMachines.forEach(mKey => {
+              sumAvail += storageService.getMachineDailyAvailableSeconds(stageInfo.id, mKey, d, allShiftConfigs, allMachineStatuses);
+              sumUsed += machineDailyUsedSec.get(`${mKey}::${dStr}`) || 0;
+            });
+            if (sumAvail <= 0) {
+              totalDayCells.push('Nghỉ');
+            } else if (sumUsed <= 0) {
+              totalDayCells.push('');
+            } else {
+              const pct = Math.round((sumUsed / sumAvail) * 100);
+              if (pct > totalPeakPct) totalPeakPct = pct;
+              totalDayCells.push(`${formatHoursMinutes(sumUsed)} (${pct}%)`);
+            }
+          });
+          machineSummaryRow = currentRowIdx;
+          wsData.push([
+            `TỔNG CÔNG ĐOẠN (${activeMachineCount} máy song song)`,
+            `${activeMachineCount}/${allStageMachines.length} hoạt động`,
+            '-',
+            formatHoursMinutes(totalStageDailySec),
+            totalPeakPct > 0 ? `${totalPeakPct}%` : '0%',
+            ...totalDayCells
+          ]);
+          currentRowIdx++;
+        }
       }
 
       if (capacityEvents.length > 0) {
@@ -1684,7 +1727,7 @@ export const exportDetailedProductionPlan = (
             }
           }
         } else if (R === machineSectionStartRow) {
-          if (C <= 8) {
+          if (C <= Math.max(8, 4 + dayDates.length)) {
             ws[cellAddress].s = {
               font: { bold: true, sz: 11, color: { rgb: 'FFFFFF' } },
               fill: { fgColor: { rgb: '1E293B' } },
@@ -1709,6 +1752,13 @@ export const exportDetailedProductionPlan = (
             font: { bold: C === 0 || (isBrokenRow && C <= 2), sz: 10, color: { rgb: isBrokenRow && C <= 2 ? '991B1B' : '0F172A' } },
             fill: { fgColor: { rgb: isBrokenRow ? 'FEF2F2' : 'FFFFFF' } },
             alignment: { horizontal: C === 0 || C === 2 ? 'left' : 'center', vertical: 'center', wrapText: true },
+            border: borderStyle
+          };
+        } else if (machineSummaryRow >= 0 && R === machineSummaryRow) {
+          ws[cellAddress].s = {
+            font: { bold: true, sz: 10, color: { rgb: '1E3A8A' } },
+            fill: { fgColor: { rgb: 'EFF6FF' } },
+            alignment: { horizontal: C === 0 ? 'left' : 'center', vertical: 'center', wrapText: true },
             border: borderStyle
           };
         } else if (eventRowsStart >= 0 && R >= eventRowsStart && R <= eventRowsEnd && C <= 9) {

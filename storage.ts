@@ -265,7 +265,8 @@ export function calculateStageStepDuration(
   machineKeys: string[];
   assignedMachines: string[];
   blocks: { machineKey: string; machineDisplay: string; timeSec: number }[];
-  machineWorkloads: { machineKey: string; machineDisplay: string; timeSecPerUnit: number }[];
+  machineWorkloads: { machineKey: string; machineDisplay: string; timeSecPerUnit: number; isParallel?: boolean }[];
+  hasOnlyParallelStations?: boolean;
   redirectedMachines: { from: string; to: string; reason?: string }[];
   unresolvedBrokenMachines: { name: string; reason?: string }[];
 } {
@@ -277,6 +278,7 @@ export function calculateStageStepDuration(
       assignedMachines: [],
       blocks: [],
       machineWorkloads: [],
+      hasOnlyParallelStations: false,
       redirectedMachines: [],
       unresolvedBrokenMachines: []
     };
@@ -285,7 +287,7 @@ export function calculateStageStepDuration(
   const ordered = [...steps].sort((a, b) => (a.stepOrder ?? 0) - (b.stepOrder ?? 0));
   const blocks: { machineKey: string; machineDisplay: string; timeSec: number }[] = [];
   const stations: { sig: string; rawSec: number; effectiveSec: number }[] = [];
-  const machineWorkloadMap = new Map<string, { machineKey: string; machineDisplay: string; timeSecPerUnit: number }>();
+  const machineWorkloadMap = new Map<string, { machineKey: string; machineDisplay: string; timeSecPerUnit: number; isParallel?: boolean }>();
   const redirectedMap = new Map<string, { from: string; to: string; reason?: string }>();
   const unresolvedMap = new Map<string, { name: string; reason?: string }>();
 
@@ -399,11 +401,13 @@ export function calculateStageStepDuration(
         const prevW = machineWorkloadMap.get(mKey);
         if (prevW) {
           prevW.timeSecPerUnit += effectivePerMachineSec;
+          if (activeMachines.length > 1) prevW.isParallel = true;
         } else {
           machineWorkloadMap.set(mKey, {
             machineKey: mKey,
             machineDisplay: mDisplay,
-            timeSecPerUnit: effectivePerMachineSec
+            timeSecPerUnit: effectivePerMachineSec,
+            isParallel: activeMachines.length > 1
           });
         }
       }
@@ -413,6 +417,7 @@ export function calculateStageStepDuration(
   const machineWorkloads = Array.from(machineWorkloadMap.values());
   const machineKeys = machineWorkloads.map(w => w.machineKey);
   const assignedMachines = machineWorkloads.map(w => w.machineDisplay || w.machineKey);
+  const hasOnlyParallelStations = stations.length === 1 && machineWorkloads.length > 1;
 
   if (stations.length === 0 || qty <= 0) {
     return {
@@ -421,6 +426,7 @@ export function calculateStageStepDuration(
       assignedMachines,
       blocks: qty <= 0 ? blocks : [],
       machineWorkloads: qty <= 0 ? machineWorkloads : [],
+      hasOnlyParallelStations,
       redirectedMachines: Array.from(redirectedMap.values()),
       unresolvedBrokenMachines: Array.from(unresolvedMap.values())
     };
@@ -445,6 +451,7 @@ export function calculateStageStepDuration(
     assignedMachines,
     blocks,
     machineWorkloads,
+    hasOnlyParallelStations,
     redirectedMachines: Array.from(redirectedMap.values()),
     unresolvedBrokenMachines: Array.from(unresolvedMap.values())
   };
@@ -1586,6 +1593,81 @@ export const storageService = {
     localStorage.setItem(STORAGE_KEYS.NORMS, JSON.stringify(norms));
     cache[STORAGE_KEYS.NORMS] = norms;
     queueConfigPersist(STORAGE_KEYS.NORMS, norms);
+  },
+
+  /**
+   * Đồng bộ định mức công đoạn Cắt Laser chạy song song 2 máy giống hệt nhau:
+   * Máy laser 1 & Máy laser 2 (cùng thời gian cắt 1 LK, chia tải 50/50 — KHÔNG nhân đôi bước nối tiếp).
+   */
+  ensureLaserDualMachineNorms(options?: { force?: boolean }): {
+    norms: ProductivityNorm[];
+    updatedCount: number;
+    migrated: boolean;
+  } {
+    const FLAG_KEY = 'wip_laser_dual_machine_v1';
+    const force = Boolean(options?.force);
+    const currentNorms = this.getNorms();
+    const laserNorms = currentNorms.filter(n => n.stageId === 'LASER');
+    if (laserNorms.length === 0) {
+      return { norms: currentNorms, updatedCount: 0, migrated: false };
+    }
+
+    const toCompact = (s: string) =>
+      String(s || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/đ/g, 'd')
+        .replace(/Đ/g, 'd')
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '');
+
+    const isLaser1OnlyName = (name?: string): boolean => {
+      const expanded = expandParallelMachineNames(name);
+      if (expanded.length !== 1) return false;
+      const c = toCompact(expanded[0]);
+      return c === 'maylaser1' || c === 'maycatlaser1' || c === 'laser1';
+    };
+
+    const hasLaser2Assigned = (name?: string): boolean => {
+      const expanded = expandParallelMachineNames(name);
+      return expanded.some(m => {
+        const c = toCompact(m);
+        return c === 'maylaser2' || c === 'maycatlaser2' || c === 'laser2';
+      });
+    };
+
+    if (!force) {
+      try {
+        if (localStorage.getItem(FLAG_KEY) === '1') {
+          return { norms: currentNorms, updatedCount: 0, migrated: false };
+        }
+      } catch {}
+
+      // Nếu đã có dòng gán Máy laser 2 rồi thì đánh dấu xong, tránh ghi đè chỉnh tay của người dùng
+      if (laserNorms.some(n => hasLaser2Assigned(n.machineName))) {
+        try { localStorage.setItem(FLAG_KEY, '1'); } catch {}
+        return { norms: currentNorms, updatedCount: 0, migrated: false };
+      }
+    }
+
+    let updatedCount = 0;
+    const nextNorms = currentNorms.map(n => {
+      if (n.stageId === 'LASER' && isLaser1OnlyName(n.machineName)) {
+        updatedCount++;
+        return {
+          ...n,
+          machineName: 'Máy laser 1, Máy laser 2'
+        };
+      }
+      return n;
+    });
+
+    try { localStorage.setItem(FLAG_KEY, '1'); } catch {}
+    if (updatedCount > 0) {
+      this.saveNorms(nextNorms);
+      return { norms: nextNorms, updatedCount, migrated: true };
+    }
+    return { norms: currentNorms, updatedCount: 0, migrated: false };
   },
 
   getLaserNesting(): LaserNesting[] {
@@ -5672,16 +5754,18 @@ export const storageService = {
     occupiedMap: Map<string, { start: number; end: number }[]>,
     stageId: StageId,
     segments: { start: number; end: number }[],
-    machineWorkloads: { machineKey: string; timeSecPerUnit: number }[],
+    machineWorkloads: { machineKey: string; timeSecPerUnit: number; isParallel?: boolean }[],
     qty: number,
     fallbackKeys: string[]
   ) {
     if (!segments || segments.length === 0) return;
     if (machineWorkloads && machineWorkloads.length > 1) {
+      const allParallel = machineWorkloads.every(w => w.isParallel);
       machineWorkloads.forEach((w, idx) => {
         if (!w.machineKey) return;
         const blockMs = Math.max(1000, w.timeSecPerUnit * Math.max(1, qty) * 1000);
-        const trimmed = this.trimSegmentsToDuration(segments, blockMs, idx === machineWorkloads.length - 1);
+        const fromEnd = !allParallel && !w.isParallel && idx === machineWorkloads.length - 1;
+        const trimmed = this.trimSegmentsToDuration(segments, blockMs, fromEnd);
         if (trimmed.length === 0) return;
         const mapKey = `${stageId}::${w.machineKey}`;
         const arr = occupiedMap.get(mapKey) || [];
@@ -6099,9 +6183,10 @@ export const storageService = {
           if (!keySecMap.has(b.machineKey)) orderedKeys.push(b.machineKey);
           keySecMap.set(b.machineKey, (keySecMap.get(b.machineKey) || 0) + b.timeSec);
         });
+        const allParallel = Boolean(calc.hasOnlyParallelStations);
         orderedKeys.forEach((k, idx) => {
           const blockMs = Math.max(1000, (keySecMap.get(k) || 0) * remainingQty * 1000);
-          const trimmed = this.trimSegmentsToDuration(segments, blockMs, idx === orderedKeys.length - 1);
+          const trimmed = this.trimSegmentsToDuration(segments, blockMs, !allParallel && idx === orderedKeys.length - 1);
           if (trimmed.length === 0) return;
           const mapKey = `${po.stageId}::${k}`;
           const arr = occupiedMap.get(mapKey) || [];
@@ -9280,6 +9365,7 @@ export const storageService = {
       const shouldPull = force || resetOccurred || !hasData;
 
       if (!shouldPull) {
+        this.ensureLaserDualMachineNorms();
         isRemoteHydrated = true;
         lastSyncTime = Date.now();
         isSyncing = false;
@@ -9438,6 +9524,8 @@ export const storageService = {
         const defaultUsers = this.getUsers();
         persistUsersToSupabaseNow(defaultUsers);
       }
+      // Đồng bộ 1 lần định mức Laser cũ (1 máy) sang chạy song song 2 máy (Máy laser 1, Máy laser 2)
+      this.ensureLaserDualMachineNorms();
 
       if (poRows && poRows.length > 0) {
         const remotePos: ProductionOrder[] = poRows.map((r: any) => ({

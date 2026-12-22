@@ -176,9 +176,9 @@ export function downloadNormTemplate(tabKey: NormTabKey) {
     let sampleRows: any[][] = [];
     if (tabKey === 'LASER') {
       sampleRows = [
-        [1, 'Thân tủ R.O SHA76623KL-CT', '04-29-08-SHA76623KL-0028', 'Cắt Laser 1', 28.5, 'Máy laser 1'],
-        [2, 'Thanh giằng trên SHA76622KL', '04-29-08-SHA76622KL-0008', 'Cắt Laser 1', 12.4, 'Máy laser 2'],
-        [3, 'Tấm nắp che tủ phía sau SHA76623KL', '04-29-08-SHA76623KL-0005', 'Cắt Laser 1', 19.0, 'Máy laser 1'],
+        [1, 'Thân tủ R.O SHA76623KL-CT', '04-29-08-SHA76623KL-0028', 'Cắt laser', 28.5, 'Máy laser 1, Máy laser 2'],
+        [2, 'Thanh giằng trên SHA76622KL', '04-29-08-SHA76622KL-0008', 'Cắt laser', 12.4, 'Máy laser 1, Máy laser 2'],
+        [3, 'Tấm nắp che tủ phía sau SHA76623KL', '04-29-08-SHA76623KL-0005', 'Cắt laser', 19.0, 'Máy laser 1, Máy laser 2'],
       ];
     } else if (tabKey === 'BENDING') {
       sampleRows = [

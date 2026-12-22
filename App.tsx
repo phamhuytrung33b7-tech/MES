@@ -88,7 +88,7 @@ import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
 import { STAGES, INITIAL_PARTS, StageId, Part, InventoryItem, Transaction, BOMDefinition, BOMDefinitionV2, ProductionOrder, ModelBOMDefinition, ProductivityNorm, LaserNesting, ShiftConfig, MachineStatusConfig, PartTransformation, DEFECT_REASONS, StagePlannedWorkers, UserAccount, View, getUserDefaultStage, DeletedPOBackup, POSnapshot } from './types';
-import { storageService, HOURLY_DAY_SLOTS, HOURLY_NIGHT_SLOTS, ALL_HOURLY_TIME_SLOTS, normalizeMachineDisplay, normalizeMachineKey, formatHoursMinutes, getLocalTodayDateStr, getPastDateStrVN, getVNDateRangeBounds } from './storage';
+import { storageService, HOURLY_DAY_SLOTS, HOURLY_NIGHT_SLOTS, ALL_HOURLY_TIME_SLOTS, normalizeMachineDisplay, normalizeMachineKey, expandParallelMachineNames, formatHoursMinutes, getLocalTodayDateStr, getPastDateStrVN, getVNDateRangeBounds } from './storage';
 import { supabase, SUPABASE_URL, SUPABASE_SQL_SCHEMA, testSupabaseConnection, isSupabaseConfigured } from './supabaseClient';
 import { exportPreparationReport, resolvePreparationPlanDates, isPreparationEligibleMasterPO } from './exportPreparationReport';
 import { exportDetailedProductionPlan } from './exportDetailedPlan';
@@ -22245,8 +22245,20 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
   const [glazingStageHSQD, setGlazingStageHSQD] = useState<{partId: string, hsqd: number, partName?: string}[]>(() => storageService.getGlazingStageHSQD());
   const [paintingHSQD, setPaintingHSQD] = useState<{partId: string, hsqd: number, partName?: string}[]>(() => storageService.getPaintingHSQD());
   const [isImporting, setIsImporting] = useState(false);
+  const [laserSyncNote, setLaserSyncNote] = useState<string | null>(null);
+  const [, setLocalNormsTick] = useState(0);
   const norms = storageService.getNorms();
   const nesting = storageService.getLaserNesting();
+  const laserNormsList = norms.filter(n => n.stageId === 'LASER');
+  const laserMachinesDiscovered = storageService.getDiscoveredMachines(norms).filter(m => m.stageId === 'LASER');
+  const laserActiveMachineCount = laserMachinesDiscovered.filter(m => m.statusConfig.status !== 'BROKEN').length;
+  const laserDailyPerMachineSec = storageService.getStageRepresentativeDailySeconds('LASER');
+  const laserSingleMachineNormCount = laserNormsList.filter(n => {
+    const exp = expandParallelMachineNames(n.machineName);
+    if (exp.length !== 1) return false;
+    const key = normalizeMachineKey(exp[0]).replace(/\s+/g, '');
+    return key === 'máylaser1' || key === 'maylaser1' || key === 'máycắtlaser1' || key === 'maycatlaser1' || key === 'laser1';
+  }).length;
 
   const handleImport = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -22775,6 +22787,29 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
                   }
                   seenMachineStepKeys.add(dedupKey);
 
+                  // Riêng tab LASER: nếu 2 dòng cùng Mã LK + Công đoạn + Thời gian cắt nhưng khác máy (vd: Máy laser 1 & Máy laser 2)
+                  // thì tự gộp thành 1 bước chạy song song để không bị nhân đôi thời gian nối tiếp!
+                  if (activeTab === 'LASER' && machineRaw) {
+                    const existingParallelIdx = sheetNorms.findIndex(
+                      item =>
+                        item.stageId === 'LASER' &&
+                        item.partId.trim().toUpperCase() === finalPartId.trim().toUpperCase() &&
+                        normTextKey(item.operationName || '') === normTextKey(opRaw || 'Mặc định') &&
+                        Math.abs((Number(item.secondsPerUnit) || 0) - normVal) < 0.001
+                    );
+                    if (existingParallelIdx !== -1) {
+                      const existing = sheetNorms[existingParallelIdx];
+                      const mergedMachines = Array.from(
+                        new Set([
+                          ...expandParallelMachineNames(existing.machineName),
+                          ...expandParallelMachineNames(machineRaw)
+                        ])
+                      );
+                      existing.machineName = mergedMachines.join(', ');
+                      continue;
+                    }
+                  }
+
                   const partKey = finalPartId.trim().toUpperCase();
                   const nextStepOrder = (partStepCounter.get(partKey) || 0) + 1;
                   partStepCounter.set(partKey, nextStepOrder);
@@ -22788,7 +22823,7 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
                     partName: resolvedName || undefined,
                     stageId: activeTab as StageId,
                     stepOrder: nextStepOrder,
-                    operationName: opRaw || `Bước ${nextStepOrder}`,
+                    operationName: opRaw || (activeTab === 'LASER' ? 'Mặc định' : `Bước ${nextStepOrder}`),
                     machineName: machineRaw || undefined,
                     secondsPerUnit: normVal
                   });
@@ -23081,6 +23116,61 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
             )}
           </div>
         </div>
+
+        {activeTab === 'LASER' && (
+          <div className="px-8 py-4 bg-orange-50/70 border-b border-orange-100 flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-orange-950">
+                <Flame size={16} className="text-orange-600 shrink-0" />
+                <span>
+                  Chế độ chạy song song: {laserActiveMachineCount > 0 ? `${laserActiveMachineCount} máy hoạt động` : 'Chưa gán máy'}
+                  {laserMachinesDiscovered.length > 0 && (
+                    <span className="font-normal text-orange-800">
+                      {' '}({laserMachinesDiscovered.map(m => m.machineName).join(', ')})
+                    </span>
+                  )}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-orange-900/80">
+                <span className="px-2 py-0.5 rounded bg-white border border-orange-200 font-semibold">
+                  Quỹ giờ / 1 máy / ngày: {formatHoursMinutes(laserDailyPerMachineSec)}
+                </span>
+                {laserActiveMachineCount > 1 && (
+                  <span className="px-2 py-0.5 rounded bg-orange-600 text-white font-bold">
+                    Tổng quỹ giờ ({laserActiveMachineCount} máy song song): {formatHoursMinutes(laserDailyPerMachineSec * laserActiveMachineCount)} / ngày
+                  </span>
+                )}
+                <span>
+                  Mỗi máy dùng cùng định mức cắt 1 LK; khi chạy song song 2 máy, năng suất tăng gấp đôi &amp; thời gian chu kỳ hiệu dụng giảm 50%.
+                </span>
+              </div>
+              {laserSyncNote && (
+                <div className="text-xs font-bold text-emerald-700 pt-0.5">
+                  {laserSyncNote}
+                </div>
+              )}
+            </div>
+            {laserSingleMachineNormCount > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const res = storageService.ensureLaserDualMachineNorms({ force: true });
+                  setLocalNormsTick(t => t + 1);
+                  onNormsChange();
+                  setLaserSyncNote(
+                    res.updatedCount > 0
+                      ? `Đã cập nhật ${res.updatedCount} định mức Laser chạy song song Máy laser 1 & Máy laser 2 (chia tải 50/50).`
+                      : 'Tất cả định mức Laser đã được cấu hình song song.'
+                  );
+                }}
+                className="flex items-center gap-2 px-4 py-2.5 bg-orange-600 hover:bg-orange-700 text-white rounded-xl text-xs font-bold uppercase tracking-wider shadow-sm transition-all cursor-pointer whitespace-nowrap"
+              >
+                <RefreshCw size={15} />
+                <span>Đồng bộ 2 máy (Laser 1 &amp; 2) ({laserSingleMachineNormCount})</span>
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="overflow-x-auto">
           {activeTab === 'NESTING' ? (
@@ -23437,14 +23527,35 @@ function NormsView({ parts, onNormsChange }: { parts: Part[], onNormsChange: () 
                         </div>
                       </td>
                       <td className="p-6 text-center">
-                        <span className="font-mono text-xl font-black text-blue-600">{norm.secondsPerUnit}</span>
-                        <span className="ml-1.5 text-xs font-bold uppercase opacity-40">s</span>
+                        <div>
+                          <span className="font-mono text-xl font-black text-blue-600">{norm.secondsPerUnit}</span>
+                          <span className="ml-1.5 text-xs font-bold uppercase opacity-40">s</span>
+                        </div>
+                        {(() => {
+                          const expMachines = expandParallelMachineNames(norm.machineName);
+                          if (expMachines.length > 1) {
+                            const effSec = Math.round((Number(norm.secondsPerUnit) / expMachines.length) * 10) / 10;
+                            return (
+                              <div className="text-[11px] font-bold text-orange-600 mt-0.5">
+                                ≈ {effSec} s/LK ({expMachines.length} máy song song)
+                              </div>
+                            );
+                          }
+                          return null;
+                        })()}
                       </td>
                       <td className="p-6">
                         {norm.machineName ? (
-                          <span className="inline-flex items-center px-3 py-1 rounded-lg bg-slate-100 text-slate-800 text-xs font-bold border border-slate-200">
-                            {norm.machineName}
-                          </span>
+                          <div className="flex flex-wrap gap-1.5">
+                            {expandParallelMachineNames(norm.machineName).map(mName => (
+                              <span
+                                key={mName}
+                                className="inline-flex items-center px-3 py-1 rounded-lg bg-slate-100 text-slate-800 text-xs font-bold border border-slate-200 whitespace-nowrap"
+                              >
+                                {mName}
+                              </span>
+                            ))}
+                          </div>
                         ) : (
                           <span className="text-xs italic text-gray-400">Chưa gán máy</span>
                         )}
@@ -23852,6 +23963,17 @@ function WorkingHoursView({ onUpdate }: { onUpdate?: () => void }) {
                         <Clock size={13} />
                         Quỹ thời gian khả dụng / 1 máy / ngày: {formatHoursMinutes(repDailySec)}
                       </span>
+                      {(() => {
+                        const stageActiveCount = (machinesByStage.get(stage.id) || []).filter(m => m.statusConfig.status !== 'BROKEN').length;
+                        if (stageActiveCount > 1) {
+                          return (
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-orange-50 border border-orange-200 text-xs font-bold text-orange-800">
+                              Tổng quỹ ({stageActiveCount} máy song song): {formatHoursMinutes(repDailySec * stageActiveCount)} / ngày
+                            </span>
+                          );
+                        }
+                        return null;
+                      })()}
                       <span className={cn(
                         "inline-flex items-center px-2.5 py-1 rounded-lg text-[11px] font-bold border",
                         config.workOnSunday
@@ -24032,8 +24154,15 @@ function WorkingHoursView({ onUpdate }: { onUpdate?: () => void }) {
                         {stageMachines.length} máy
                       </span>
                     </div>
-                    <div className="text-xs font-bold text-blue-700 bg-blue-50 border border-blue-200 px-2.5 py-1 rounded-lg">
-                      Quỹ giờ chuẩn / máy / ngày: {formatHoursMinutes(stageDailySec)}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="text-xs font-bold text-blue-700 bg-blue-50 border border-blue-200 px-2.5 py-1 rounded-lg">
+                        Quỹ giờ chuẩn / máy / ngày: {formatHoursMinutes(stageDailySec)}
+                      </div>
+                      {activeCandidates.length > 1 && (
+                        <div className="text-xs font-bold text-orange-800 bg-orange-50 border border-orange-200 px-2.5 py-1 rounded-lg">
+                          Tổng công đoạn ({activeCandidates.length} máy): {formatHoursMinutes(stageDailySec * activeCandidates.length)} / ngày
+                        </div>
+                      )}
                     </div>
                   </div>
 
