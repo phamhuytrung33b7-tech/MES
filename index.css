@@ -88,3 +88,58 @@
   }
 }
 
+.xmas-santa-lane {
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 8%, #000 92%, transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0%, #000 8%, #000 92%, transparent 100%);
+}
+
+@keyframes xmas-santa-glide {
+  0% {
+    transform: translate3d(-175px, 0, 0);
+  }
+  100% {
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
+@keyframes xmas-santa-bob {
+  0%, 100% {
+    transform: translate3d(0, 1px, 0) rotate(-1.5deg);
+  }
+  50% {
+    transform: translate3d(0, -3.5px, 0) rotate(1.5deg);
+  }
+}
+
+@keyframes xmas-star-twinkle {
+  0%, 100% {
+    opacity: 0.9;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.3;
+    transform: scale(0.75);
+  }
+}
+
+.xmas-santa-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  margin-top: -22px;
+  animation: xmas-santa-glide 13s linear infinite;
+  will-change: transform;
+}
+
+.xmas-santa-bob {
+  animation: xmas-santa-bob 1.8s ease-in-out infinite;
+  will-change: transform;
+}
+
+.xmas-star-twinkle {
+  animation: xmas-star-twinkle 2.2s ease-in-out infinite;
+  will-change: opacity, transform;
+}
+
+

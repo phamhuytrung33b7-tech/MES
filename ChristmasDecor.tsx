@@ -239,3 +239,154 @@ export function ChristmasDashboardBanner({
     </div>
   );
 }
+
+export function ChristmasSantaSleighLane() {
+  return (
+    <div
+      aria-hidden="true"
+      className="hidden md:flex flex-1 min-w-[200px] h-12 relative overflow-hidden items-center select-none pointer-events-none mx-3 lg:mx-6 print:hidden xmas-santa-lane"
+    >
+      {/* Subtle twinkling flight path stars & delicate curved trail */}
+      <svg
+        className="w-full h-10 opacity-50"
+        viewBox="0 0 600 40"
+        preserveAspectRatio="none"
+      >
+        <path
+          d="M0 24 Q150 10 300 22 T600 18"
+          fill="none"
+          stroke="#D97706"
+          strokeWidth="1.2"
+          strokeDasharray="4 6"
+          strokeOpacity="0.5"
+        />
+      </svg>
+      <span className="absolute top-1.5 left-[18%] text-amber-400/75 text-[10px] xmas-star-twinkle">✦</span>
+      <span className="absolute bottom-1.5 left-[46%] text-amber-500/65 text-[9px] xmas-star-twinkle" style={{ animationDelay: '0.8s' }}>✦</span>
+      <span className="absolute top-2 left-[74%] text-amber-400/70 text-[10px] xmas-star-twinkle" style={{ animationDelay: '1.5s' }}>✦</span>
+
+      {/* Animated Santa + Sleigh + 2 Reindeer SVG */}
+      <div className="xmas-santa-track">
+        <div className="xmas-santa-bob">
+          <svg
+            width="168"
+            height="44"
+            viewBox="0 0 210 55"
+            fill="none"
+            className="drop-shadow-[0_2px_4px_rgba(15,61,39,0.22)]"
+          >
+            {/* Golden magic sparkle trail */}
+            <circle cx="8" cy="34" r="2.2" fill="#FBBF24" fillOpacity="0.85" />
+            <circle cx="17" cy="30" r="1.5" fill="#FDE047" fillOpacity="0.8" />
+            <circle cx="24" cy="37" r="1.9" fill="#F59E0B" fillOpacity="0.7" />
+            <circle cx="31" cy="33" r="1.3" fill="#FEF08A" fillOpacity="0.9" />
+
+            {/* Sleigh runner (gold) */}
+            <path
+              d="M34 45 H78 Q89 45 92 37 Q93 33 88 33"
+              stroke="#D97706"
+              strokeWidth="2.8"
+              strokeLinecap="round"
+              fill="none"
+            />
+            <path d="M44 45 V38 M70 45 V38" stroke="#B45309" strokeWidth="2.2" strokeLinecap="round" />
+
+            {/* Gift bag & green gift box behind Santa */}
+            <ellipse cx="44" cy="31" rx="8.5" ry="7.5" fill="#15803D" />
+            <rect x="46" y="21" width="9" height="8" rx="1.2" fill="#16A34A" />
+            <path d="M50.5 21 V29 M46 25 H55" stroke="#FDE047" strokeWidth="1.2" />
+
+            {/* Sleigh body (crimson & gold trim) */}
+            <path
+              d="M35 28 C37 22 44 23 47 28 L72 28 C78 28 84 22 86 24 C88 27 83 38 75 40 H41 C36 40 33 34 35 28Z"
+              fill="#B91C1C"
+              stroke="#991B1B"
+              strokeWidth="0.8"
+            />
+            <path
+              d="M36 28 Q58 31 85 24.5"
+              stroke="#FBBF24"
+              strokeWidth="2"
+              strokeLinecap="round"
+              fill="none"
+            />
+
+            {/* Santa torso & arms */}
+            <path
+              d="M55 29 C55 21 60 17 65 17 C70 17 73 22 73 29Z"
+              fill="#DC2626"
+            />
+            <path d="M62 21 L76 23" stroke="#DC2626" strokeWidth="3.6" strokeLinecap="round" />
+            <circle cx="77" cy="23" r="2.2" fill="#78350F" />
+            <path d="M55 27 H73" stroke="#1F2937" strokeWidth="1.8" />
+            <rect x="63" y="25.8" width="2.6" height="2.4" rx="0.4" fill="#FBBF24" />
+
+            {/* Santa head, beard & hat */}
+            <circle cx="64.5" cy="14" r="4.6" fill="#FDE68A" />
+            <path
+              d="M60.5 14.5 C61.5 21.5 68.5 22 69.5 15 C67.5 16.5 62.5 16.5 60.5 14.5Z"
+              fill="#FFFFFF"
+            />
+            <circle cx="67.5" cy="13.5" r="0.9" fill="#1F2937" />
+            <path d="M59.5 11.5 Q64 4 53 7.5 Q56 10 59.5 11.5Z" fill="#DC2626" />
+            <path d="M59.5 11.5 H69.2" stroke="#FFFFFF" strokeWidth="2.3" strokeLinecap="round" />
+            <circle cx="52.5" cy="7.8" r="2" fill="#FFFFFF" />
+
+            {/* Reins connecting Santa to both reindeer */}
+            <path
+              d="M78 23 Q104 28 128 21.5 M78 23 Q125 32 174 20"
+              stroke="#B45309"
+              strokeWidth="1.3"
+              fill="none"
+            />
+
+            {/* Reindeer 2 (back) */}
+            <g transform="translate(106, 0)">
+              {/* Legs */}
+              <path d="M10 34 L2 43 M13 34 L9 45 M28 33 L33 43 M30 33 L38 40" stroke="#78350F" strokeWidth="2.4" strokeLinecap="round" />
+              {/* Tail */}
+              <circle cx="6" cy="27" r="2.1" fill="#FEF3C7" />
+              {/* Body */}
+              <ellipse cx="20" cy="29" rx="13" ry="6.2" fill="#92400E" />
+              <ellipse cx="29" cy="27" rx="4.2" ry="5" fill="#D97706" fillOpacity="0.35" />
+              {/* Neck & Head */}
+              <path d="M29 27 L34 18 L43 18.5 L42 22 L35 23 L33 28Z" fill="#92400E" />
+              {/* Antlers */}
+              <path d="M35 18 L32 9 M33.5 13 L29 12 M37 17.5 L39 10 M38 13 L42 12" stroke="#78350F" strokeWidth="1.5" strokeLinecap="round" />
+              {/* Collar & Bell */}
+              <path d="M30 24 L35 23" stroke="#DC2626" strokeWidth="2" strokeLinecap="round" />
+              <circle cx="33" cy="25" r="1.4" fill="#FBBF24" />
+              {/* Nose & eye */}
+              <circle cx="39" cy="19.5" r="0.85" fill="#1F2937" />
+              <circle cx="43.2" cy="19.5" r="1.5" fill="#1F2937" />
+            </g>
+
+            {/* Reindeer 1 (Lead Rudolph with glowing red nose!) */}
+            <g transform="translate(152, -2)">
+              {/* Legs */}
+              <path d="M10 34 L1 44 M13 34 L10 46 M28 33 L34 42 M30 33 L40 39" stroke="#78350F" strokeWidth="2.4" strokeLinecap="round" />
+              {/* Tail */}
+              <circle cx="6" cy="27" r="2.2" fill="#FEF3C7" />
+              {/* Body */}
+              <ellipse cx="20" cy="29" rx="13.5" ry="6.4" fill="#A16207" />
+              <ellipse cx="30" cy="27" rx="4.2" ry="5" fill="#FEF3C7" fillOpacity="0.4" />
+              {/* Neck & Head */}
+              <path d="M29 27 L34.5 17.5 L44 18 L43 21.8 L35 22.8 L33 28Z" fill="#A16207" />
+              {/* Antlers */}
+              <path d="M35 17.5 L31.5 8 M33.2 12.5 L28.5 11.5 M37.5 17 L40 9 M38.8 12.5 L43.5 11.5" stroke="#78350F" strokeWidth="1.6" strokeLinecap="round" />
+              {/* Red Collar & Gold Bell */}
+              <path d="M30 24 L35.5 22.5" stroke="#DC2626" strokeWidth="2.2" strokeLinecap="round" />
+              <circle cx="33.5" cy="24.8" r="1.6" fill="#FBBF24" />
+              {/* Eye */}
+              <circle cx="39.5" cy="19.2" r="0.9" fill="#1F2937" />
+              {/* Rudolph's glowing red nose */}
+              <circle cx="44.2" cy="19.2" r="3.6" fill="#EF4444" fillOpacity="0.32" />
+              <circle cx="44.2" cy="19.2" r="2.1" fill="#EF4444" />
+              <circle cx="43.6" cy="18.6" r="0.7" fill="#FEE2E2" />
+            </g>
+          </svg>
+        </div>
+      </div>
+    </div>
+  );
+}

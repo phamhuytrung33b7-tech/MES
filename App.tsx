@@ -103,6 +103,7 @@ import {
   ChristmasLightsGarland,
   ChristmasHollyIcon,
   ChristmasDashboardBanner,
+  ChristmasSantaSleighLane,
 } from './ChristmasDecor';
 
 // Utility for tailwind classes
@@ -11527,11 +11528,12 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       />
 
       <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3 mb-4 sm:mb-6">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <ChristmasHollyIcon className="w-6 h-6 hidden sm:block shrink-0" />
-          <h3 className="text-base sm:text-xl font-black uppercase text-[#0F3D27] tracking-tight">Tổng quan Sản xuất</h3>
+          <h3 className="text-base sm:text-xl font-black uppercase text-[#0F3D27] tracking-tight whitespace-nowrap">Tổng quan Sản xuất</h3>
         </div>
-        <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 sm:gap-3 w-full sm:w-auto">
+        <ChristmasSantaSleighLane />
+        <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 sm:gap-3 w-full sm:w-auto shrink-0">
           <button
             onClick={() => {
               const savedPeople = storageService.getPeoplePerDay();
