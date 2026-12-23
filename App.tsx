@@ -98,6 +98,12 @@ import { MobileQRScannerModal } from './MobileQRScanner';
 import { importExcelToGlazingPlan, MissingNormModelInfo } from './importExcelToGlazingPlan';
 import { UserManagementView, LoginModal, ChangePasswordModal, AdminActionPasswordModal } from './UserManagement';
 import { smartFuzzySearch, normalizeVietnamese, buildSearchIndex, searchIndexedItems } from './search';
+import {
+  ChristmasSnowfall,
+  ChristmasLightsGarland,
+  ChristmasHollyIcon,
+  ChristmasDashboardBanner,
+} from './ChristmasDecor';
 
 // Utility for tailwind classes
 function cn(...inputs: ClassValue[]) {
@@ -1040,6 +1046,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [snowEnabled, setSnowEnabled] = useState(true);
   const [isImportingNorms, setIsImportingNorms] = useState(false);
   const [syncStatus, setSyncStatus] = useState(() => storageService.getSyncStatus());
   const [showSupabaseModal, setShowSupabaseModal] = useState(false);
@@ -1341,7 +1348,8 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-screen bg-[#F8F9FA] text-gray-900 font-sans overflow-hidden print:bg-white print:block print:h-auto print:overflow-visible print:m-0 print:p-0">
+    <div className="flex h-screen xmas-canvas text-gray-900 font-sans overflow-hidden print:bg-white print:block print:h-auto print:overflow-visible print:m-0 print:p-0">
+      <ChristmasSnowfall enabled={snowEnabled} />
       <GlobalDialogs />
       <style>
         {`
@@ -1406,12 +1414,30 @@ export default function App() {
 
       {/* Sidebar */}
       <aside className={cn(
-        "bg-white border-r border-gray-200 transition-all duration-300 flex flex-col z-50 fixed inset-y-0 left-0 md:static md:z-auto shadow-2xl md:shadow-none print:hidden",
+        "bg-gradient-to-b from-[#0B3521] via-[#12462D] to-[#082417] text-emerald-50 border-r border-amber-300/20 transition-all duration-300 flex flex-col z-50 fixed inset-y-0 left-0 md:static md:z-auto shadow-2xl md:shadow-none print:hidden",
         isSidebarOpen 
           ? "w-64 translate-x-0" 
           : "-translate-x-full md:translate-x-0 md:w-20"
       )}>
-        <nav className="flex-1 pt-2 px-3 space-y-1 overflow-y-auto">
+        <div className={cn(
+          "px-3 pt-3.5 pb-2.5 border-b border-white/10 flex items-center gap-2.5 shrink-0",
+          !isSidebarOpen && "justify-center px-2"
+        )}>
+          <div className="w-9 h-9 rounded-xl bg-white/10 ring-1 ring-amber-300/35 flex items-center justify-center shrink-0">
+            <ChristmasHollyIcon className="w-6 h-6" />
+          </div>
+          {isSidebarOpen && (
+            <div className="min-w-0 leading-tight">
+              <div className="text-sm font-black tracking-tight text-amber-200 truncate">
+                Merry Christmas
+              </div>
+              <div className="text-[11px] font-semibold text-emerald-100/80 truncate">
+                Noel An Lành 2026
+              </div>
+            </div>
+          )}
+        </div>
+        <nav className="flex-1 pt-2 px-3 space-y-1 overflow-y-auto no-scrollbar">
           {canAccessView('dashboard') && (
             <SidebarLink 
               active={currentView === 'dashboard'} 
@@ -1515,7 +1541,7 @@ export default function App() {
                 setCurrentView('defects');
                 if (window.innerWidth < 768) setIsSidebarOpen(false);
               }}
-              icon={<AlertCircle size={24} className="text-red-500" />}
+              icon={<AlertCircle size={24} className="text-rose-300" />}
               label="Báo cáo lỗi (Defect)"
               collapsed={!isSidebarOpen}
             />
@@ -1576,14 +1602,14 @@ export default function App() {
 
           {/* Admin User Management Tab */}
           {currentUser?.role === 'ADMIN' && (
-            <div className="pt-2 mt-2 border-t border-gray-100">
+            <div className="pt-2 mt-2 border-t border-white/10">
               <SidebarLink 
                 active={currentView === 'users'} 
                 onClick={() => {
                   setCurrentView('users');
                   if (window.innerWidth < 768) setIsSidebarOpen(false);
                 }}
-                icon={<Users size={24} className="text-orange-500" />}
+                icon={<Users size={24} className="text-amber-300" />}
                 label="Quản lý Tài khoản"
                 collapsed={!isSidebarOpen}
               />
@@ -1591,8 +1617,8 @@ export default function App() {
           )}
 
           {/* Mobile System Status & Cloud Tools (Hidden on desktop header, shown in mobile drawer) */}
-          <div className="pt-3 mt-3 border-t border-gray-100 space-y-2 md:hidden">
-            <div className="px-2 py-1 text-[10px] font-black uppercase text-gray-400 tracking-wider">
+          <div className="pt-3 mt-3 border-t border-white/10 space-y-2 md:hidden">
+            <div className="px-2 py-1 text-[10px] font-black uppercase text-emerald-200/75 tracking-wider">
               Hệ thống & Đồng bộ
             </div>
             <button
@@ -1600,15 +1626,15 @@ export default function App() {
                 setShowSupabaseModal(true);
                 setIsSidebarOpen(false);
               }}
-              className="w-full flex items-center justify-between px-3 py-2 text-xs font-bold rounded-xl border border-gray-200 bg-gray-50 text-gray-700 hover:bg-gray-100 cursor-pointer"
+              className="w-full flex items-center justify-between px-3 py-2 text-xs font-bold rounded-xl border border-white/15 bg-white/10 text-white hover:bg-white/15 cursor-pointer"
             >
               <div className="flex items-center gap-2">
-                <Server size={16} className={syncStatus.connected && !syncStatus.error ? "text-emerald-600" : "text-amber-600"} />
+                <Server size={16} className={syncStatus.connected && !syncStatus.error ? "text-emerald-300" : "text-amber-300"} />
                 <span>Supabase Cloud</span>
               </div>
               <span className={cn(
                 "px-2 py-0.5 text-[10px] rounded-full font-bold",
-                syncStatus.connected && !syncStatus.error ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"
+                syncStatus.connected && !syncStatus.error ? "bg-emerald-500/30 text-emerald-100" : "bg-amber-500/30 text-amber-100"
               )}>
                 {syncStatus.connected && !syncStatus.error ? "Online" : "Cấu hình"}
               </span>
@@ -1619,23 +1645,24 @@ export default function App() {
                 setCurrentView('settings');
                 setIsSidebarOpen(false);
               }}
-              className="w-full flex items-center gap-2 px-3 py-2 text-xs font-bold rounded-xl border border-gray-200 bg-gray-50 text-gray-700 hover:bg-gray-100 cursor-pointer"
+              className="w-full flex items-center gap-2 px-3 py-2 text-xs font-bold rounded-xl border border-white/15 bg-white/10 text-white hover:bg-white/15 cursor-pointer"
             >
-              <Database size={16} className="text-emerald-600" />
+              <Database size={16} className="text-amber-300" />
               <span>Sao lưu / Nạp JSON</span>
             </button>
 
-            <div className="px-3 py-2 bg-gray-50 rounded-xl border border-gray-200 flex items-center justify-between text-[11px] font-mono text-gray-600">
-              <span className="opacity-70">Terminal ID:</span>
-              <span className="font-bold text-gray-900">DESKTOP-WS-01</span>
+            <div className="px-3 py-2 bg-white/10 rounded-xl border border-white/15 flex items-center justify-between text-[11px] font-mono text-emerald-50">
+              <span className="opacity-75">Terminal ID:</span>
+              <span className="font-bold text-amber-200">DESKTOP-WS-01</span>
             </div>
           </div>
         </nav>
 
-        <div className="p-4 border-t border-gray-100">
+        <div className="p-4 border-t border-white/10">
           <button 
             onClick={() => setIsSidebarOpen(!isSidebarOpen)}
-            className="w-full flex items-center justify-center p-2 hover:bg-gray-100 rounded-lg transition-colors text-gray-400 cursor-pointer"
+            className="w-full flex items-center justify-center p-2 hover:bg-white/10 rounded-lg transition-colors text-emerald-100/80 hover:text-white cursor-pointer"
+            title={isSidebarOpen ? 'Thu gọn menu' : 'Mở rộng menu'}
           >
             <Menu size={20} />
           </button>
@@ -1645,16 +1672,17 @@ export default function App() {
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col overflow-hidden min-w-0 print:hidden">
         {/* Top Header */}
-        <header className="bg-white border-b border-gray-200 py-2.5 px-3 sm:px-6 flex justify-between items-center shadow-xs z-40 gap-2">
-          <div className="flex items-center gap-2 sm:gap-4 min-w-0">
+        <header className="bg-white/95 backdrop-blur-xs border-b-2 border-[#B91C1C]/20 py-2.5 px-3 sm:px-6 flex justify-between items-center shadow-xs z-40 gap-2 relative">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               onClick={() => setIsSidebarOpen(!isSidebarOpen)}
-              className="p-2 -ml-1 hover:bg-gray-100 rounded-xl transition-colors text-gray-700 md:hidden cursor-pointer shrink-0"
+              className="p-2 -ml-1 hover:bg-emerald-50 rounded-xl transition-colors text-[#14532D] md:hidden cursor-pointer shrink-0"
               title="Menu Bảng điều khiển"
             >
               <Menu size={22} />
             </button>
-            <h2 className="font-bold text-xs sm:text-lg md:text-xl uppercase tracking-tight truncate max-w-[180px] sm:max-w-none">
+            <ChristmasHollyIcon className="w-6 h-6 hidden sm:block shrink-0" />
+            <h2 className="font-black text-xs sm:text-lg md:text-xl uppercase tracking-tight text-[#0F3D27] truncate max-w-[180px] sm:max-w-none">
               {currentView === 'dashboard' && 'Báo cáo tồn kho WIP'}
               {currentView === 'produce' && 'Xuất kho & In nhãn QR'}
               {currentView === 'inbound' && 'Nhập kho (Quét mã QR)'}
@@ -1710,11 +1738,11 @@ export default function App() {
               className={cn(
                 "flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all shadow-xs active:scale-95 cursor-pointer disabled:opacity-50 shrink-0",
                 syncStatus.syncing
-                  ? "bg-blue-100 text-blue-700 border border-blue-300"
-                  : "bg-blue-600 hover:bg-blue-700 text-white border border-blue-700"
+                  ? "bg-emerald-100 text-emerald-800 border border-emerald-300"
+                  : "bg-[#B91C1C] hover:bg-[#991B1B] text-white border border-[#991B1B]"
               )}
             >
-              <RefreshCw size={14} className={syncStatus.syncing ? "animate-spin text-blue-600" : "text-white"} />
+              <RefreshCw size={14} className={syncStatus.syncing ? "animate-spin text-emerald-700" : "text-white"} />
               <span>{syncStatus.syncing ? 'Đang đồng bộ...' : 'Đồng bộ dữ liệu máy chủ'}</span>
             </button>
 
@@ -1879,8 +1907,10 @@ export default function App() {
           </div>
         </header>
 
+        <ChristmasLightsGarland />
+
         {/* Scrollable Content */}
-        <main className="flex-1 overflow-y-auto p-2.5 sm:p-6 md:p-8 bg-[#F8F9FA]">
+        <main className="flex-1 overflow-y-auto p-2.5 sm:p-6 md:p-8 xmas-canvas">
           <div className="w-full max-w-[1600px] mx-auto">
             <AnimatePresence initial={false}>
               {currentView === 'dashboard' && (
@@ -1896,6 +1926,8 @@ export default function App() {
                   dclrNormsMap={dclrNormsMap}
                   glazingHSQD={glazingHSQD}
                   currentUser={currentUser}
+                  snowEnabled={snowEnabled}
+                  onToggleSnow={() => setSnowEnabled(prev => !prev)}
                 />
               )}
               {currentView === 'produce' && (
@@ -2428,14 +2460,14 @@ function SidebarLink({ active, onClick, icon, label, collapsed, badge }: { activ
     <button 
       onClick={onClick}
       className={cn(
-        "w-full flex items-center justify-between p-3 rounded-lg transition-all duration-200 group relative",
+        "w-full flex items-center justify-between p-3 rounded-xl transition-all duration-200 group relative cursor-pointer",
         active 
-          ? "bg-[#F27D26] text-white shadow-lg shadow-[#F27D26]/20" 
-          : "text-gray-500 hover:text-gray-900 hover:bg-gray-100"
+          ? "bg-[#B91C1C] text-white shadow-lg shadow-black/20 ring-1 ring-amber-300/45" 
+          : "text-emerald-50/80 hover:text-white hover:bg-white/10"
       )}
     >
       <div className="flex items-center gap-3">
-        <div className={cn("transition-transform duration-200", active ? "scale-110" : "group-hover:scale-110")}>
+        <div className={cn("transition-transform duration-200", active ? "scale-105 text-amber-200" : "group-hover:scale-105")}>
           {icon}
         </div>
         {!collapsed && <span className="text-lg font-bold tracking-tight whitespace-nowrap">{label}</span>}
@@ -8973,7 +9005,7 @@ function exportStageXntToExcel(report: StageXntReport) {
   XLSX.writeFile(wb, `XNT_${report.stageSlug}_${report.fromDate}_${report.toDate}.xlsx`);
 }
 
-function DashboardView({ inventory, parts, transactions, labels, refreshData, setDefectModal, dclrNorms, dclrNormsMap, glazingHSQD, currentUser }: any) {
+function DashboardView({ inventory, parts, transactions, labels, refreshData, setDefectModal, dclrNorms, dclrNormsMap, glazingHSQD, currentUser, snowEnabled = true, onToggleSnow }: any) {
   const activeUser = currentUser || storageService.getCurrentUser();
   const isAdmin = activeUser?.role === 'ADMIN';
   const canViewStageXntReports = Boolean(
@@ -11487,12 +11519,17 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
       initial={{ opacity: 0, y: 20 }}
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: -20 }}
-      className="space-y-8"
+      className="space-y-6 sm:space-y-8"
     >
+      <ChristmasDashboardBanner
+        snowEnabled={snowEnabled}
+        onToggleSnow={onToggleSnow || (() => {})}
+      />
+
       <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3 mb-4 sm:mb-6">
         <div className="flex items-center gap-2">
-          <div className="w-2.5 h-6 bg-[#F27D26] rounded-full hidden sm:block" />
-          <h3 className="text-base sm:text-xl font-black uppercase text-gray-800 tracking-tight">Tổng quan Sản xuất</h3>
+          <ChristmasHollyIcon className="w-6 h-6 hidden sm:block shrink-0" />
+          <h3 className="text-base sm:text-xl font-black uppercase text-[#0F3D27] tracking-tight">Tổng quan Sản xuất</h3>
         </div>
         <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 sm:gap-3 w-full sm:w-auto">
           <button
@@ -11537,56 +11574,69 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
               key={summary.id} 
               onClick={() => setSelectedStageDetail(isActive ? null : summary.id)}
               className={cn(
-                "bg-white p-3 sm:p-5 rounded-xl sm:rounded-2xl border transition-all text-left group relative cursor-pointer active:scale-[0.98]",
+                "bg-white p-3 sm:p-5 rounded-xl sm:rounded-2xl border transition-all text-left group relative cursor-pointer active:scale-[0.98] overflow-hidden",
                 isActive 
-                  ? "border-[#F27D26] ring-2 sm:ring-4 ring-[#F27D26]/10 shadow-md" 
-                  : "border-gray-200 shadow-2xs hover:shadow-md hover:border-gray-300"
+                  ? "border-[#B91C1C] ring-2 sm:ring-4 ring-[#B91C1C]/15 shadow-md" 
+                  : "border-emerald-900/12 shadow-2xs hover:shadow-md hover:border-[#165B33]/35"
               )}
             >
+              <div
+                aria-hidden="true"
+                className={cn(
+                  "absolute top-0 inset-x-0 h-1 transition-opacity",
+                  idx % 2 === 0
+                    ? "bg-gradient-to-r from-[#14532D] via-[#16A34A] to-amber-400"
+                    : "bg-gradient-to-r from-[#991B1B] via-[#DC2626] to-amber-400",
+                  isActive ? "opacity-100" : "opacity-65 group-hover:opacity-100"
+                )}
+              />
               <div className="flex justify-between items-start mb-2 sm:mb-4">
                 <div className={cn(
                   "p-1.5 sm:p-2 rounded-lg transition-colors shrink-0",
-                  isActive ? "bg-blue-600 text-white" : "bg-gray-100 text-gray-600"
+                  isActive
+                    ? "bg-[#B91C1C] text-amber-100"
+                    : idx % 2 === 0
+                      ? "bg-emerald-50 text-[#14532D]"
+                      : "bg-red-50 text-[#991B1B]"
                 )}>
                   <Package size={16} className="sm:w-5 sm:h-5" />
                 </div>
                 <div className="flex flex-col items-end">
                   <span className="text-[10px] sm:text-xs font-mono font-bold text-gray-400 uppercase tracking-wider">S{idx + 1}</span>
-                  {isActive && <div className="w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full bg-[#F27D26] mt-0.5 animate-pulse" />}
                 </div>
               </div>
-              <h3 className="font-bold text-xs sm:text-lg md:text-xl text-gray-900 mb-0.5 sm:mb-1 truncate">{summary.name}</h3>
-              <p className="text-xl sm:text-3xl md:text-4xl font-mono font-black tracking-tight text-gray-900">{summary.total}</p>
+              <h3 className="font-bold text-xs sm:text-lg md:text-xl text-[#0F3D27] mb-0.5 sm:mb-1 truncate">{summary.name}</h3>
+              <p className="text-xl sm:text-3xl md:text-4xl font-mono font-black tracking-tight text-gray-900 tabular-nums">{summary.total}</p>
               
-              <div className="mt-2 sm:mt-3 grid grid-cols-3 gap-0.5 sm:gap-1 p-1 sm:p-2 bg-gray-50/90 rounded-lg text-center border border-gray-100">
+              <div className="mt-2 sm:mt-3 grid grid-cols-3 gap-0.5 sm:gap-1 p-1 sm:p-2 bg-emerald-50/45 rounded-lg text-center border border-emerald-900/10">
                 <div className="flex flex-col min-w-0">
-                  <span className="text-[8px] sm:text-[10px] font-mono font-bold text-gray-400 uppercase leading-none mb-0.5 truncate">IN</span>
-                  <span className="text-[11px] sm:text-sm font-mono font-bold text-gray-800 truncate">{summary.in}</span>
+                  <span className="text-[8px] sm:text-[10px] font-mono font-bold text-gray-500 uppercase leading-none mb-0.5 truncate">IN</span>
+                  <span className="text-[11px] sm:text-sm font-mono font-bold text-[#14532D] truncate tabular-nums">{summary.in}</span>
                 </div>
-                <div className="flex flex-col min-w-0 border-x border-gray-200">
-                  <span className="text-[8px] sm:text-[10px] font-mono font-bold text-orange-600 uppercase leading-none mb-0.5 truncate">OUT</span>
-                  <span className={cn("text-[11px] sm:text-sm font-mono font-bold truncate", isActive ? "text-[#F27D26]" : "text-[#F27D26]/80")}>
+                <div className="flex flex-col min-w-0 border-x border-emerald-900/10">
+                  <span className="text-[8px] sm:text-[10px] font-mono font-bold text-[#B45309] uppercase leading-none mb-0.5 truncate">OUT</span>
+                  <span className={cn("text-[11px] sm:text-sm font-mono font-bold truncate tabular-nums", isActive ? "text-[#B91C1C]" : "text-[#B45309]")}>
                     {summary.out}
                   </span>
                 </div>
                 <div className="flex flex-col min-w-0">
-                  <span className="text-[8px] sm:text-[10px] font-mono font-bold text-red-500 uppercase leading-none mb-0.5 truncate">LỖI</span>
-                  <span className="text-[11px] sm:text-sm font-mono font-bold text-red-600 truncate">
+                  <span className="text-[8px] sm:text-[10px] font-mono font-bold text-red-600 uppercase leading-none mb-0.5 truncate">LỖI</span>
+                  <span className="text-[11px] sm:text-sm font-mono font-bold text-red-700 truncate tabular-nums">
                     {summary.defect}
                   </span>
                 </div>
               </div>
               {summary.id === 'LASER' && (summary.scrap || 0) > 0 && (
                 <div className="mt-1.5 px-2 py-1 bg-amber-50 border border-amber-200/80 rounded-lg flex items-center justify-between text-[9px] sm:text-[10px] font-mono">
-                  <span className="font-bold text-amber-700 flex items-center gap-1 truncate">
+                  <span className="font-bold text-amber-800 flex items-center gap-1 truncate">
                     <Layers size={11} className="text-amber-600 shrink-0" /> Phế liệu:
                   </span>
-                  <span className="font-black text-amber-800 shrink-0">{summary.scrap?.toFixed(1)} kg</span>
+                  <span className="font-black text-amber-900 shrink-0 tabular-nums">{summary.scrap?.toFixed(1)} kg</span>
                 </div>
               )}
-              <div className="mt-2 sm:mt-3 pt-1.5 sm:pt-2.5 border-t border-gray-100 flex items-center justify-between text-[10px] sm:text-xs font-bold uppercase tracking-wider text-gray-400 group-hover:text-[#F27D26] transition-colors">
+              <div className="mt-2 sm:mt-3 pt-1.5 sm:pt-2.5 border-t border-emerald-900/10 flex items-center justify-between text-[10px] sm:text-xs font-bold uppercase tracking-wider text-gray-500 group-hover:text-[#B91C1C] transition-colors">
                 <span className="truncate">{isActive ? 'Đang xem' : 'Chi tiết'}</span>
-                <ChevronRight size={13} className={cn("transition-transform shrink-0", isActive && "rotate-90 text-[#F27D26]")} />
+                <ChevronRight size={13} className={cn("transition-transform shrink-0", isActive && "rotate-90 text-[#B91C1C]")} />
               </div>
             </button>
           );
@@ -11602,11 +11652,11 @@ function DashboardView({ inventory, parts, transactions, labels, refreshData, se
             exit={{ opacity: 0, height: 0 }}
             className="overflow-hidden"
           >
-            <div className="bg-white text-gray-900 rounded-xl sm:rounded-2xl p-3.5 sm:p-6 md:p-8 shadow-lg border border-gray-200">
+            <div className="bg-white text-gray-900 rounded-xl sm:rounded-2xl p-3.5 sm:p-6 md:p-8 shadow-lg border border-emerald-900/15">
               <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 sm:gap-6 mb-4 sm:mb-8">
                 <div className="flex items-center gap-3">
-                  <div className="bg-[#F27D26] p-2 sm:p-3 rounded-xl shrink-0">
-                    <Package size={20} className="text-white sm:w-6 sm:h-6" />
+                  <div className="bg-gradient-to-br from-[#14532D] to-[#B91C1C] p-2 sm:p-3 rounded-xl shrink-0">
+                    <Package size={20} className="text-amber-100 sm:w-6 sm:h-6" />
                   </div>
                   <div className="min-w-0">
                     <h2 className="text-base sm:text-2xl md:text-3xl font-bold tracking-tight truncate">Chi tiết tồn kho: {STAGES.find(s => s.id === selectedStageDetail)?.name}</h2>

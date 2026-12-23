@@ -26,3 +26,65 @@
     -webkit-text-size-adjust: 100%;
   }
 }
+
+/* --- Christmas (Noel) pure CSS lightweight theme animations --- */
+.xmas-canvas {
+  background-color: #f4f7f5;
+  background-image:
+    radial-gradient(circle at 12% 8%, rgba(22, 91, 51, 0.055), transparent 34%),
+    radial-gradient(circle at 88% 12%, rgba(185, 28, 28, 0.045), transparent 30%),
+    radial-gradient(circle at 50% 96%, rgba(217, 119, 6, 0.04), transparent 36%);
+}
+
+@keyframes xmas-snow-fall {
+  0% {
+    transform: translate3d(0, -12px, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(var(--xmas-drift, 16px), 50vh, 0) rotate(180deg);
+  }
+  100% {
+    transform: translate3d(0, 105vh, 0) rotate(360deg);
+  }
+}
+
+.xmas-snowflake {
+  position: absolute;
+  top: -16px;
+  color: #e2eef9;
+  text-shadow: 0 1px 2px rgba(15, 61, 39, 0.25);
+  animation-name: xmas-snow-fall;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+  will-change: transform;
+}
+
+@keyframes xmas-bulb-twinkle {
+  0%, 100% {
+    opacity: 0.98;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.84);
+  }
+}
+
+.xmas-bulb {
+  width: 6px;
+  height: 8px;
+  border-radius: 50% 50% 58% 58%;
+  animation: xmas-bulb-twinkle 2.6s ease-in-out infinite;
+  will-change: opacity, transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xmas-snowflake,
+  .xmas-bulb {
+    animation: none !important;
+  }
+  .xmas-snow-container {
+    display: none !important;
+  }
+}
+

@@ -39,6 +39,7 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { UserAccount, UserRole, View, AVAILABLE_TABS, TabPermissionConfig, StageId, STAGES, getUserDefaultStage } from './types';
 import { storageService } from './storage';
+import { ChristmasTreeSVG } from './ChristmasDecor';
 
 interface UserManagementViewProps {
   key?: string;
@@ -1129,13 +1130,17 @@ export function LoginModal({ onSuccess, onCancel, canCancel = false }: LoginModa
         initial={{ opacity: 0, scale: 0.9, y: 10 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.9 }}
-        className="bg-white rounded-3xl max-w-md w-full p-8 shadow-2xl border border-gray-100 relative"
+        className="bg-white rounded-3xl max-w-md w-full p-8 shadow-2xl border border-emerald-900/15 relative overflow-hidden"
       >
+        <div
+          aria-hidden="true"
+          className="absolute top-0 inset-x-0 h-1.5 bg-gradient-to-r from-[#14532D] via-[#B91C1C] to-amber-400"
+        />
         {canCancel && onCancel && (
           <button
             type="button"
             onClick={onCancel}
-            className="absolute right-5 top-5 p-2 text-gray-400 hover:text-gray-600 rounded-full hover:bg-gray-100 transition-colors"
+            className="absolute right-5 top-5 p-2 text-gray-400 hover:text-gray-600 rounded-full hover:bg-gray-100 transition-colors cursor-pointer"
           >
             <X size={20} />
           </button>
@@ -1143,10 +1148,13 @@ export function LoginModal({ onSuccess, onCancel, canCancel = false }: LoginModa
 
         {/* Brand header */}
         <div className="text-center mb-6">
-          <div className="w-14 h-14 bg-gradient-to-tr from-orange-500 to-amber-500 text-white rounded-2xl flex items-center justify-center mx-auto mb-3 shadow-lg shadow-orange-500/25">
-            <Lock size={28} />
+          <div className="w-16 h-16 bg-gradient-to-br from-[#0B3521] to-[#14532D] rounded-2xl flex items-center justify-center mx-auto mb-3 shadow-lg ring-2 ring-amber-300/40">
+            <ChristmasTreeSVG className="w-11 h-12" />
           </div>
-          <h2 className="text-2xl font-black text-gray-900 tracking-tight">Đăng nhập Hệ thống WIP</h2>
+          <div className="text-xs font-bold text-[#B91C1C] mb-1">
+            Merry Christmas 2026
+          </div>
+          <h2 className="text-2xl font-black text-[#0F3D27] tracking-tight">Đăng nhập Hệ thống WIP</h2>
           <p className="text-xs text-gray-500 mt-1">Xác thực tài khoản để truy cập các tính năng được phân quyền</p>
         </div>
 
@@ -1213,7 +1221,7 @@ export function LoginModal({ onSuccess, onCancel, canCancel = false }: LoginModa
           <button
             type="submit"
             disabled={loading}
-            className="w-full py-3.5 bg-gradient-to-r from-orange-500 to-amber-500 hover:from-orange-600 hover:to-amber-600 text-white font-black rounded-xl text-sm transition-all shadow-md shadow-orange-500/20 active:scale-98 cursor-pointer mt-2"
+            className="w-full py-3.5 bg-gradient-to-r from-[#14532D] via-[#166534] to-[#B91C1C] hover:brightness-110 text-white font-black rounded-xl text-sm transition-all shadow-md active:scale-98 cursor-pointer mt-2"
           >
             {loading ? 'Đang xác thực...' : 'Đăng nhập ngay'}
           </button>
